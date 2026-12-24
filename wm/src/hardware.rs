@@ -270,6 +270,18 @@ impl Hardware {
 }
 
 impl Euphony {
+    pub fn develop_photos(&mut self) {
+        let Some(hardware) = &mut self.hardware else {
+            return;
+        };
+        for photo in self.photos.drain(..) {
+            match hardware.gpus.single_renderer(&hardware.main_gpu) {
+                Ok(mut painter) => photo.develop(&mut painter),
+                Err(error) => eprintln!("cannot photograph a window: {error}"),
+            }
+        }
+    }
+
     fn offer_gpu_buffers(&mut self) -> Result<(), Box<dyn Error>> {
         let Some(hardware) = &mut self.hardware else {
             return Ok(());

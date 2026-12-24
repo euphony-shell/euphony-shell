@@ -1,4 +1,7 @@
-use euphony_ui::image::{Image, Layout};
+use euphony_ui::{
+    config::PREVIEW_LIMIT,
+    image::{Image, Layout},
+};
 use smithay_client_toolkit::{
     dispatch2::Dispatch2,
     reexports::{
@@ -54,7 +57,7 @@ impl Picture {
 
     pub fn shrink(mut self) -> Option<Image> {
         let pixels = self.buffer.canvas(&mut self.pool)?;
-        Image::shrink(pixels, self.size, &self.layout)
+        Image::shrink(pixels, self.size, &self.layout, PREVIEW_LIMIT)
     }
 }
 

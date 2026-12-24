@@ -2,12 +2,13 @@ use std::{
     error::Error,
     ffi::OsString,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, OnceLock},
+    time::Instant,
 };
 
 use smithay::{
     backend::{input::InputTime, renderer::element::memory::MemoryRenderBuffer},
-    desktop::{PopupManager, Space, Window, WindowSurfaceType},
+    desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
     input::{
         Seat, SeatState,
         keyboard::{Keycode, XkbConfig},
@@ -25,14 +26,20 @@ use smithay::{
             protocol::wl_surface::WlSurface,
         },
     },
-    utils::{Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER},
+    utils::{Clock, IsAlive, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
+        foreign_toplevel_list::ForeignToplevelListState,
+        image_capture_source::ToplevelCaptureSourceState,
+        image_copy_capture::{ImageCopyCaptureState, Session},
         output::OutputManagerState,
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
+        shell::wlr_layer::WlrLayerShellState,
         shell::xdg::{XdgShellState, decoration::XdgDecorationState},
         shm::ShmState,
+        single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
+        viewporter::ViewporterState,
     },
 };
 
@@ -44,6 +51,9 @@ use crate::{
     frame::Scene,
     hardware::Hardware,
     motion::Motions,
+    panels::{ABOVE, BELOW},
+    previews::{Photo, trusted},
+    remote::Remote,
     snap::Preview,
     switcher::Recent,
     windows::is_filled,
@@ -72,6 +82,11 @@ pub struct Euphony {
     pub desks: Desks,
     pub active_screen: Option<Output>,
     pub recent: Recent,
+    pub focused: Option<Window>,
+    pub launching: Option<Instant>,
+    pub super_alone: bool,
+    pub photos: Vec<Photo>,
+    pub capture_sessions: Vec<Session>,
     pub popups: PopupManager,
     pub cursor: CursorImageStatus,
     pub arrow: MemoryRenderBuffer,
@@ -79,6 +94,13 @@ pub struct Euphony {
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub window_list: ForeignToplevelListState,
+    pub capture_sources: ToplevelCaptureSourceState,
+    pub captures: ImageCopyCaptureState,
+    _viewporter: ViewporterState,
+    _single_pixels: SinglePixelBufferState,
+    _remote: Remote,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Euphony>,
     pub data_device_state: DataDeviceState,
@@ -92,6 +114,7 @@ pub struct Euphony {
 
 #[derive(Default)]
 pub struct Visitor {
+    trusted: OnceLock<bool>,
     pub compositor_state: CompositorClientState,
 }
 
@@ -120,6 +143,7 @@ impl Euphony {
         seat.add_pointer();
 
         let socket = listen(&handle, display)?;
+        let remote = Remote::listen(&handle, &socket)?;
         Ok(Self {
             handle,
             signal: event_loop.get_signal(),
@@ -135,11 +159,25 @@ impl Euphony {
             desks: Desks::default(),
             active_screen: None,
             recent: Recent::default(),
+            focused: None,
+            launching: None,
+            super_alone: false,
+            photos: Vec::new(),
+            capture_sessions: Vec::new(),
             popups: PopupManager::default(),
             cursor: CursorImageStatus::default_named(),
             arrow: cursor::arrow(),
             held_shortcuts: Vec::new(),
             compositor_state: CompositorState::new::<Self>(&dh),
+            layer_shell_state: WlrLayerShellState::new::<Self>(&dh),
+            window_list: ForeignToplevelListState::new_with_filter::<Self>(&dh, is_trusted),
+            capture_sources: ToplevelCaptureSourceState::new_with_filter::<Self, _>(
+                &dh, is_trusted,
+            ),
+            captures: ImageCopyCaptureState::new_with_filter::<Self, _>(&dh, is_trusted),
+            _viewporter: ViewporterState::new::<Self>(&dh),
+            _single_pixels: SinglePixelBufferState::new::<Self>(&dh),
+            _remote: remote,
             xdg_shell_state: XdgShellState::new_with_capabilities::<Self>(
                 &dh,
                 [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
@@ -159,6 +197,7 @@ impl Euphony {
     pub fn after_events(&mut self) {
         self.space.refresh();
         self.popups.cleanup();
+        self.develop_photos();
         if let Err(error) = self.display.flush_clients() {
             eprintln!("cannot send to applications: {error}");
         }
@@ -201,8 +240,7 @@ impl Euphony {
     }
 
     pub fn active_window(&self) -> Option<Window> {
-        let surface = self.seat.get_keyboard()?.current_focus()?;
-        self.window_of(&surface)
+        self.focused.clone().filter(|window| window.alive())
     }
 
     pub fn scene(&self) -> Scene<'_> {
@@ -221,10 +259,14 @@ impl Euphony {
         &self,
         at: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let (window, corner) = self.space.element_under(at)?;
-        let (surface, offset) =
-            window.surface_under(at - corner.to_f64(), WindowSurfaceType::ALL)?;
-        Some((surface, (offset + corner).to_f64()))
+        self.panel_under(at, ABOVE)
+            .or_else(|| {
+                let (window, corner) = self.space.element_under(at)?;
+                let (surface, offset) =
+                    window.surface_under(at - corner.to_f64(), WindowSurfaceType::ALL)?;
+                Some((surface, (offset + corner).to_f64()))
+            })
+            .or_else(|| self.panel_under(at, BELOW))
     }
 
     pub fn window_of(&self, surface: &WlSurface) -> Option<Window> {
@@ -250,15 +292,29 @@ impl Euphony {
         for toplevel in self.space.elements().filter_map(|other| other.toplevel()) {
             toplevel.send_pending_configure();
         }
-        let surface = window.and_then(|window| {
+        self.focused = window;
+        self.refresh_keyboard();
+        self.redraw_all();
+    }
+
+    pub fn refresh_keyboard(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let target = self.commanding_panel().or_else(|| {
+            let window = self.active_window()?;
             window
                 .toplevel()
                 .map(|toplevel| toplevel.wl_surface().clone())
         });
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, surface, SERIAL_COUNTER.next_serial());
+        if keyboard.current_focus() != target {
+            keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
-        self.redraw_all();
+    }
+
+    pub fn refresh_pointer(&mut self) {
+        let pointer = self.pointer_location();
+        self.move_pointer(pointer, InputTime::now());
     }
 
     pub fn place(&mut self, window: Window) {
@@ -269,6 +325,7 @@ impl Euphony {
         self.space
             .map_element(window.clone(), centered(area, window.geometry()), true);
         self.fit_window(&window);
+        self.list_window(&window);
         self.focus(Some(window));
     }
 
@@ -355,6 +412,7 @@ impl Euphony {
         for (window, place) in moved {
             self.space.relocate_element(&window, place);
         }
+        self.arrange_panels();
         self.space.refresh();
         self.move_pointer(pointer, InputTime::now());
     }
@@ -374,6 +432,7 @@ impl Euphony {
                 }
             }
         }
+        self.close_panels(output);
         output.leave_all();
         self.space.unmap_output(output);
     }
@@ -424,6 +483,9 @@ impl Euphony {
                 window.send_frame(output, now, None, |_, _| Some(output.clone()));
             }
         }
+        for panel in layer_map_for_output(output).layers() {
+            panel.send_frame(output, now, None, |_, _| Some(output.clone()));
+        }
         if let CursorImageStatus::Surface(surface) = &self.cursor {
             smithay::desktop::utils::send_frames_surface_tree(
                 surface,
@@ -444,6 +506,12 @@ impl Euphony {
         self.signal.stop();
         self.signal.wakeup();
     }
+}
+
+fn is_trusted(client: &Client) -> bool {
+    client
+        .get_data::<Visitor>()
+        .is_some_and(|visitor| visitor.trusted.get() == Some(&true))
 }
 
 pub fn owns(window: &Window, surface: &WlSurface) -> bool {
@@ -473,11 +541,12 @@ fn listen(
     let source = ListeningSocketSource::new_auto()?;
     let socket = source.socket_name().to_os_string();
     handle.insert_source(source, |stream, _, state| {
-        if let Err(error) = state
-            .display
-            .insert_client(stream, Arc::new(Visitor::default()))
-        {
-            eprintln!("cannot accept an application: {error}");
+        let visitor = Arc::new(Visitor::default());
+        match state.display.insert_client(stream, visitor.clone()) {
+            Ok(client) => {
+                let _ = visitor.trusted.set(trusted(&state.display, &client));
+            }
+            Err(error) => eprintln!("cannot accept an application: {error}"),
         }
     })?;
     handle.insert_source(

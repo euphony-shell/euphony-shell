@@ -19,6 +19,7 @@ The window manager can currently:
 - survive switching terminals, unplugging a monitor, and suspend
 - return windows to their monitor when it is plugged back in
 - move, resize, maximize and fullscreen windows, with motion that can turn around midway
+- show layer-shell panels such as Orbit, with previews of open windows
 - snap windows to halves and quarters, and keep separate workspaces on every screen
 
 X11 applications, minimizing and a panel are not there yet.
@@ -40,6 +41,7 @@ It runs from a text terminal, as a normal user. The default terminal application
 
 | Keys | Action |
 |---|---|
+| `Super` | Open or close Orbit, the launcher |
 | `Super+T`, `Super+B` | Open a terminal or the browser |
 | `Super+Q`, `Alt+F4` | Close the active window |
 | `Super+M`, `Super+F11` | Maximize or fullscreen |

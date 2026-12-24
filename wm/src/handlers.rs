@@ -80,7 +80,9 @@ impl CompositorHandler for Euphony {
             root = owner;
         }
         let Some(window) = self.window_of(&root) else {
-            self.redraw_all();
+            if !self.commit_panel(&root) {
+                self.redraw_all();
+            }
             return;
         };
         window.on_commit();
@@ -143,6 +145,8 @@ impl XdgShellHandler for Euphony {
         if let Some(window) = self.window_of(surface) {
             self.motions.forget(&window);
             self.recent.forget(&window);
+            self.unlist_window(&window);
+            self.focused.take_if(|focused| *focused == window);
             self.desks.forget(&window);
             self.resizing.take_if(|resizing| resizing.window == window);
             self.space.unmap_elem(&window);
@@ -153,6 +157,7 @@ impl XdgShellHandler for Euphony {
                 .and_then(|output| self.top_window_on(&output));
             self.focus(next);
         }
+        self.refresh_pointer();
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -170,6 +175,16 @@ impl XdgShellHandler for Euphony {
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
         self.fill(&surface, State::Fullscreen, false, None);
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.rename_window(&window);
+        }
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        self.title_changed(surface);
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, serial: Serial) {

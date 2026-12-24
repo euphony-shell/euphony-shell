@@ -10,6 +10,9 @@ pub mod input;
 #[cfg(feature = "measure")]
 pub mod measure;
 pub mod motion;
+pub mod panels;
+pub mod previews;
+pub mod remote;
 pub mod retry;
 #[cfg(feature = "sabotage")]
 pub mod sabotage;

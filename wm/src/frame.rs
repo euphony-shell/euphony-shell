@@ -11,16 +11,17 @@ use smithay::{
             utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
         },
     },
-    desktop::{Space, Window},
+    desktop::{Space, Window, layer_map_for_output},
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     output::Output,
     utils::{IsAlive, Logical, Point, Rectangle, Scale},
-    wayland::compositor::with_states,
+    wayland::{compositor::with_states, shell::wlr_layer::Layer},
 };
 
 use crate::{
     desks::{Desks, Parked},
     motion::Motions,
+    panels::{ABOVE, BELOW},
     snap::Preview,
 };
 
@@ -75,6 +76,7 @@ impl Scene<'_> {
             renderer,
             elements,
         };
+        view.push_panels(output, ABOVE);
         let mut windows = self.space.elements().rev().peekable();
         if let Some(carried) = carried {
             self.push_mapped(&mut view, carried, 0.0);
@@ -101,6 +103,7 @@ impl Scene<'_> {
                 view.push(window, place, Some(rect));
             }
         }
+        view.push_panels(output, BELOW);
         view.elements
     }
 
@@ -230,6 +233,24 @@ where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Texture + Clone + Send + 'static,
 {
+    fn push_panels(&mut self, output: &Output, layers: [Layer; 2]) {
+        let map = layer_map_for_output(output);
+        for panel in layers
+            .into_iter()
+            .flat_map(|layer| map.layers_on(layer).rev())
+        {
+            if let Some(place) = map.layer_geometry(panel) {
+                let corner = place.loc.to_physical_precise_round(self.scale);
+                self.elements.extend(panel.render_elements::<Element<R>>(
+                    self.renderer,
+                    corner,
+                    self.scale,
+                    1.0,
+                ));
+            }
+        }
+    }
+
     fn push(
         &mut self,
         window: &Window,

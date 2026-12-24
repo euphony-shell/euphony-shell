@@ -1,5 +1,3 @@
-use crate::config::PREVIEW_LIMIT;
-
 pub struct Layout {
     pub swapped: bool,
     pub opaque: bool,
@@ -28,14 +26,19 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn shrink(source: &[u8], size: (u32, u32), layout: &Layout) -> Option<Self> {
+    pub fn shrink(
+        source: &[u8],
+        size: (u32, u32),
+        layout: &Layout,
+        limit: (f32, f32),
+    ) -> Option<Self> {
         let (from_width, from_height) = (size.0 as usize, size.1 as usize);
         let (rows, _) = source.as_chunks::<4>();
         if from_width == 0 || from_height == 0 || rows.len() < from_width * from_height {
             return None;
         }
-        let scale = (PREVIEW_LIMIT.0 / size.0 as f32)
-            .min(PREVIEW_LIMIT.1 / size.1 as f32)
+        let scale = (limit.0 / size.0 as f32)
+            .min(limit.1 / size.1 as f32)
             .min(1.0);
         let fit = |length: usize| ((length as f32 * scale).round() as usize).clamp(1, length);
         let (width, height) = (fit(from_width), fit(from_height));
@@ -116,6 +119,7 @@ pub fn mix(from: u32, to: u32, weight: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PREVIEW_LIMIT;
 
     const PLAIN: Layout = Layout {
         swapped: false,
@@ -125,7 +129,7 @@ mod tests {
     #[test]
     fn shrinking_keeps_the_aspect_ratio_and_color() {
         let source = [10, 20, 30, 255].repeat(1920 * 1080);
-        let image = Image::shrink(&source, (1920, 1080), &PLAIN).unwrap();
+        let image = Image::shrink(&source, (1920, 1080), &PLAIN, PREVIEW_LIMIT).unwrap();
         assert!(image.width as f32 <= PREVIEW_LIMIT.0 && image.height as f32 <= PREVIEW_LIMIT.1);
         assert!((image.width as f32 / image.height as f32 - 16.0 / 9.0).abs() < 0.02);
         assert_eq!(image.pixels.len(), image.width * image.height);
@@ -134,7 +138,7 @@ mod tests {
 
     #[test]
     fn small_windows_are_not_enlarged() {
-        let image = Image::shrink(&[1; 12 * 5 * 4], (12, 5), &PLAIN).unwrap();
+        let image = Image::shrink(&[1; 12 * 5 * 4], (12, 5), &PLAIN, PREVIEW_LIMIT).unwrap();
         assert_eq!((image.width, image.height), (12, 5));
     }
 
@@ -144,7 +148,7 @@ mod tests {
             swapped: true,
             opaque: true,
         };
-        let image = Image::shrink(&[1, 2, 3, 0], (1, 1), &layout).unwrap();
+        let image = Image::shrink(&[1, 2, 3, 0], (1, 1), &layout, PREVIEW_LIMIT).unwrap();
         assert_eq!(image.pixels, [[3, 2, 1, 255]]);
         let mut pixels = [[1, 2, 3, 0]];
         layout.normalize(&mut pixels);
@@ -161,7 +165,7 @@ mod tests {
 
     #[test]
     fn incomplete_sources_are_rejected() {
-        assert!(Image::shrink(&[0; 4], (2, 2), &PLAIN).is_none());
-        assert!(Image::shrink(&[], (0, 0), &PLAIN).is_none());
+        assert!(Image::shrink(&[0; 4], (2, 2), &PLAIN, PREVIEW_LIMIT).is_none());
+        assert!(Image::shrink(&[], (0, 0), &PLAIN, PREVIEW_LIMIT).is_none());
     }
 }

@@ -10,6 +10,7 @@ use std::{
 pub struct App {
     pub id: String,
     pub name: String,
+    pub icon: String,
     class: String,
     command: Vec<String>,
 }
@@ -18,6 +19,7 @@ impl App {
     pub fn unknown(id: &str) -> Self {
         Self {
             id: id.into(),
+            icon: id.into(),
             name: id.rsplit('.').next().unwrap_or(id).into(),
             ..Self::default()
         }
@@ -51,8 +53,8 @@ pub fn installed() -> Vec<App> {
     let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
-    for directory in directories() {
-        let Ok(entries) = fs::read_dir(directory) else {
+    for folder in data_folders() {
+        let Ok(entries) = fs::read_dir(folder.join("applications")) else {
             continue;
         };
         for path in entries.flatten().map(|entry| entry.path()) {
@@ -107,7 +109,7 @@ fn rank(name: &str, query: &str) -> Option<u8> {
     }
 }
 
-fn directories() -> Vec<PathBuf> {
+pub fn data_folders() -> Vec<PathBuf> {
     let home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(std::env::home_dir()?.join(".local/share")));
@@ -117,7 +119,6 @@ fn directories() -> Vec<PathBuf> {
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     home.into_iter()
         .chain(shared.split(':').map(PathBuf::from))
-        .map(|directory| directory.join("applications"))
         .collect()
 }
 
@@ -144,6 +145,7 @@ fn parse(id: &str, content: &str, desktops: &str) -> Option<App> {
             "OnlyShowIn" if !listed(value) => return None,
             "NotShowIn" if listed(value) => return None,
             "Name" => app.name = value.into(),
+            "Icon" => app.icon = value.into(),
             "StartupWMClass" => app.class = value.into(),
             "Exec" => app.command = split_command(value),
             _ => {}

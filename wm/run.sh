@@ -12,6 +12,7 @@ if pgrep -u "$USER" -x cosmic-session > /dev/null; then
 fi
 [ "$(tty)" = /dev/tty3 ] || { echo "Run this from Ctrl+Alt+F3."; exit 1; }
 
+export PATH=$PWD/target/release:$PATH
 echo "Euphony Shell starts now and stops by itself after $minutes minutes."
 echo "Leave earlier with Ctrl+Alt+Backspace."
 sudo -v || exit 1

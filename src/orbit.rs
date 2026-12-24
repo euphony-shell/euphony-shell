@@ -1,4 +1,4 @@
-use std::f32::consts::TAU;
+use std::{collections::HashMap, f32::consts::TAU};
 
 use cosmic_text::Weight;
 
@@ -6,9 +6,10 @@ use crate::{
     apps::{App, search},
     canvas::Canvas,
     config::{
-        ACCENT, CLOSE_SECONDS, FOREGROUND, IDLE_RADIUS, MAX_FRAME_STEP, MAX_RESULTS, MUTED,
-        ON_ACCENT, OPEN_SECONDS, PANEL, PLANETS, PREVIEW_GAP, RESULT_HEIGHT, RINGS, RUNNING_RADIUS,
-        SEARCH_HEIGHT, SEARCH_MARGIN, SEARCH_WIDTH, STARS, SWIRL, VEIL_SECONDS,
+        ACCENT, CLOSE_SECONDS, FOREGROUND, ICON_FADE, ICON_SHARE, IDLE_RADIUS, IDLE_STRENGTH,
+        MAX_FRAME_STEP, MAX_RESULTS, MUTED, ON_ACCENT, OPEN_SECONDS, PANEL, PLANETS, PREVIEW_GAP,
+        RESULT_HEIGHT, RESULT_ICON, RINGS, RUNNING_RADIUS, SEARCH_HEIGHT, SEARCH_MARGIN,
+        SEARCH_WIDTH, STARS, SWIRL, TRACK_GAP, TRACK_OPACITY, VEIL_SECONDS,
     },
     image::Image,
     spring::{Ramp, Spring, fade, glide},
@@ -70,6 +71,11 @@ struct Search {
     selected: usize,
 }
 
+struct Icon {
+    image: Option<Image>,
+    fade: Ramp,
+}
+
 pub enum Direction {
     Next,
     Previous,
@@ -88,6 +94,7 @@ pub struct Orbit {
     faded: Option<Search>,
     shade: Spring,
     stacks: Vec<Stack>,
+    icons: HashMap<String, Option<Icon>>,
     ring: Option<usize>,
     glow: Spring,
     reveal: Ramp,
@@ -116,6 +123,7 @@ impl Orbit {
             faded: None,
             shade: Spring::default(),
             stacks: Vec::new(),
+            icons: HashMap::new(),
             ring: None,
             glow: Spring::default(),
             reveal: Ramp::new(OPEN_SECONDS),
@@ -164,6 +172,9 @@ impl Orbit {
         self.drift.set_target(if paused { 0.0 } else { 1.0 });
         self.drift.step(elapsed);
         self.time += elapsed.min(MAX_FRAME_STEP) * self.drift.value.max(0.0);
+        for icon in self.icons.values_mut().flatten() {
+            icon.fade.step(elapsed);
+        }
         self.reveal.step(elapsed);
         self.veil.step(elapsed);
         for spring in &mut self.focus {
@@ -211,6 +222,11 @@ impl Orbit {
                 .stacks
                 .iter()
                 .all(|stack| stack.settled(shown == Some(&stack.app)))
+            && self
+                .icons
+                .values()
+                .flatten()
+                .all(|icon| icon.fade.settled())
     }
 
     fn previewed(&self) -> Option<usize> {
@@ -221,6 +237,28 @@ impl Orbit {
     fn stack_of(&self, index: usize) -> Option<&Stack> {
         let id = &self.nodes[index].app.id;
         self.stacks.iter().find(|stack| stack.app == *id)
+    }
+
+    pub fn missing_icons(&mut self) -> Vec<(String, String)> {
+        let results = self.search.iter().flat_map(|search| &search.results);
+        let wanted = self
+            .nodes
+            .iter()
+            .map(|node| &node.app)
+            .chain(results.map(|&index| &self.apps[index]));
+        let mut missing = Vec::new();
+        for app in wanted {
+            if !self.icons.contains_key(&app.id) {
+                self.icons.insert(app.id.clone(), None);
+                missing.push((app.id.clone(), app.icon.clone()));
+            }
+        }
+        missing
+    }
+
+    pub fn add_icon(&mut self, app: String, image: Option<Image>) {
+        let fade = Ramp::new(ICON_FADE);
+        self.icons.insert(app, Some(Icon { image, fade }));
     }
 
     pub fn missing_preview(&self) -> Option<&str> {
@@ -575,6 +613,22 @@ impl Orbit {
             canvas.circle(position, radius, FOREGROUND, opacity);
         }
         let center = (self.size.0 / 2.0, self.size.1 / 2.0);
+        for (index, ring) in RINGS.iter().enumerate() {
+            if self.nodes.iter().all(|node| node.ring != index) {
+                continue;
+            }
+            let (across, down) = (self.size.0 * ring.width, self.size.1 * ring.height);
+            let around = TAU * ((across * across + down * down) / 2.0).sqrt();
+            let dots = (around / TRACK_GAP) as u32;
+            for dot in 0..dots {
+                let angle = dot as f32 / dots as f32 * TAU;
+                let position = (
+                    center.0 + angle.cos() * across,
+                    center.1 + angle.sin() * down,
+                );
+                canvas.circle(position, 0.8, FOREGROUND, TRACK_OPACITY * brightness);
+            }
+        }
         let root = style(64.0, Weight::SEMIBOLD, FOREGROUND, Align::Center);
         text.draw(canvas, "/", center, root, brightness);
     }
@@ -589,19 +643,51 @@ impl Orbit {
         let strength = if node.running {
             1.0
         } else {
-            0.55 + 0.45 * node.lift.value.clamp(0.0, 1.0)
+            let lift = node.lift.value.clamp(0.0, 1.0);
+            IDLE_STRENGTH + (1.0 - IDLE_STRENGTH) * lift
         };
-        let color = PLANETS[hash(&node.app.id) as usize % PLANETS.len()];
-        canvas.circle((x, y), node.radius(), color, visible * strength);
-
-        let size = node.radius() * 0.72;
-        let initials = floating(size, Weight::SEMIBOLD, ON_ACCENT);
-        let letters = initials_of(&node.app.name);
-        text.draw(canvas, &letters, (x, y), initials, visible * strength);
+        let shown = visible * strength;
+        self.draw_icon(canvas, text, &node.app, ((x, y), node.radius()), shown);
+        if node.running {
+            let below = (x, y + node.radius() + 34.0);
+            canvas.circle(below, 2.5, ACCENT, visible);
+        }
         let color = if node.running { FOREGROUND } else { MUTED };
         let label = floating(13.0, Weight::MEDIUM, color);
         let below = (x, y + node.radius() + 18.0);
         text.draw(canvas, &shorten(&node.app.name), below, label, visible);
+    }
+
+    fn draw_icon(
+        &self,
+        canvas: &mut Canvas,
+        text: &mut Text,
+        app: &App,
+        (center, radius): (Point, f32),
+        opacity: f32,
+    ) {
+        let Some(Some(icon)) = self.icons.get(&app.id) else {
+            return;
+        };
+        let opacity = opacity * fade(icon.fade.value);
+        if let Some(image) = &icon.image {
+            let side = radius * 2.0 * ICON_SHARE;
+            let (width, height) = (image.width as f32, image.height as f32);
+            let scale = side / width.max(height);
+            let (width, height) = (width * scale, height * scale);
+            let frame = [
+                center.0 - width / 2.0,
+                center.1 - height / 2.0,
+                width,
+                height,
+            ];
+            canvas.image(image, frame, 0.0, opacity);
+            return;
+        }
+        let color = PLANETS[hash(&app.id) as usize % PLANETS.len()];
+        canvas.circle(center, radius, color, opacity);
+        let initials = floating(radius * 0.72, Weight::SEMIBOLD, ON_ACCENT);
+        text.draw(canvas, &initials_of(&app.name), center, initials, opacity);
     }
 
     fn draw_search(&self, canvas: &mut Canvas, text: &mut Text, search: &Search, opacity: f32) {
@@ -630,8 +716,11 @@ impl Orbit {
                 FOREGROUND
             };
             let name = style(14.0, Weight::MEDIUM, color, Align::Start);
-            let position = (x + 20.0, top + RESULT_HEIGHT / 2.0);
             let app = &self.apps[index];
+            let middle = top + RESULT_HEIGHT / 2.0;
+            let icon = ((x + 20.0 + RESULT_ICON / 2.0, middle), RESULT_ICON / 2.0);
+            self.draw_icon(canvas, text, app, icon, opacity);
+            let position = (x + 32.0 + RESULT_ICON, middle);
             canvas.clip([x + 12.0, top, x + width - STAR_COLUMN, top + RESULT_HEIGHT]);
             text.draw(canvas, &app.name, position, name, opacity);
             let star = (x + width - 28.0, top + RESULT_HEIGHT / 2.0);

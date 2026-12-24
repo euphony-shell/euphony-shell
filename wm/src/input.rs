@@ -6,9 +6,12 @@ use smithay::{
     desktop::Window,
     input::{
         keyboard::{FilterResult, Keycode, Keysym, ModifiersState},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent},
     },
-    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel::State,
+        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    },
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
 };
 
@@ -16,6 +19,7 @@ use crate::{
     config::{BROWSER, LOCK_INPUT, TERMINAL, WHEEL_STEP},
     desks::Goal,
     drag::{Drag, Edges},
+    panels::ABOVE,
     snap::Side,
     state::Euphony,
 };
@@ -37,6 +41,7 @@ pub enum Shortcut {
     Desk(Goal),
     CarryToDesk(Goal),
     Cycle(i32),
+    Launcher,
 }
 
 pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Option<Shortcut> {
@@ -140,6 +145,7 @@ impl Euphony {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        let commanded = self.commanding_panel().is_some();
         let action = keyboard.input(
             self,
             code,
@@ -147,7 +153,12 @@ impl Euphony {
             SERIAL_COUNTER.next_serial(),
             time,
             |state, modifiers, key| {
+                let plain = key.raw_syms().first().copied().unwrap_or(Keysym::NoSymbol);
+                let is_super = matches!(plain, Keysym::Super_L | Keysym::Super_R);
                 if key_state == KeyState::Released {
+                    if is_super && std::mem::take(&mut state.super_alone) && !commanded {
+                        return FilterResult::Intercept(Some(Shortcut::Launcher));
+                    }
                     let held = state.held_shortcuts.len();
                     state.held_shortcuts.retain(|other| *other != code);
                     return if state.held_shortcuts.len() < held {
@@ -156,8 +167,15 @@ impl Euphony {
                         FilterResult::Forward
                     };
                 }
-                let plain = key.raw_syms().first().copied().unwrap_or(Keysym::NoSymbol);
-                match shortcut(modifiers, key.modified_sym(), plain) {
+                state.super_alone = is_super;
+                let allowed = |action: &Shortcut| {
+                    !commanded
+                        || matches!(
+                            action,
+                            Shortcut::Quit | Shortcut::Terminal(_) | Shortcut::Start(LOCK_INPUT)
+                        )
+                };
+                match shortcut(modifiers, key.modified_sym(), plain).filter(allowed) {
                     Some(action) => {
                         state.held_shortcuts.push(code);
                         FilterResult::Intercept(Some(action))
@@ -192,6 +210,7 @@ impl Euphony {
             Shortcut::Desk(goal) => self.switch_desk(goal),
             Shortcut::CarryToDesk(goal) => self.carry_to_desk(goal),
             Shortcut::Cycle(step) => self.cycle_windows(step),
+            Shortcut::Launcher => self.open_launcher(),
             Shortcut::CloseWindow => {
                 if let Some(toplevel) = self.active_window().as_ref().and_then(Window::toplevel) {
                     toplevel.send_close();
@@ -216,6 +235,13 @@ impl Euphony {
             self.active_screen = entered;
         }
         let under = self.surface_under(location);
+        if !pointer.is_grabbed() {
+            let owner = |surface: &WlSurface| surface.client().map(|client| client.id());
+            let next = under.as_ref().and_then(|(surface, _)| owner(surface));
+            if next != pointer.current_focus().as_ref().and_then(owner) {
+                self.cursor = CursorImageStatus::default_named();
+            }
+        }
         pointer.motion(
             self,
             under,
@@ -233,8 +259,12 @@ impl Euphony {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        if state == ButtonState::Pressed && !pointer.is_grabbed() {
-            let at = pointer.current_location();
+        self.super_alone = false;
+        let at = pointer.current_location();
+        if state == ButtonState::Pressed
+            && !pointer.is_grabbed()
+            && self.panel_under(at, ABOVE).is_none()
+        {
             let window = self
                 .space
                 .element_under(at)

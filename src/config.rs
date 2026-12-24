@@ -103,8 +103,15 @@ pub const VEIL_SECONDS: f32 = 0.3;
 pub const SWIRL: f32 = 1.1;
 pub const DRIFT_FRAME: f32 = 1.0 / 75.0;
 pub const RUNNING_RADIUS: f32 = 33.0;
-pub const IDLE_RADIUS: f32 = 24.0;
+pub const IDLE_RADIUS: f32 = 28.0;
 pub const STARS: u32 = 90;
+pub const TRACK_GAP: f32 = 17.0;
+pub const TRACK_OPACITY: f32 = 0.16;
+pub const ICON_PIXELS: u32 = 96;
+pub const ICON_SHARE: f32 = 0.96;
+pub const ICON_FADE: f32 = 0.25;
+pub const IDLE_STRENGTH: f32 = 0.82;
+pub const RESULT_ICON: f32 = 22.0;
 
 pub const SEARCH_WIDTH: f32 = 340.0;
 pub const SEARCH_HEIGHT: f32 = 46.0;

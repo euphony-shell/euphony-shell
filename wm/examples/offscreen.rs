@@ -2,6 +2,7 @@ use std::{
     error::Error,
     fs::File,
     io::Write,
+    os::unix::net::UnixDatagram,
     time::{Duration, Instant},
 };
 
@@ -49,6 +50,7 @@ const RIGHT: u32 = 106;
 const UP: u32 = 103;
 const DOWN: u32 = 108;
 const TAB: u32 = 15;
+const ESCAPE: u32 = 1;
 const ONE: u32 = 2;
 const TWO: u32 = 3;
 const L: u32 = 38;
@@ -61,6 +63,7 @@ struct Studio {
     target: GlesRenderbuffer,
     tracker: OutputDamageTracker,
     output: Output,
+    photos: u32,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -103,6 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     check_windows(&mut studio)?;
     check_snapping(&mut studio)?;
     check_desks(&mut studio, &picture)?;
+    check_launcher(&mut studio, &picture)?;
 
     let output = studio.output.clone();
     let place = |state: &Euphony| {
@@ -398,6 +402,61 @@ fn check_desks(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+fn check_launcher(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let window = studio.state.space.elements().next().unwrap().clone();
+    let open = |state: &Euphony| state.commanding_panel().is_some();
+
+    studio.tap(&[LOGO]);
+    studio.wait_for("tapping Super opens the launcher", open)?;
+    studio.pause(Duration::from_millis(1200))?;
+    studio.save(&format!("{picture}.orbit.ppm"))?;
+    assert_eq!(studio.state.active_window(), Some(window.clone()));
+    studio.tap(&[LOGO, Q]);
+    studio.pause(Duration::from_millis(300))?;
+    assert_eq!(studio.state.space.elements().count(), 1);
+    println!("ok: shortcuts leave the windows behind the launcher alone");
+    for _ in 0..30 {
+        studio.tap(&[TAB]);
+        studio.pause(Duration::from_millis(60))?;
+        if studio.photos > 0 {
+            break;
+        }
+    }
+    assert!(studio.photos > 0, "the launcher never asked for a preview");
+    studio.pause(Duration::from_millis(900))?;
+    studio.save(&format!("{picture}.preview.ppm"))?;
+    println!("ok: the launcher shows a preview of an open window");
+
+    studio.tap(&[S]);
+    studio.pause(Duration::from_millis(900))?;
+    studio.save(&format!("{picture}.search.ppm"))?;
+    studio.tap(&[ESCAPE]);
+    studio.pause(Duration::from_millis(500))?;
+    assert!(open(&studio.state), "Escape closed more than the search");
+    println!("ok: typing searches and Escape only closes the search");
+
+    studio.tap(&[LOGO]);
+    studio.wait_for("tapping Super again closes it", |state| !open(state))?;
+    let keyboard = studio.state.seat.get_keyboard().unwrap();
+    assert_eq!(
+        keyboard.current_focus().as_ref(),
+        Some(window.toplevel().unwrap().wl_surface())
+    );
+
+    studio.tap(&[LOGO, CTRL, DOWN]);
+    studio.slide()?;
+    assert_eq!(studio.state.active_window(), None);
+    let folder = std::env::var("XDG_RUNTIME_DIR")?;
+    let address = format!("{folder}/euphony-{}", studio.state.socket.display());
+    let name = studio.state.name_of(&window).unwrap();
+    UnixDatagram::unbound()?.send_to(format!("focus {name}").as_bytes(), address)?;
+    studio.pause(Duration::from_millis(100))?;
+    studio.slide()?;
+    assert_eq!(studio.state.active_window(), Some(window));
+    println!("ok: choosing a window on another desk goes there");
+    Ok(())
+}
+
 fn screen(name: &str) -> Output {
     let output = Output::new(
         name.into(),
@@ -435,12 +494,17 @@ impl Studio {
             target,
             tracker: OutputDamageTracker::from_output(&output),
             output,
+            photos: 0,
         })
     }
 
     fn step(&mut self) -> Result<(), Box<dyn Error>> {
         self.event_loop.dispatch(STEP, &mut self.state)?;
         self.state.advance_motions();
+        for photo in std::mem::take(&mut self.state.photos) {
+            photo.develop(&mut self.renderer);
+            self.photos += 1;
+        }
         let elements: Vec<Element<GlesRenderer>> = self
             .state
             .scene()
@@ -518,6 +582,14 @@ impl Studio {
     fn key(&mut self, key: u32, state: KeyState) {
         self.state
             .press_key((key + 8).into(), state, InputTime::now());
+    }
+
+    fn pause(&mut self, time: Duration) -> Result<(), Box<dyn Error>> {
+        let begun = Instant::now();
+        while begun.elapsed() < time {
+            self.step()?;
+        }
+        Ok(())
     }
 
     fn run(&mut self, steps: u32) -> Result<(), Box<dyn Error>> {

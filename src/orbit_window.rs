@@ -1,13 +1,16 @@
 use std::{
     error::Error,
+    sync::mpsc,
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use euphony_ui::{
     apps,
     config::{DRIFT_FRAME, SCROLL_STEP, SPACE},
-    favorites,
+    favorites, icons,
     orbit::{Action, Direction, OpenWindow, Orbit},
+    remote,
     spring::FrameClock,
     text::Text,
 };
@@ -16,7 +19,7 @@ use smithay_client_toolkit::{
     foreign_toplevel_list::{ForeignToplevelList, ForeignToplevelListHandler},
     output::OutputState,
     reexports::{
-        calloop::{EventLoop, LoopHandle},
+        calloop::{EventLoop, LoopHandle, channel},
         calloop_wayland_source::WaylandSource,
         client::{
             Connection, QueueHandle,
@@ -70,12 +73,15 @@ struct Window {
     frames: Option<Frames>,
     size: (u32, u32),
     events: LoopHandle<'static, Window>,
+    icons: mpsc::Sender<(String, String)>,
     queue: QueueHandle<Window>,
     text: Text,
     orbit: Orbit,
     clock: FrameClock,
     skipped: f32,
     control: bool,
+    command: bool,
+    super_alone: bool,
     frame_pending: bool,
     exit: bool,
 }
@@ -120,12 +126,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         frames: None,
         size: (0, 0),
         events: event_loop.handle(),
+        icons: load_icons(&event_loop.handle())?,
         queue,
         text: Text::new().ok_or("no usable font found")?,
         orbit: Orbit::new(apps::installed(), favorites::load(), seed()),
         clock: FrameClock::default(),
         skipped: 0.0,
         control: false,
+        command: false,
+        super_alone: false,
         frame_pending: false,
         exit: false,
     };
@@ -133,6 +142,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         event_loop.dispatch(None, &mut window)?;
     }
     Ok(())
+}
+
+fn load_icons(
+    events: &LoopHandle<'static, Window>,
+) -> Result<mpsc::Sender<(String, String)>, Box<dyn Error>> {
+    let (wanted, requests) = mpsc::channel::<(String, String)>();
+    let (finished, icons) = channel::channel();
+    events
+        .insert_source(icons, |event, _, window| {
+            if let channel::Event::Msg((app, image)) = event {
+                window.orbit.add_icon(app, image);
+                window.redraw();
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    thread::spawn(move || {
+        for (app, name) in requests {
+            if finished.send((app, icons::load(&name))).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(wanted)
 }
 
 fn seed() -> u32 {
@@ -149,6 +181,11 @@ impl Window {
     }
 
     fn draw(&mut self) {
+        for request in self.orbit.missing_icons() {
+            if self.icons.send(request).is_err() {
+                eprintln!("icons can no longer be loaded");
+            }
+        }
         let Some(frames) = &mut self.frames else {
             return;
         };
@@ -226,7 +263,9 @@ impl Window {
                 }
             }
             Some(Action::Focus(window)) => {
-                eprintln!("switching to window {window} is not supported on this compositor");
+                if let Err(error) = remote::focus(&window) {
+                    eprintln!("failed to switch to window {window}: {error}");
+                }
             }
             None => return,
         }
@@ -234,6 +273,10 @@ impl Window {
     }
 
     fn on_key(&mut self, event: &KeyEvent) {
+        self.super_alone = matches!(event.keysym, Keysym::Super_L | Keysym::Super_R);
+        if self.command {
+            return;
+        }
         match event.keysym {
             Keysym::Escape => self.orbit.escape(),
             Keysym::Return | Keysym::KP_Enter => self.act(self.orbit.confirm().map(Action::Launch)),
@@ -429,8 +472,13 @@ impl KeyboardHandler for Window {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _: KeyEvent,
+        event: KeyEvent,
     ) {
+        let is_super = matches!(event.keysym, Keysym::Super_L | Keysym::Super_R);
+        if is_super && std::mem::take(&mut self.super_alone) {
+            self.orbit.close();
+            self.redraw();
+        }
     }
 
     fn update_modifiers(
@@ -444,6 +492,7 @@ impl KeyboardHandler for Window {
         _: u32,
     ) {
         self.control = modifiers.ctrl;
+        self.command = modifiers.logo;
     }
 }
 

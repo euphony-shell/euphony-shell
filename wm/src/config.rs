@@ -2,6 +2,9 @@ use std::time::Duration;
 
 pub const TERMINAL: &str = "foot";
 pub const BROWSER: &str = "xdg-open http://";
+pub const LAUNCHER: &str = "euphony-ui orbit";
+pub const LAUNCHER_PATIENCE: Duration = Duration::from_secs(2);
+pub const TRUSTED_PROGRAM: &str = "euphony-ui";
 pub const LOCK_INPUT: &str = "inputlockctl lock";
 pub const SCREENS_LEFT_TO_RIGHT: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 
