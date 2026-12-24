@@ -1,6 +1,10 @@
 use std::{error::Error, process::ExitCode};
 
-use euphony_shell::{config::TERMINAL, hardware, state::Euphony};
+use euphony_shell::{
+    config::{COMPONENTS, TERMINAL},
+    hardware,
+    state::Euphony,
+};
 
 fn main() -> ExitCode {
     let command = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -21,6 +25,7 @@ fn main() -> ExitCode {
 
 fn run(command: &str) -> Result<bool, Box<dyn Error>> {
     let (mut event_loop, mut state) = hardware::start()?;
+    state.launch(COMPONENTS);
     state.launch(command);
     event_loop.run(None, &mut state, Euphony::after_events)?;
     Ok(!state.failed)

@@ -3,22 +3,6 @@ pub struct Layout {
     pub opaque: bool,
 }
 
-impl Layout {
-    pub fn normalize(&self, pixels: &mut [[u8; 4]]) {
-        if !self.swapped && !self.opaque {
-            return;
-        }
-        for pixel in pixels {
-            if self.swapped {
-                pixel.swap(0, 2);
-            }
-            if self.opaque {
-                pixel[3] = 255;
-            }
-        }
-    }
-}
-
 pub struct Image {
     pub pixels: Vec<[u8; 4]>,
     pub width: usize,
@@ -150,9 +134,6 @@ mod tests {
         };
         let image = Image::shrink(&[1, 2, 3, 0], (1, 1), &layout, PREVIEW_LIMIT).unwrap();
         assert_eq!(image.pixels, [[3, 2, 1, 255]]);
-        let mut pixels = [[1, 2, 3, 0]];
-        layout.normalize(&mut pixels);
-        assert_eq!(pixels, [[3, 2, 1, 255]]);
     }
 
     #[test]

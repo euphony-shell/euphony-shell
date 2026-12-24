@@ -3,7 +3,6 @@ pub mod canvas;
 pub mod clock;
 pub mod config;
 pub mod favorites;
-pub mod genie;
 pub mod icons;
 pub mod image;
 pub mod notch;

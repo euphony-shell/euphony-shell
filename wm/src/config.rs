@@ -2,6 +2,7 @@ use std::time::Duration;
 
 pub const TERMINAL: &str = "foot";
 pub const BROWSER: &str = "xdg-open http://";
+pub const COMPONENTS: &str = "euphony-ui";
 pub const LAUNCHER: &str = "euphony-ui orbit";
 pub const LAUNCHER_PATIENCE: Duration = Duration::from_secs(2);
 pub const TRUSTED_PROGRAM: &str = "euphony-ui";
@@ -33,3 +34,14 @@ pub const SNAP_GAP: i32 = 8;
 pub const SNAP_REACH: f64 = 32.0;
 pub const SNAP_TOP_REACH: f64 = 22.0;
 pub const SNAP_TINT: [f32; 4] = [0.185, 0.139, 0.2, 0.22];
+
+pub const FLIGHT_SECONDS: f64 = 0.72;
+pub const NOTCH_DEPTH: f64 = 16.0;
+pub const STAR_SIZE: f64 = 120.0;
+pub const STAR_COLOR: [f32; 3] = [0.84, 0.63, 0.92];
+pub const TRAIL_LENGTH: usize = 12;
+pub const TRAIL_SPACING: f64 = 0.013;
+pub const WAVE_COUNT: usize = 2;
+pub const WAVE_DELAY: f64 = 0.1;
+pub const WAVE_SECONDS: f64 = 0.75;
+pub const WAVE_SIZE: f64 = 760.0;

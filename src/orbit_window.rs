@@ -10,7 +10,7 @@ use euphony_ui::{
     config::{DRIFT_FRAME, SCROLL_STEP, SPACE},
     favorites, icons,
     orbit::{Action, Direction, OpenWindow, Orbit},
-    remote,
+    remote::Remote,
     spring::FrameClock,
     text::Text,
 };
@@ -230,6 +230,8 @@ impl Window {
         self.frame_pending = true;
     }
 
+    fn outputs_changed(&mut self) {}
+
     fn save_favorites(&self, before: &[String]) {
         if self.orbit.favorites() != before
             && let Err(error) = favorites::save(self.orbit.favorites())
@@ -263,7 +265,9 @@ impl Window {
                 }
             }
             Some(Action::Focus(window)) => {
-                if let Err(error) = remote::focus(&window) {
+                let asked =
+                    Remote::connect().and_then(|mut remote| remote.ask(&format!("focus {window}")));
+                if let Err(error) = asked {
                     eprintln!("failed to switch to window {window}: {error}");
                 }
             }

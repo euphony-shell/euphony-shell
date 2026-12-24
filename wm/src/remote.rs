@@ -1,14 +1,26 @@
 use std::{
     error::Error,
     ffi::OsStr,
-    fs, io,
-    os::unix::net::UnixDatagram,
+    fs,
+    io::{self, Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
 };
 
-use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic};
+use smithay::{
+    desktop::Window,
+    output::Output,
+    reexports::{
+        calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic},
+        wayland_protocols::xdg::shell::server::xdg_toplevel::State,
+    },
+};
 
-use crate::state::Euphony;
+use crate::{
+    snap::snapped,
+    state::Euphony,
+    windows::{is_filled, is_fullscreen},
+};
 
 const LONGEST_REQUEST: usize = 256;
 
@@ -16,15 +28,31 @@ pub struct Remote {
     path: PathBuf,
 }
 
+#[derive(Default)]
+pub struct Watchers {
+    streams: Vec<UnixStream>,
+    told: Vec<String>,
+}
+
 #[derive(Debug, PartialEq)]
 enum Request<'a> {
     Focus(&'a str),
+    Close(&'a str),
+    Maximize(&'a str),
+    Minimize(&'a str),
+    Restore(&'a str),
+    Watch,
 }
 
 impl<'a> Request<'a> {
     fn parse(text: &'a str) -> Option<Self> {
-        match text.trim_end().split_once(' ')? {
-            ("focus", identifier) => Some(Self::Focus(identifier)),
+        match text.split_once(' ') {
+            Some(("focus", window)) => Some(Self::Focus(window)),
+            Some(("close", window)) => Some(Self::Close(window)),
+            Some(("maximize", window)) => Some(Self::Maximize(window)),
+            Some(("minimize", window)) => Some(Self::Minimize(window)),
+            Some(("restore", screen)) => Some(Self::Restore(screen)),
+            None if text == "watch" => Some(Self::Watch),
             _ => None,
         }
     }
@@ -43,16 +71,19 @@ impl Remote {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
-        let socket = UnixDatagram::bind(&path)?;
-        socket.set_nonblocking(true)?;
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
         handle.insert_source(
-            Generic::new(socket, Interest::READ, Mode::Level),
-            |_, socket, state| {
-                let mut message = [0; LONGEST_REQUEST];
-                match socket.recv(&mut message) {
-                    Ok(length) => state.obey(&message[..length]),
+            Generic::new(listener, Interest::READ, Mode::Level),
+            |_, listener, state| {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(error) = state.serve(stream) {
+                            eprintln!("cannot serve a component: {error}");
+                        }
+                    }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => eprintln!("cannot read a request: {error}"),
+                    Err(error) => eprintln!("cannot accept a component: {error}"),
                 }
                 Ok(PostAction::Continue)
             },
@@ -67,17 +98,137 @@ impl Drop for Remote {
     }
 }
 
+impl Watchers {
+    pub fn tell(&mut self, news: &str) {
+        self.streams
+            .retain_mut(|stream| stream.write_all(news.as_bytes()).is_ok());
+    }
+}
+
 impl Euphony {
-    fn obey(&mut self, message: &[u8]) {
-        let request = std::str::from_utf8(message).ok().and_then(Request::parse);
+    fn serve(&mut self, stream: UnixStream) -> Result<(), Box<dyn Error>> {
+        stream.set_nonblocking(true)?;
+        let mut unread: Vec<u8> = Vec::new();
+        self.handle.insert_source(
+            Generic::new(stream, Interest::READ, Mode::Level),
+            move |_, stream, state| {
+                let mut chunk = [0; LONGEST_REQUEST];
+                let length = match (&**stream).read(&mut chunk) {
+                    Ok(0) => return Ok(PostAction::Remove),
+                    Ok(length) => length,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(PostAction::Continue);
+                    }
+                    Err(_) => return Ok(PostAction::Remove),
+                };
+                unread.extend(&chunk[..length]);
+                while let Some(end) = unread.iter().position(|&byte| byte == b'\n') {
+                    let line: Vec<u8> = unread.drain(..=end).collect();
+                    state.obey(&line[..end], stream);
+                }
+                Ok(if unread.len() > LONGEST_REQUEST {
+                    PostAction::Remove
+                } else {
+                    PostAction::Continue
+                })
+            },
+        )?;
+        Ok(())
+    }
+
+    fn obey(&mut self, line: &[u8], stream: &UnixStream) {
+        let Some(request) = std::str::from_utf8(line).ok().and_then(Request::parse) else {
+            eprintln!("ignored an unknown request");
+            return;
+        };
         match request {
-            Some(Request::Focus(identifier)) => {
-                if let Some(window) = self.window_named(identifier) {
+            Request::Focus(name) => {
+                if let Some(window) = self.window_named(name) {
                     self.reveal(&window);
                 }
             }
-            None => eprintln!("ignored an unknown request"),
+            Request::Close(name) => {
+                if let Some(toplevel) = self.window_named(name).as_ref().and_then(Window::toplevel)
+                {
+                    toplevel.send_close();
+                }
+            }
+            Request::Maximize(name) => {
+                let window = self.window_named(name);
+                if let Some(toplevel) = window.and_then(|window| window.toplevel().cloned()) {
+                    let on = !is_filled(&toplevel);
+                    self.fill(&toplevel, State::Maximized, on, None);
+                }
+            }
+            Request::Minimize(name) => {
+                if let Some(window) = self.window_named(name) {
+                    self.minimize(&window);
+                }
+            }
+            Request::Restore(screen) => {
+                if let Some(window) = self.stars.latest_on(screen) {
+                    self.restore(&window);
+                }
+            }
+            Request::Watch => match stream.try_clone() {
+                Ok(stream) => {
+                    self.watchers.streams.push(stream);
+                    self.watchers.told.clear();
+                }
+                Err(error) => eprintln!("cannot keep a component informed: {error}"),
+            },
         }
+    }
+
+    pub fn inform_watchers(&mut self) {
+        if self.watchers.streams.is_empty() {
+            return;
+        }
+        let statuses: Vec<String> = self
+            .space
+            .outputs()
+            .map(|output| self.status_of(output))
+            .collect();
+        let news: String = statuses
+            .iter()
+            .filter(|status| !self.watchers.told.contains(status))
+            .cloned()
+            .collect();
+        if news.is_empty() {
+            return;
+        }
+        self.watchers.told = statuses;
+        self.watchers.tell(&news);
+    }
+
+    fn status_of(&self, output: &Output) -> String {
+        let windows: Vec<&Window> = self
+            .space
+            .elements()
+            .rev()
+            .filter(|window| self.screen_of(window).as_ref() == Some(output))
+            .collect();
+        let shows = |test: fn(&Window) -> bool| windows.iter().find(|window| test(window)).copied();
+        let covering = shows(|window| window.toplevel().is_some_and(is_fullscreen));
+        let filling =
+            shows(|window| window.toplevel().is_some_and(is_filled) || snapped(window).is_some());
+        let (mode, window) = match (covering, filling) {
+            (Some(window), _) => ("covered", Some(window)),
+            (None, Some(window)) => ("filled", Some(window)),
+            (None, None) => ("free", None),
+        };
+        let name = window
+            .and_then(|window| self.name_of(window))
+            .unwrap_or_default();
+        let title: String = window
+            .map(|window| self.title_of(window))
+            .unwrap_or_default()
+            .chars()
+            .map(|letter| if letter.is_control() { ' ' } else { letter })
+            .collect();
+        let screen = output.name();
+        let stars = self.stars.count_on(&screen);
+        format!("screen\t{screen}\t{mode}\t{stars}\t{name}\t{title}\n")
     }
 }
 
@@ -87,7 +238,10 @@ mod tests {
 
     #[test]
     fn only_known_requests_are_understood() {
-        assert_eq!(Request::parse("focus abc\n"), Some(Request::Focus("abc")));
+        assert_eq!(Request::parse("focus abc"), Some(Request::Focus("abc")));
+        assert_eq!(Request::parse("close abc"), Some(Request::Close("abc")));
+        assert_eq!(Request::parse("watch"), Some(Request::Watch));
+        assert_eq!(Request::parse("watch closely"), None);
         assert_eq!(Request::parse("focus"), None);
         assert_eq!(Request::parse("erase everything"), None);
     }

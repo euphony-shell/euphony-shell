@@ -37,24 +37,13 @@ pub trait CaptureHandler {
 }
 
 pub struct Picture {
-    pub size: (u32, u32),
+    size: (u32, u32),
     buffer: Buffer,
     pool: SlotPool,
     layout: Layout,
 }
 
 impl Picture {
-    pub fn normalize(&mut self) {
-        if let Some(pixels) = self.buffer.canvas(&mut self.pool) {
-            self.layout.normalize(pixels.as_chunks_mut().0);
-        }
-    }
-
-    pub fn pixels(&mut self) -> Option<&[[u8; 4]]> {
-        let pixels = self.buffer.canvas(&mut self.pool)?;
-        Some(pixels.as_chunks().0)
-    }
-
     pub fn shrink(mut self) -> Option<Image> {
         let pixels = self.buffer.canvas(&mut self.pool)?;
         Image::shrink(pixels, self.size, &self.layout, PREVIEW_LIMIT)

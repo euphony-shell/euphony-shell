@@ -93,7 +93,7 @@ impl CompositorHandler for Euphony {
             }
             return;
         }
-        if self.desks.whereabouts(&window).is_some() {
+        if self.space.element_location(&window).is_none() {
             return;
         }
         if !self.keep_resize_anchor(&window) {
@@ -145,6 +145,7 @@ impl XdgShellHandler for Euphony {
         if let Some(window) = self.window_of(surface) {
             self.motions.forget(&window);
             self.recent.forget(&window);
+            self.stars.forget(&window);
             self.unlist_window(&window);
             self.focused.take_if(|focused| *focused == window);
             self.desks.forget(&window);
@@ -185,6 +186,12 @@ impl XdgShellHandler for Euphony {
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         self.title_changed(surface);
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.minimize(&window);
+        }
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, serial: Serial) {

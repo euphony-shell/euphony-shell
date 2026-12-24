@@ -18,6 +18,8 @@ pub mod retry;
 pub mod sabotage;
 pub mod sleep;
 pub mod snap;
+pub mod sprites;
+pub mod stars;
 pub mod state;
 pub mod switcher;
 pub mod windows;

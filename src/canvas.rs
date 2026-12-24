@@ -4,11 +4,8 @@ use tiny_skia::{FillRule, Paint, Path, PathBuilder, PixmapMut, Stroke, Transform
 
 use crate::{
     config::Rgba,
-    genie::Funnel,
     image::{Image, mix},
 };
-
-const POUR_BAND: i32 = 48;
 
 pub type Area = [i32; 4];
 
@@ -165,7 +162,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn stroke(&mut self, path: &Path, width: f32, color: Rgba, opacity: f32) {
+    pub fn stroke(&mut self, path: &Path, width: f32, color: Rgba, opacity: f32) {
         self.touch(around(path, width));
         let stroke = Stroke {
             width,
@@ -202,60 +199,6 @@ impl<'a> Canvas<'a> {
                 mix(at(upper), at(lower), between.weight)
             }
         });
-    }
-
-    pub fn pour(
-        &mut self,
-        source: &[[u8; 4]],
-        (width, height): (usize, usize),
-        funnel: &Funnel,
-        opacity: f32,
-    ) {
-        if width == 0 || source.len() < width * height {
-            return;
-        }
-        let (top, bottom) = (funnel.top.round() as i32, funnel.bottom.round() as i32);
-        let screen = [self.pixmap.width() as i32, self.pixmap.height() as i32];
-        let stride = screen[0] as usize;
-        let strength = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
-        let down = height as f32 / (bottom - top).max(1) as f32;
-        let mut band = [i32::MAX, 0, 0, 0];
-        for row in top.max(0)..bottom.min(screen[1]) {
-            let (left, right) = funnel.sides(row as f32 + 0.5);
-            let (start, end) = (left.round() as i32, right.round() as i32);
-            let (from, to) = (start.max(0), end.min(screen[0]));
-            if from >= to {
-                continue;
-            }
-            if band[0] == i32::MAX {
-                band = [from, row, to, row + 1];
-            }
-            band = [band[0].min(from), band[1], band[2].max(to), row + 1];
-            if band[3] - band[1] >= POUR_BAND {
-                self.touch(band);
-                band[0] = i32::MAX;
-            }
-            let line = ((row - top) as f32 + 0.5) * down;
-            let line = (line as usize).min(height - 1) * width;
-            let texels = &source[line..line + width];
-            let step = ((width as u64) << 32) / (end - start) as u64;
-            let mut position = step * (from - start) as u64 + step / 2;
-            let first = row as usize * stride;
-            let pixels =
-                &mut self.pixmap.data_mut()[(first + from as usize) * 4..(first + to as usize) * 4];
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                let color = texels[(position >> 32) as usize];
-                position += step;
-                *pixel = if strength == 256 {
-                    color
-                } else {
-                    mix(0, u32::from_le_bytes(color), strength).to_le_bytes()
-                };
-            }
-        }
-        if band[0] != i32::MAX {
-            self.touch(band);
-        }
     }
 
     pub fn panel(&mut self, frame: [f32; 4], radius: f32, [r, g, b, a]: Rgba, opacity: f32) {
@@ -422,42 +365,6 @@ mod tests {
         canvas.panel([4.0, 4.0, 20.0, 20.0], 5.0, [10, 20, 30, 255], 1.0);
         assert_eq!(pixels[(9 * 32 + 14) * 4..][..4], [30, 20, 10, 255]);
         assert!(pixels[10 * 32 * 4..].iter().all(|&byte| byte == 0));
-    }
-
-    #[test]
-    fn poured_images_match_the_window_and_are_erased_later() {
-        let window = crate::genie::centered((64.0, 64.0), (32.0, 20.0));
-        let mouth = [28.0, 0.0, 8.0, 4.0];
-        let image = Image {
-            pixels: (0..640)
-                .map(|index| [(index % 251) as u8, 7, 9, 255])
-                .collect(),
-            width: 32,
-            height: 20,
-        };
-        let (mut pixels, mut touched) = (vec![0; 64 * 64 * 4], Vec::new());
-        let mut canvas = Canvas::new(&mut pixels, 64, 64, &mut touched).unwrap();
-        canvas.pour(
-            &image.pixels,
-            (32, 20),
-            &Funnel::at(0.0, window, mouth),
-            1.0,
-        );
-        let at = |x: usize, y: usize| pixels[(y * 64 + x) * 4..][..4].to_vec();
-        assert_eq!(at(16, 22), image.pixels[0]);
-        assert_eq!(at(47, 41), image.pixels[639]);
-        assert_eq!(at(15, 22), [0; 4]);
-        for step in 1..=20 {
-            let mut canvas = Canvas::new(&mut pixels, 64, 64, &mut touched).unwrap();
-            canvas.pour(
-                &image.pixels,
-                (32, 20),
-                &Funnel::at(step as f32 / 20.0, window, mouth),
-                0.5,
-            );
-        }
-        Canvas::new(&mut pixels, 64, 64, &mut touched).unwrap();
-        assert!(pixels.iter().all(|&byte| byte == 0));
     }
 
     #[test]

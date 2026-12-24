@@ -10,19 +10,20 @@ A Wayland window manager and desktop shell written in Rust. It aims for full con
 | Program | Folder | What it does |
 |---|---|---|
 | `euphony-shell` | `wm/` | The window manager, built on [Smithay](https://github.com/Smithay/smithay) |
-| `euphony-ui` | `src/` | Prototypes of the notch (clock and calendar) and Orbit (launcher) |
+| `euphony-ui` | `src/` | Horizon (the notch that becomes a bar) and Orbit (the launcher) |
 
 The window manager can currently:
 
 - drive several screens, each on its own graphics card and frame schedule
 - run native Wayland applications, with keyboard, mouse and touchpad
 - survive switching terminals, unplugging a monitor, and suspend
+- minimize a window into a star that flies into the notch
 - return windows to their monitor when it is plugged back in
 - move, resize, maximize and fullscreen windows, with motion that can turn around midway
 - show layer-shell panels such as Orbit, with previews of open windows
 - snap windows to halves and quarters, and keep separate workspaces on every screen
 
-X11 applications, minimizing and a panel are not there yet.
+X11 applications, notifications and quick settings are not there yet.
 
 ## Building
 

@@ -1,6 +1,5 @@
 mod backdrop;
 mod capture;
-mod flight;
 mod frames;
 mod notch_window;
 mod orbit_window;

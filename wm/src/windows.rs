@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use smithay::{
-    desktop::Window,
+    desktop::{Window, layer_map_for_output},
     output::Output,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
     utils::{Logical, Point, Rectangle, Size},
@@ -30,7 +30,54 @@ pub fn is_filled(toplevel: &ToplevelSurface) -> bool {
     })
 }
 
+pub fn is_fullscreen(toplevel: &ToplevelSurface) -> bool {
+    toplevel.with_pending_state(|state| state.states.contains(State::Fullscreen))
+}
+
 impl Euphony {
+    pub fn work_area(&self, output: &Output) -> Option<Rect> {
+        let whole = self.space.output_geometry(output)?;
+        let mut room = layer_map_for_output(output).non_exclusive_zone();
+        room.loc += whole.loc;
+        Some(room)
+    }
+
+    pub fn room_for(&self, toplevel: &ToplevelSurface, output: &Output) -> Option<Rect> {
+        if is_fullscreen(toplevel) {
+            self.space.output_geometry(output)
+        } else {
+            self.work_area(output)
+        }
+    }
+
+    pub fn arranged_place(&self, window: &Window, output: &Output) -> Option<Rect> {
+        let toplevel = window.toplevel()?;
+        let room = self.room_for(toplevel, output)?;
+        if is_filled(toplevel) {
+            Some(room)
+        } else {
+            snapped(window).map(|side| side.rect(room))
+        }
+    }
+
+    pub fn rearrange(&mut self, output: &Output) {
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in windows {
+            if self.screen_of(&window).as_ref() != Some(output) {
+                continue;
+            }
+            let goal = self.arranged_place(&window, output);
+            let place = self.space.element_geometry(&window);
+            if let (Some(goal), Some(place), Some(toplevel)) = (goal, place, window.toplevel())
+                && goal != place
+            {
+                toplevel.with_pending_state(|pending| pending.size = Some(goal.size));
+                toplevel.send_pending_configure();
+                self.move_smoothly(&window, place, goal);
+            }
+        }
+    }
+
     pub fn fill(
         &mut self,
         toplevel: &ToplevelSurface,
@@ -42,11 +89,10 @@ impl Euphony {
             return;
         };
         let place = self.space.element_geometry(&window);
-        let area = output
+        let output = output
             .or_else(|| self.screen_of(&window))
-            .or_else(|| self.active_output())
-            .and_then(|output| self.space.output_geometry(&output));
-        let Some(area) = area else {
+            .or_else(|| self.active_output());
+        let Some(output) = output else {
             return;
         };
         let was_filled = is_filled(toplevel);
@@ -64,6 +110,9 @@ impl Euphony {
         if filled {
             set_snapped(&window, None);
         }
+        let Some(area) = self.room_for(toplevel, &output) else {
+            return;
+        };
         let goal = match (filled, was_filled) {
             (true, _) => Some(area),
             (false, true) => Some(restored(before(&window).take(), area)),
@@ -98,6 +147,10 @@ impl Euphony {
             return;
         };
         self.homes.retain(|home| &home.window != window);
+        self.move_smoothly(window, place, goal);
+    }
+
+    fn move_smoothly(&mut self, window: &Window, place: Rect, goal: Rect) {
         self.motions
             .begin(window, place, goal, self.clock.now().into());
         self.space.relocate_element(window, goal.loc);
@@ -119,9 +172,10 @@ impl Euphony {
         };
         let Some((from, to)) = self.screen_of(&window).and_then(|output| {
             let target = self.screen_beside(&output, step)?;
+            let toplevel = window.toplevel()?;
             Some((
-                self.space.output_geometry(&output)?,
-                self.space.output_geometry(&target)?,
+                self.room_for(toplevel, &output)?,
+                self.room_for(toplevel, &target)?,
             ))
         }) else {
             return;
@@ -152,11 +206,7 @@ impl Euphony {
     }
 
     pub fn look(&mut self, towards: Side) {
-        let fullscreen = |window: &Window| {
-            window.toplevel().is_some_and(|toplevel| {
-                toplevel.with_pending_state(|state| state.states.contains(State::Fullscreen))
-            })
-        };
+        let fullscreen = |window: &Window| window.toplevel().is_some_and(is_fullscreen);
         let next = self
             .active_window()
             .filter(|window| !fullscreen(window))
@@ -209,7 +259,7 @@ impl Euphony {
         };
         let area = self
             .screen_of(window)
-            .and_then(|output| self.space.output_geometry(&output));
+            .and_then(|output| self.work_area(&output));
         let (Some(place), Some(area)) = (self.space.element_geometry(window), area) else {
             return;
         };

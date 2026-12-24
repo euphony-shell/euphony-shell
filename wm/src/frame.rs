@@ -8,6 +8,7 @@ use smithay::{
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             solid::SolidColorRenderElement,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+            texture::TextureRenderElement,
             utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
         },
     },
@@ -23,6 +24,8 @@ use crate::{
     motion::Motions,
     panels::{ABOVE, BELOW},
     snap::Preview,
+    sprites::{Gallery, Picture},
+    stars::{Spot, Stars},
 };
 
 smithay::backend::renderer::element::render_elements! {
@@ -31,6 +34,7 @@ smithay::backend::renderer::element::render_elements! {
     Moving=RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
     Arrow=MemoryRenderBufferRenderElement<R>,
     Tint=SolidColorRenderElement,
+    Effect=TextureRenderElement<R::TextureId>,
 }
 
 pub struct Scene<'a> {
@@ -41,6 +45,8 @@ pub struct Scene<'a> {
     pub motions: &'a Motions,
     pub desks: &'a Desks,
     pub preview: Option<&'a Preview>,
+    pub stars: &'a Stars,
+    pub gallery: &'a Gallery,
 }
 
 impl Scene<'_> {
@@ -62,6 +68,7 @@ impl Scene<'_> {
                 &mut elements,
             );
         }
+        self.gallery.hang(renderer);
         let desk = self.desks.on(output);
         let layers = desk.map(|desk| desk.layers()).unwrap_or_default();
         let carried = desk.and_then(|desk| desk.carried());
@@ -75,8 +82,10 @@ impl Scene<'_> {
             scale,
             renderer,
             elements,
+            effects: 0,
         };
         view.push_panels(output, ABOVE);
+        self.push_stars(&mut view, output);
         let mut windows = self.space.elements().rev().peekable();
         if let Some(carried) = carried {
             self.push_mapped(&mut view, carried, 0.0);
@@ -100,7 +109,7 @@ impl Scene<'_> {
                 let place = Rectangle::new(area.loc + *offset, window.geometry().size);
                 let mut rect = place.to_f64();
                 rect.loc.y += layer.shift * height;
-                view.push(window, place, Some(rect));
+                view.push(window, place, Some(rect), 1.0);
             }
         }
         view.push_panels(output, BELOW);
@@ -128,6 +137,9 @@ impl Scene<'_> {
         R: Renderer + ImportAll + ImportMem,
         R::TextureId: Texture + Clone + Send + 'static,
     {
+        if self.stars.flying(window) {
+            return;
+        }
         let Some(place) = self.space.element_geometry(window) else {
             return;
         };
@@ -145,7 +157,48 @@ impl Scene<'_> {
                 .is_some_and(|bbox| bbox.overlaps(view.area)),
         };
         if visible {
-            view.push(window, place, shown);
+            view.push(window, place, shown, 1.0);
+        }
+    }
+
+    fn push_stars<R>(&self, view: &mut View<'_, R>, output: &Output)
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Texture + Clone + Send + 'static,
+    {
+        for flight in self
+            .stars
+            .flights
+            .iter()
+            .filter(|flight| flight.is_on(output))
+        {
+            if let Some(star) = flight.star() {
+                view.push_spot(self.gallery, Picture::Star, &star);
+            }
+            for spark in flight.trail() {
+                view.push_spot(self.gallery, Picture::Spark, &spark);
+            }
+        }
+        for wave in self
+            .stars
+            .waves
+            .iter()
+            .rev()
+            .filter(|wave| wave.is_on(output))
+        {
+            for ring in wave.rings() {
+                view.push_spot(self.gallery, Picture::Bubble, &ring);
+            }
+        }
+        for flight in self
+            .stars
+            .flights
+            .iter()
+            .filter(|flight| flight.is_on(output))
+        {
+            if let Some((rect, alpha)) = flight.body() {
+                view.push(&flight.window, flight.place, Some(rect), alpha);
+            }
         }
     }
 
@@ -226,6 +279,7 @@ struct View<'a, R: Renderer + ImportAll + ImportMem> {
     scale: Scale<f64>,
     renderer: &'a mut R,
     elements: Vec<Element<R>>,
+    effects: usize,
 }
 
 impl<R> View<'_, R>
@@ -233,6 +287,29 @@ where
     R: Renderer + ImportAll + ImportMem,
     R::TextureId: Texture + Clone + Send + 'static,
 {
+    fn push_spot(&mut self, gallery: &Gallery, picture: Picture, spot: &Spot) {
+        let half = Point::from((spot.size / 2.0, spot.size / 2.0));
+        let rect = Rectangle::new(spot.center - half, (spot.size, spot.size).into());
+        self.push_picture(gallery, picture, rect, spot.alpha);
+    }
+
+    fn push_picture(
+        &mut self,
+        gallery: &Gallery,
+        picture: Picture,
+        rect: Rectangle<f64, Logical>,
+        alpha: f32,
+    ) {
+        if !rect.overlaps(self.area.to_f64()) {
+            return;
+        }
+        let corner = (rect.loc - self.area.loc.to_f64()).to_physical(self.scale);
+        let size = rect.size.to_i32_round();
+        let shown = gallery.show(&*self.renderer, picture, self.effects, corner, size, alpha);
+        self.effects += 1;
+        self.elements.extend(shown.map(Element::Effect));
+    }
+
     fn push_panels(&mut self, output: &Output, layers: [Layer; 2]) {
         let map = layer_map_for_output(output);
         for panel in layers
@@ -256,6 +333,7 @@ where
         window: &Window,
         place: Rectangle<i32, Logical>,
         shown: Option<Rectangle<f64, Logical>>,
+        alpha: f32,
     ) {
         let scale = self.scale;
         let corner = (place.loc - self.area.loc).to_physical_precise_round(scale);
@@ -265,7 +343,7 @@ where
             self.renderer,
             corner - shadow,
             scale,
-            1.0,
+            alpha,
         );
         let Some(rect) = shown else {
             self.elements

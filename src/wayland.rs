@@ -59,6 +59,7 @@ macro_rules! wayland_handlers {
                 _: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
                 _: smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput,
             ) {
+                self.outputs_changed();
             }
 
             fn update_output(
@@ -67,6 +68,7 @@ macro_rules! wayland_handlers {
                 _: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
                 _: smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput,
             ) {
+                self.outputs_changed();
             }
 
             fn output_destroyed(
@@ -75,6 +77,7 @@ macro_rules! wayland_handlers {
                 _: &smithay_client_toolkit::reexports::client::QueueHandle<Self>,
                 _: smithay_client_toolkit::reexports::client::protocol::wl_output::WlOutput,
             ) {
+                self.outputs_changed();
             }
         }
 

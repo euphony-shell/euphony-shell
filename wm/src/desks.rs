@@ -317,6 +317,9 @@ impl Euphony {
     }
 
     pub fn reveal(&mut self, window: &Window) {
+        if self.restore(window) {
+            return;
+        }
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         for output in outputs {
             self.tidy_desks(&output);

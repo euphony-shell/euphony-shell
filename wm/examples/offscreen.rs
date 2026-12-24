@@ -2,7 +2,8 @@ use std::{
     error::Error,
     fs::File,
     io::Write,
-    os::unix::net::UnixDatagram,
+    os::unix::net::UnixStream,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -31,6 +32,7 @@ use smithay::{
 
 const SIZE: (i32, i32) = (1920, 1080);
 const REFRESH: i32 = 60_000;
+const PATIENCE: Duration = Duration::from_secs(5);
 const WATCH: Duration = Duration::from_secs(10);
 const HALFWAY: Duration = Duration::from_millis(75);
 const STEP: Duration = Duration::from_millis(16);
@@ -107,6 +109,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     check_snapping(&mut studio)?;
     check_desks(&mut studio, &picture)?;
     check_launcher(&mut studio, &picture)?;
+    check_bar(&mut studio, &picture)?;
 
     let output = studio.output.clone();
     let place = |state: &Euphony| {
@@ -449,11 +452,154 @@ fn check_launcher(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Erro
     let folder = std::env::var("XDG_RUNTIME_DIR")?;
     let address = format!("{folder}/euphony-{}", studio.state.socket.display());
     let name = studio.state.name_of(&window).unwrap();
-    UnixDatagram::unbound()?.send_to(format!("focus {name}").as_bytes(), address)?;
+    UnixStream::connect(address)?.write_all(format!("focus {name}\n").as_bytes())?;
     studio.pause(Duration::from_millis(100))?;
     studio.slide()?;
     assert_eq!(studio.state.active_window(), Some(window));
     println!("ok: choosing a window on another desk goes there");
+    Ok(())
+}
+
+fn check_bar(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let window = studio.state.space.elements().next().unwrap().clone();
+    let free = studio.rect(&window);
+    let screen = Rectangle::from_size(SIZE.into());
+    let output = studio.output.clone();
+    let room = move |state: &Euphony| state.work_area(&output).unwrap();
+
+    let mut components = Command::new("euphony-ui")
+        .env("WAYLAND_DISPLAY", &studio.state.socket)
+        .spawn()?;
+    studio.wait_for("the bar reserves its space", {
+        let room = room.clone();
+        move |state| room(state).size.h < SIZE.1
+    })?;
+    let room = room(&studio.state);
+    studio.pause(Duration::from_millis(500))?;
+    studio.save(&format!("{picture}.notch.ppm"))?;
+
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), room);
+    studio.pause(Duration::from_millis(700))?;
+    studio.save(&format!("{picture}.bar.ppm"))?;
+    println!("ok: a maximized window stops below the bar");
+
+    studio.tap(&[LOGO, F11]);
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), screen);
+    studio.pause(Duration::from_millis(700))?;
+    studio.save(&format!("{picture}.covered.ppm"))?;
+    studio.tap(&[LOGO, F11]);
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), room);
+    println!("ok: fullscreen covers the bar and gives it back");
+
+    let click = |studio: &mut Studio, x: f64| {
+        let time = InputTime::now();
+        studio.state.move_pointer((x, 16.0).into(), time);
+        studio
+            .state
+            .press_button(LEFT_BUTTON, ButtonState::Pressed, time);
+        studio
+            .state
+            .press_button(LEFT_BUTTON, ButtonState::Released, time);
+    };
+    studio.pause(Duration::from_millis(400))?;
+    click(studio, 960.0);
+    studio.pause(Duration::from_millis(700))?;
+    studio.save(&format!("{picture}.calendar.ppm"))?;
+    click(studio, 1864.0);
+    studio.pause(Duration::from_millis(200))?;
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), free);
+    println!("ok: the button in the bar restores the window");
+
+    check_stars(studio, picture, &window)?;
+
+    studio.tap(&[LOGO, SHIFT, LEFT]);
+    studio.follow(&window)?;
+    assert!(studio.rect(&window).loc.y >= room.loc.y);
+    studio.tap(&[LOGO, T]);
+    studio.wait_for("a second window opens", |state| {
+        state.space.elements().count() == 2
+    })?;
+    studio.state.focus(Some(window.clone()));
+    studio.pause(Duration::from_millis(500))?;
+    click(studio, 1896.0);
+    studio.wait_for("the button in the bar closes its window", |state| {
+        state.space.elements().count() == 1
+    })?;
+    assert!(!studio.state.space.elements().any(|other| other == &window));
+    components.kill()?;
+    components.wait()?;
+    studio.pause(Duration::from_millis(200))?;
+    studio
+        .state
+        .move_pointer((600.0, 400.0).into(), InputTime::now());
+    Ok(())
+}
+
+fn check_stars(studio: &mut Studio, picture: &str, window: &Window) -> Result<(), Box<dyn Error>> {
+    let place = studio.rect(window);
+    let progress = |studio: &Studio| {
+        let flight = studio.state.stars.flights.first();
+        flight.map(|flight| flight.progress())
+    };
+    studio.state.minimize(window);
+    assert_eq!(studio.state.space.elements().count(), 0);
+    let mut worst = Duration::ZERO;
+    for (name, share) in [("shrink", 0.27), ("fly", 0.62), ("near", 0.8)] {
+        while progress(studio).is_some_and(|progress| progress < share) {
+            let begun = Instant::now();
+            studio.step()?;
+            worst = worst.max(begun.elapsed());
+        }
+        studio.save(&format!("{picture}.star-{name}.ppm"))?;
+    }
+    studio.wait_for("the star reaches the notch", |state| {
+        !state.stars.waves.is_empty()
+    })?;
+    studio.pause(Duration::from_millis(170))?;
+    studio.save(&format!("{picture}.star-wave.ppm"))?;
+    studio.pause(Duration::from_millis(1200))?;
+    assert!(!studio.state.animating());
+    studio.save(&format!("{picture}.star-gone.ppm"))?;
+    println!("ok: the wave fades and nothing keeps drawing, slowest step {worst:?}");
+
+    let time = InputTime::now();
+    studio.state.move_pointer((960.0, 16.0).into(), time);
+    studio
+        .state
+        .press_button(RIGHT_BUTTON, ButtonState::Pressed, time);
+    studio
+        .state
+        .press_button(RIGHT_BUTTON, ButtonState::Released, time);
+    studio.wait_for("right-clicking the notch calls the window back", |state| {
+        state
+            .stars
+            .flights
+            .first()
+            .is_some_and(|flight| flight.progress() < 0.4)
+    })?;
+    let before = progress(studio).unwrap();
+    studio.state.minimize(window);
+    studio.step()?;
+    let turned = progress(studio).unwrap();
+    assert!(
+        (turned - before).abs() < 0.1,
+        "jumped from {before} to {turned}"
+    );
+    studio.pause(Duration::from_millis(100))?;
+    assert!(progress(studio).unwrap() > turned);
+    println!("ok: a star can turn around on its way");
+
+    studio.pause(Duration::from_millis(1500))?;
+    studio.tap(&[LOGO, TAB]);
+    studio.pause(Duration::from_millis(1500))?;
+    assert_eq!(studio.rect(window), place);
+    assert_eq!(studio.state.active_window().as_ref(), Some(window));
+    println!("ok: Super+Tab restores a minimized window in place");
     Ok(())
 }
 
@@ -531,7 +677,10 @@ impl Studio {
     fn follow(&mut self, window: &Window) -> Result<(u32, f64), Box<dyn Error>> {
         let mut last = self.shown(window);
         let mut largest = 0.0_f64;
-        for steps in 0..400 {
+        let begun = Instant::now();
+        let mut steps = 0;
+        while begun.elapsed() < PATIENCE {
+            steps += 1;
             self.step()?;
             let now = self.shown(window);
             largest = largest.max((now.loc.x - last.loc.x).abs());
@@ -545,7 +694,10 @@ impl Studio {
     }
 
     fn slide(&mut self) -> Result<u32, Box<dyn Error>> {
-        for steps in 0..400 {
+        let begun = Instant::now();
+        let mut steps = 0;
+        while begun.elapsed() < PATIENCE {
+            steps += 1;
             self.step()?;
             if !self.state.desks.sliding() {
                 self.run(5)?;
@@ -604,7 +756,8 @@ impl Studio {
         what: &str,
         reached: impl Fn(&Euphony) -> bool,
     ) -> Result<(), Box<dyn Error>> {
-        for _ in 0..400 {
+        let begun = Instant::now();
+        while begun.elapsed() < PATIENCE {
             self.step()?;
             if reached(&self.state) {
                 println!("ok: {what}");

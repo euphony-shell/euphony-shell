@@ -49,7 +49,8 @@ impl WlrLayerShellHandler for Euphony {
     }
 
     fn layer_destroyed(&mut self, surface: PanelSurface) {
-        for output in self.space.outputs() {
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in &outputs {
             let mut map = layer_map_for_output(output);
             let panel = map
                 .layers()
@@ -57,6 +58,9 @@ impl WlrLayerShellHandler for Euphony {
                 .cloned();
             if let Some(panel) = panel {
                 map.unmap_layer(&panel);
+                map.arrange();
+                drop(map);
+                self.rearrange(output);
             }
         }
         self.refresh_keyboard();
@@ -79,8 +83,9 @@ impl Euphony {
         let Some(output) = output else {
             return false;
         };
-        {
+        let room = {
             let mut map = layer_map_for_output(&output);
+            let room = map.non_exclusive_zone();
             map.arrange();
             let greeted = with_states(root, |states| {
                 states
@@ -93,6 +98,10 @@ impl Euphony {
             {
                 panel.layer_surface().send_configure();
             }
+            room
+        };
+        if layer_map_for_output(&output).non_exclusive_zone() != room {
+            self.rearrange(&output);
         }
         self.refresh_keyboard();
         let under = self.surface_under(self.pointer_location());

@@ -99,6 +99,10 @@ impl Euphony {
         }
     }
 
+    pub fn title_of(&self, window: &Window) -> String {
+        names(window).0
+    }
+
     pub fn name_of(&self, window: &Window) -> Option<String> {
         listed(window).map(ForeignToplevelHandle::identifier)
     }
@@ -107,6 +111,7 @@ impl Euphony {
         self.space
             .elements()
             .chain(self.desks.parked())
+            .chain(self.stars.hidden())
             .find(|window| listed(window).is_some_and(|handle| handle.identifier() == identifier))
             .cloned()
     }

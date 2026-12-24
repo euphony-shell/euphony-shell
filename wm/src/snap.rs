@@ -12,7 +12,7 @@ use crate::{
     desks::Goal,
     motion::{Glide, Slide},
     state::Euphony,
-    windows::{before, is_filled},
+    windows::{before, is_filled, is_fullscreen},
 };
 
 type Rect = Rectangle<i32, Logical>;
@@ -182,9 +182,7 @@ impl Euphony {
         let Some(window) = self.active_window() else {
             return;
         };
-        let fullscreen = window.toplevel().is_some_and(|toplevel| {
-            toplevel.with_pending_state(|state| state.states.contains(State::Fullscreen))
-        });
+        let fullscreen = window.toplevel().is_some_and(is_fullscreen);
         let push = match snapped(&window) {
             _ if fullscreen => Push::Further,
             Some(side) => side.pushed(towards),
@@ -205,7 +203,7 @@ impl Euphony {
     pub fn snap(&mut self, window: &Window, side: Side) {
         let area = self
             .screen_of(window)
-            .and_then(|output| self.space.output_geometry(&output));
+            .and_then(|output| self.work_area(&output));
         let (Some(area), Some(toplevel)) = (area, window.toplevel()) else {
             return;
         };
@@ -224,12 +222,10 @@ impl Euphony {
     }
 
     pub fn aim(&mut self, window: &Window, pointer: Point<f64, Logical>) {
-        let area = self
-            .space
-            .output_under(pointer)
-            .next()
-            .and_then(|output| self.space.output_geometry(output));
-        let zone = area.and_then(|area| Some((Zone::at(pointer, area)?, area)));
+        let area = self.space.output_under(pointer).next().and_then(|output| {
+            Some((self.space.output_geometry(output)?, self.work_area(output)?))
+        });
+        let zone = area.and_then(|(area, room)| Some((Zone::at(pointer, area)?, room)));
         let Some(place) = self.space.element_geometry(window) else {
             return;
         };

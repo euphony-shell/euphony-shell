@@ -53,10 +53,11 @@ use crate::{
     motion::Motions,
     panels::{ABOVE, BELOW},
     previews::{Photo, trusted},
-    remote::Remote,
+    remote::{Remote, Watchers},
     snap::Preview,
+    sprites::Gallery,
+    stars::Stars,
     switcher::Recent,
-    windows::is_filled,
 };
 
 pub struct Home {
@@ -82,11 +83,14 @@ pub struct Euphony {
     pub desks: Desks,
     pub active_screen: Option<Output>,
     pub recent: Recent,
+    pub stars: Stars,
+    pub gallery: Gallery,
     pub focused: Option<Window>,
     pub launching: Option<Instant>,
     pub super_alone: bool,
     pub photos: Vec<Photo>,
     pub capture_sessions: Vec<Session>,
+    pub watchers: Watchers,
     pub popups: PopupManager,
     pub cursor: CursorImageStatus,
     pub arrow: MemoryRenderBuffer,
@@ -159,11 +163,14 @@ impl Euphony {
             desks: Desks::default(),
             active_screen: None,
             recent: Recent::default(),
+            stars: Stars::default(),
+            gallery: Gallery::default(),
             focused: None,
             launching: None,
             super_alone: false,
             photos: Vec::new(),
             capture_sessions: Vec::new(),
+            watchers: Watchers::default(),
             popups: PopupManager::default(),
             cursor: CursorImageStatus::default_named(),
             arrow: cursor::arrow(),
@@ -180,7 +187,11 @@ impl Euphony {
             _remote: remote,
             xdg_shell_state: XdgShellState::new_with_capabilities::<Self>(
                 &dh,
-                [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
+                [
+                    WmCapabilities::Minimize,
+                    WmCapabilities::Maximize,
+                    WmCapabilities::Fullscreen,
+                ],
             ),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
             data_device_state: DataDeviceState::new::<Self>(&dh),
@@ -198,6 +209,7 @@ impl Euphony {
         self.space.refresh();
         self.popups.cleanup();
         self.develop_photos();
+        self.inform_watchers();
         if let Err(error) = self.display.flush_clients() {
             eprintln!("cannot send to applications: {error}");
         }
@@ -233,10 +245,14 @@ impl Euphony {
             .advance(now, |window| space.element_geometry(window));
         self.desks.advance(now);
         self.advance_preview();
+        self.advance_stars();
     }
 
     pub fn animating(&self) -> bool {
-        !self.motions.is_empty() || self.desks.sliding() || self.preview_moving()
+        !self.motions.is_empty()
+            || self.desks.sliding()
+            || self.preview_moving()
+            || self.stars.moving()
     }
 
     pub fn active_window(&self) -> Option<Window> {
@@ -252,6 +268,8 @@ impl Euphony {
             motions: &self.motions,
             desks: &self.desks,
             preview: self.preview.as_ref(),
+            stars: &self.stars,
+            gallery: &self.gallery,
         }
     }
 
@@ -274,6 +292,7 @@ impl Euphony {
             .elements()
             .chain(&self.arriving)
             .chain(self.desks.parked())
+            .chain(self.stars.hidden())
             .find(|window| owns(window, surface))
             .cloned()
     }
@@ -320,7 +339,7 @@ impl Euphony {
     pub fn place(&mut self, window: Window) {
         let area = self
             .active_output()
-            .and_then(|output| self.space.output_geometry(&output))
+            .and_then(|output| self.work_area(&output))
             .unwrap_or_default();
         self.space
             .map_element(window.clone(), centered(area, window.geometry()), true);
@@ -342,24 +361,26 @@ impl Euphony {
     }
 
     pub fn fit_window(&mut self, window: &Window) {
-        let area = self
-            .screen_of(window)
-            .and_then(|output| self.space.output_geometry(&output));
-        let (Some(area), Some(toplevel)) = (area, window.toplevel()) else {
+        let Some(output) = self.screen_of(window) else {
             return;
         };
+        let (Some(room), Some(toplevel)) = (self.work_area(&output), window.toplevel()) else {
+            return;
+        };
+        let goal = self.arranged_place(window, &output);
         let size = window.geometry().size;
-        let filled = is_filled(toplevel);
         toplevel.with_pending_state(|state| {
-            if filled {
-                state.size = Some(area.size);
-            } else if size.w > area.size.w || size.h > area.size.h {
-                state.size = Some((size.w.min(area.size.w), size.h.min(area.size.h)).into());
+            if let Some(goal) = goal {
+                state.size = Some(goal.size);
+            } else if size.w > room.size.w || size.h > room.size.h {
+                state.size = Some((size.w.min(room.size.w), size.h.min(room.size.h)).into());
             }
         });
         toplevel.send_pending_configure();
-        if filled && self.space.element_location(window) != Some(area.loc) {
-            self.space.relocate_element(window, area.loc);
+        if let Some(goal) = goal
+            && self.space.element_location(window) != Some(goal.loc)
+        {
+            self.space.relocate_element(window, goal.loc);
         }
     }
 

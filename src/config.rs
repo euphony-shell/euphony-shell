@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-pub const SURFACE_WIDTH: u32 = 620;
 pub const SURFACE_HEIGHT: u32 = 236;
 
 pub struct Shape {
@@ -27,6 +26,10 @@ pub const EXPANDED: Shape = Shape {
 pub const SPRING_STIFFNESS: f32 = 380.0;
 pub const SPRING_DAMPING: f32 = 33.0;
 pub const MAX_FRAME_STEP: f32 = 1.0 / 30.0;
+pub const SWELL: (f32, f32) = (30.0, 10.0);
+pub const SWELL_PUSH: f32 = 42.0;
+pub const DOT_RADIUS: f32 = 2.5;
+pub const DOTS_VISIBLE: usize = 3;
 pub const LEAVE_DELAY: Duration = Duration::from_millis(350);
 
 pub type Rgba = [u8; 4];
@@ -131,9 +134,7 @@ pub const CARD_HOLD: f32 = 0.18;
 pub const CARDS_VISIBLE: f32 = 3.0;
 pub const SCROLL_STEP: f32 = 45.0;
 
-pub const MINIMIZE_SECONDS: f32 = 0.6;
-pub const SWALLOW_AT: f32 = 0.8;
-pub const NOTCH_MOUTH: (f32, f32) = (70.0, 24.0);
-pub const SWELL: (f32, f32) = (26.0, 9.0);
-pub const SWELL_PUSH: f32 = 42.0;
-pub const BADGE_RADIUS: f32 = 3.0;
+pub const TITLE_LEFT: f32 = 18.0;
+pub const BUTTON_RADIUS: f32 = 11.0;
+pub const BUTTON_EDGE: f32 = 24.0;
+pub const BUTTON_GAP: f32 = 32.0;

@@ -608,6 +608,8 @@ impl Euphony {
             motions: &self.motions,
             desks: &self.desks,
             preview: self.preview.as_ref(),
+            stars: &self.stars,
+            gallery: &self.gallery,
         };
         let output = screen.output.clone();
         let started = Instant::now();
