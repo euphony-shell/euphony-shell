@@ -8,13 +8,17 @@ use std::{
 use smithay::{
     backend::{input::InputTime, renderer::element::memory::MemoryRenderBuffer},
     desktop::{PopupManager, Space, Window, WindowSurfaceType},
-    input::{Seat, SeatState, keyboard::Keycode, pointer::CursorImageStatus},
+    input::{
+        Seat, SeatState,
+        keyboard::{Keycode, XkbConfig},
+        pointer::CursorImageStatus,
+    },
     output::Output,
     reexports::{
         calloop::{
             EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic,
         },
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
         wayland_server::{
             Client, Display, DisplayHandle,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -25,7 +29,7 @@ use smithay::{
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
-        selection::data_device::DataDeviceState,
+        selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
         shell::xdg::{XdgShellState, decoration::XdgDecorationState},
         shm::ShmState,
         socket::ListeningSocketSource,
@@ -33,10 +37,16 @@ use smithay::{
 };
 
 use crate::{
-    config::{KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
+    config::{KEY_OPTIONS, KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
     cursor,
+    desks::Desks,
+    drag::Resizing,
     frame::Scene,
     hardware::Hardware,
+    motion::Motions,
+    snap::Preview,
+    switcher::Recent,
+    windows::is_filled,
 };
 
 pub struct Home {
@@ -56,6 +66,12 @@ pub struct Euphony {
     pub space: Space<Window>,
     pub arriving: Vec<Window>,
     pub homes: Vec<Home>,
+    pub motions: Motions,
+    pub resizing: Option<Resizing>,
+    pub preview: Option<Preview>,
+    pub desks: Desks,
+    pub active_screen: Option<Output>,
+    pub recent: Recent,
     pub popups: PopupManager,
     pub cursor: CursorImageStatus,
     pub arrow: MemoryRenderBuffer,
@@ -66,6 +82,7 @@ pub struct Euphony {
     pub shm_state: ShmState,
     pub seat_state: SeatState<Euphony>,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
     pub seat: Seat<Euphony>,
     _output_state: OutputManagerState,
     _decoration_state: XdgDecorationState,
@@ -94,7 +111,12 @@ impl Euphony {
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, seat_name);
-        seat.add_keyboard(Default::default(), KEY_REPEAT_DELAY, KEY_REPEAT_RATE)?;
+        let keys = XkbConfig {
+            layout: "us",
+            options: Some(KEY_OPTIONS.into()),
+            ..Default::default()
+        };
+        seat.add_keyboard(keys, KEY_REPEAT_DELAY, KEY_REPEAT_RATE)?;
         seat.add_pointer();
 
         let socket = listen(&handle, display)?;
@@ -107,14 +129,24 @@ impl Euphony {
             space: Space::default(),
             arriving: Vec::new(),
             homes: Vec::new(),
+            motions: Motions::default(),
+            resizing: None,
+            preview: None,
+            desks: Desks::default(),
+            active_screen: None,
+            recent: Recent::default(),
             popups: PopupManager::default(),
             cursor: CursorImageStatus::default_named(),
             arrow: cursor::arrow(),
             held_shortcuts: Vec::new(),
             compositor_state: CompositorState::new::<Self>(&dh),
-            xdg_shell_state: XdgShellState::new::<Self>(&dh),
+            xdg_shell_state: XdgShellState::new_with_capabilities::<Self>(
+                &dh,
+                [WmCapabilities::Maximize, WmCapabilities::Fullscreen],
+            ),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
             data_device_state: DataDeviceState::new::<Self>(&dh),
+            primary_selection_state: PrimarySelectionState::new::<Self>(&dh),
             _output_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             _decoration_state: XdgDecorationState::new::<Self>(&dh),
             seat_state,
@@ -155,12 +187,33 @@ impl Euphony {
             .unwrap_or_default()
     }
 
+    pub fn advance_motions(&mut self) {
+        let space = &self.space;
+        let now = self.clock.now().into();
+        self.motions
+            .advance(now, |window| space.element_geometry(window));
+        self.desks.advance(now);
+        self.advance_preview();
+    }
+
+    pub fn animating(&self) -> bool {
+        !self.motions.is_empty() || self.desks.sliding() || self.preview_moving()
+    }
+
+    pub fn active_window(&self) -> Option<Window> {
+        let surface = self.seat.get_keyboard()?.current_focus()?;
+        self.window_of(&surface)
+    }
+
     pub fn scene(&self) -> Scene<'_> {
         Scene {
             space: &self.space,
             pointer: self.pointer_location(),
             cursor: &self.cursor,
             arrow: &self.arrow,
+            motions: &self.motions,
+            desks: &self.desks,
+            preview: self.preview.as_ref(),
         }
     }
 
@@ -178,11 +231,16 @@ impl Euphony {
         self.space
             .elements()
             .chain(&self.arriving)
+            .chain(self.desks.parked())
             .find(|window| owns(window, surface))
             .cloned()
     }
 
     pub fn focus(&mut self, window: Option<Window>) {
+        if let Some(window) = &window {
+            self.recent.used(window);
+            self.active_screen = self.screen_of(window).or(self.active_screen.take());
+        }
         for other in self.space.elements() {
             other.set_activated(Some(other) == window.as_ref());
         }
@@ -205,7 +263,7 @@ impl Euphony {
 
     pub fn place(&mut self, window: Window) {
         let area = self
-            .output_under_pointer()
+            .active_output()
             .and_then(|output| self.space.output_geometry(&output))
             .unwrap_or_default();
         self.space
@@ -234,17 +292,16 @@ impl Euphony {
             return;
         };
         let size = window.geometry().size;
-        let maximized = toplevel.with_pending_state(|state| {
-            let maximized = state.states.contains(xdg_toplevel::State::Maximized);
-            if maximized {
+        let filled = is_filled(toplevel);
+        toplevel.with_pending_state(|state| {
+            if filled {
                 state.size = Some(area.size);
             } else if size.w > area.size.w || size.h > area.size.h {
                 state.size = Some((size.w.min(area.size.w), size.h.min(area.size.h)).into());
             }
-            maximized
         });
         toplevel.send_pending_configure();
-        if maximized && self.space.element_location(window) != Some(area.loc) {
+        if filled && self.space.element_location(window) != Some(area.loc) {
             self.space.relocate_element(window, area.loc);
         }
     }
@@ -256,6 +313,13 @@ impl Euphony {
         }
     }
 
+    pub fn active_output(&self) -> Option<Output> {
+        self.active_screen
+            .clone()
+            .filter(|output| self.space.outputs().any(|other| other == output))
+            .or_else(|| self.output_under_pointer())
+    }
+
     pub fn output_under_pointer(&self) -> Option<Output> {
         self.space
             .output_under(self.pointer_location())
@@ -265,6 +329,7 @@ impl Euphony {
     }
 
     pub fn apply_layout(&mut self, layout: &[(Output, Point<i32, Logical>)]) {
+        self.motions.clear();
         let mut pointer = self.pointer_location();
         let mut moved = Vec::new();
         for (output, corner) in layout {
@@ -319,12 +384,17 @@ impl Euphony {
             .outputs()
             .filter_map(|output| Some((output.name(), self.space.output_geometry(output)?.loc)))
             .collect();
-        let space = &mut self.space;
+        let (space, desks) = (&mut self.space, &mut self.desks);
         self.homes.retain(|home| {
             let Some((_, corner)) = corners.iter().find(|(name, _)| *name == home.screen) else {
                 return true;
             };
-            space.relocate_element(&home.window, *corner + home.offset);
+            let place = *corner + home.offset;
+            if desks.forget(&home.window) {
+                space.map_element(home.window.clone(), place, false);
+            } else {
+                space.relocate_element(&home.window, place);
+            }
             false
         });
         self.space.refresh();
@@ -388,7 +458,10 @@ pub fn visitor(client: &Client) -> &Visitor {
         .expect("every client is accepted with visitor data")
 }
 
-fn centered(area: Rectangle<i32, Logical>, window: Rectangle<i32, Logical>) -> Point<i32, Logical> {
+pub fn centered(
+    area: Rectangle<i32, Logical>,
+    window: Rectangle<i32, Logical>,
+) -> Point<i32, Logical> {
     let spare = area.size - window.size;
     area.loc + Point::from((spare.w.max(0) / 2, spare.h.max(0) / 2))
 }

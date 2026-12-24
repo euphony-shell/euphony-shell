@@ -8,20 +8,35 @@ use smithay::{
         keyboard::{FilterResult, Keycode, Keysym, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
     utils::{Logical, Point, Rectangle, SERIAL_COUNTER},
 };
 
 use crate::{
-    config::{TERMINAL, WHEEL_STEP},
+    config::{BROWSER, LOCK_INPUT, TERMINAL, WHEEL_STEP},
+    desks::Goal,
+    drag::{Drag, Edges},
+    snap::Side,
     state::Euphony,
 };
+
+pub const LEFT_BUTTON: u32 = 0x110;
+pub const RIGHT_BUTTON: u32 = 0x111;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     Quit,
     Terminal(i32),
-    OpenTerminal,
+    Start(&'static str),
     CloseWindow,
+    Fill(State),
+    VisitScreen(i32),
+    ThrowWindow(i32),
+    Look(Side),
+    Push(Side),
+    Desk(Goal),
+    CarryToDesk(Goal),
+    Cycle(i32),
 }
 
 pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Option<Shortcut> {
@@ -29,11 +44,77 @@ pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Optio
     if (first..=Keysym::XF86_Switch_VT_12.raw()).contains(&key.raw()) {
         return Some(Shortcut::Terminal((key.raw() - first) as i32 + 1));
     }
-    match plain {
-        Keysym::BackSpace if modifiers.ctrl && modifiers.alt => Some(Shortcut::Quit),
-        Keysym::Return if modifiers.logo => Some(Shortcut::OpenTerminal),
-        Keysym::q if modifiers.logo => Some(Shortcut::CloseWindow),
+    let ModifiersState {
+        ctrl,
+        alt,
+        shift,
+        logo,
+        ..
+    } = *modifiers;
+    match (logo, ctrl, alt, shift, plain) {
+        (_, true, true, _, Keysym::BackSpace) => Some(Shortcut::Quit),
+        (true, false, false, false, Keysym::t) => Some(Shortcut::Start(TERMINAL)),
+        (true, false, false, false, Keysym::b) => Some(Shortcut::Start(BROWSER)),
+        (true, false, true, false, Keysym::_1) => Some(Shortcut::Start(LOCK_INPUT)),
+        (true, false, false, false, Keysym::q) | (false, false, true, false, Keysym::F4) => {
+            Some(Shortcut::CloseWindow)
+        }
+        (true, false, false, false, Keysym::m) => Some(Shortcut::Fill(State::Maximized)),
+        (true, false, false, false, Keysym::F11) => Some(Shortcut::Fill(State::Fullscreen)),
+        (true, false, true, shift, Keysym::Left | Keysym::h) => Some(towards(shift, -1)),
+        (true, false, true, shift, Keysym::Right | Keysym::l) => Some(towards(shift, 1)),
+        (true, false, false, true, Keysym::Tab) | (false, false, true, true, Keysym::Tab) => {
+            Some(Shortcut::Cycle(-1))
+        }
+        (true, false, false, false, Keysym::Tab) | (false, false, true, false, Keysym::Tab) => {
+            Some(Shortcut::Cycle(1))
+        }
+        (true, true, false, shift, key) => {
+            let side = direction(key).filter(|side| side.y != 0)?;
+            Some(to_desk(shift, Goal::Step(side.y)))
+        }
+        (true, false, false, shift, Keysym::_0) => Some(to_desk(shift, Goal::Last)),
+        (true, false, false, shift, key) => {
+            let first = Keysym::_1.raw();
+            if (first..=Keysym::_9.raw()).contains(&key.raw()) {
+                let index = (key.raw() - first) as usize;
+                return Some(to_desk(shift, Goal::Number(index)));
+            }
+            let side = direction(key)?;
+            Some(if shift {
+                Shortcut::Push(side)
+            } else {
+                Shortcut::Look(side)
+            })
+        }
         _ => None,
+    }
+}
+
+fn direction(key: Keysym) -> Option<Side> {
+    let (x, y) = match key {
+        Keysym::Left | Keysym::h => (-1, 0),
+        Keysym::Right | Keysym::l => (1, 0),
+        Keysym::Up | Keysym::k => (0, -1),
+        Keysym::Down | Keysym::j => (0, 1),
+        _ => return None,
+    };
+    Some(Side { x, y })
+}
+
+fn to_desk(shift: bool, goal: Goal) -> Shortcut {
+    if shift {
+        Shortcut::CarryToDesk(goal)
+    } else {
+        Shortcut::Desk(goal)
+    }
+}
+
+fn towards(shift: bool, step: i32) -> Shortcut {
+    if shift {
+        Shortcut::ThrowWindow(step)
+    } else {
+        Shortcut::VisitScreen(step)
     }
 }
 
@@ -88,6 +169,10 @@ impl Euphony {
         if let Some(Some(action)) = action {
             self.perform(action);
         }
+        let held = keyboard.modifier_state();
+        if !held.logo && !held.alt {
+            self.finish_cycling();
+        }
     }
 
     fn perform(&mut self, action: Shortcut) {
@@ -98,18 +183,21 @@ impl Euphony {
                     hardware.switch_terminal(number);
                 }
             }
-            Shortcut::OpenTerminal => self.launch(TERMINAL),
+            Shortcut::Start(command) => self.launch(command),
+            Shortcut::Fill(state) => self.toggle_fill(state),
+            Shortcut::VisitScreen(step) => self.visit_screen(step),
+            Shortcut::ThrowWindow(step) => self.throw(step),
+            Shortcut::Look(side) => self.look(side),
+            Shortcut::Push(side) => self.push_window(side),
+            Shortcut::Desk(goal) => self.switch_desk(goal),
+            Shortcut::CarryToDesk(goal) => self.carry_to_desk(goal),
+            Shortcut::Cycle(step) => self.cycle_windows(step),
             Shortcut::CloseWindow => {
                 if let Some(toplevel) = self.active_window().as_ref().and_then(Window::toplevel) {
                     toplevel.send_close();
                 }
             }
         }
-    }
-
-    fn active_window(&self) -> Option<Window> {
-        let surface = self.seat.get_keyboard()?.current_focus()?;
-        self.window_of(&surface)
     }
 
     pub fn move_pointer(&mut self, target: Point<f64, Logical>, time: InputTime) {
@@ -122,6 +210,11 @@ impl Euphony {
             return;
         };
         let location = nearest(&areas, target);
+        let screen = |at| self.space.output_under(at).next().cloned();
+        let entered = screen(location);
+        if entered != screen(pointer.current_location()) {
+            self.active_screen = entered;
+        }
         let under = self.surface_under(location);
         pointer.motion(
             self,
@@ -136,16 +229,32 @@ impl Euphony {
         self.redraw_all();
     }
 
-    fn press_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
+    pub fn press_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
         if state == ButtonState::Pressed && !pointer.is_grabbed() {
+            let at = pointer.current_location();
             let window = self
                 .space
-                .element_under(pointer.current_location())
+                .element_under(at)
                 .map(|(window, _)| window.clone());
-            self.focus(window);
+            self.active_screen = self.output_under_pointer();
+            self.focus(window.clone());
+            let held = self
+                .seat
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.modifier_state().logo);
+            if held && let Some(window) = window {
+                let drag = match (button, self.space.element_geometry(&window)) {
+                    (LEFT_BUTTON, _) => Some(Drag::Move),
+                    (RIGHT_BUTTON, Some(rect)) => Some(Drag::Resize(Edges::nearest(rect, at))),
+                    _ => None,
+                };
+                if let Some(drag) = drag {
+                    self.drag(&window, drag, button);
+                }
+            }
         }
         pointer.button(
             self,

@@ -8,27 +8,30 @@ use std::{
 use euphony_shell::{
     config::{BACKGROUND, TERMINAL},
     frame::Element,
+    input::{LEFT_BUTTON, RIGHT_BUTTON},
     state::Euphony,
 };
 use smithay::{
     backend::{
         allocator::{Fourcc, gbm::GbmDevice},
         egl::{EGLContext, EGLDisplay},
-        input::{InputTime, KeyState},
+        input::{ButtonState, InputTime, KeyState},
         renderer::{
             Bind, ExportMem, Offscreen,
             damage::OutputDamageTracker,
             gles::{GlesRenderbuffer, GlesRenderer},
         },
     },
+    desktop::Window,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
-    utils::{Point, Rectangle, Size},
+    utils::{Logical, Point, Rectangle, Size},
 };
 
 const SIZE: (i32, i32) = (1920, 1080);
 const REFRESH: i32 = 60_000;
 const WATCH: Duration = Duration::from_secs(10);
+const HALFWAY: Duration = Duration::from_millis(75);
 const STEP: Duration = Duration::from_millis(16);
 
 const ALT: u32 = 56;
@@ -37,6 +40,17 @@ const CTRL: u32 = 29;
 const ENTER: u32 = 28;
 const LOGO: u32 = 125;
 const Q: u32 = 16;
+const T: u32 = 20;
+const M: u32 = 50;
+const F11: u32 = 87;
+const SHIFT: u32 = 42;
+const LEFT: u32 = 105;
+const RIGHT: u32 = 106;
+const UP: u32 = 103;
+const DOWN: u32 = 108;
+const TAB: u32 = 15;
+const ONE: u32 = 2;
+const TWO: u32 = 3;
 const L: u32 = 38;
 const S: u32 = 31;
 
@@ -86,6 +100,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     studio.run(60)?;
     studio.save(&picture)?;
 
+    check_windows(&mut studio)?;
+    check_snapping(&mut studio)?;
+    check_desks(&mut studio, &picture)?;
+
     let output = studio.output.clone();
     let place = |state: &Euphony| {
         let window = state.space.elements().next().unwrap();
@@ -117,7 +135,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             studio.state.space.outputs_for_element(window),
             std::slice::from_ref(&other)
         );
-        studio.state.space.map_output(&output, (0, 0));
         studio
             .state
             .apply_layout(&[(output.clone(), (0, 0).into()), (other.clone(), right)]);
@@ -133,8 +150,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     studio.state.remove_output(&other);
     println!("ok: the window returns when its screen comes back");
 
-    studio.tap(&[LOGO, ENTER]);
-    studio.wait_for("Super+Enter opens a second terminal", |state| {
+    studio.tap(&[LOGO, T]);
+    studio.wait_for("Super+T opens a second terminal", |state| {
         state.space.elements().count() == 2
     })?;
     studio.tap(&[LOGO, Q]);
@@ -157,6 +174,227 @@ fn main() -> Result<(), Box<dyn Error>> {
         assert!(rounds < 10, "Ctrl+Alt+Backspace did not stop the loop");
     })?;
     println!("ok: Ctrl+Alt+Backspace leaves");
+    Ok(())
+}
+
+fn check_windows(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let window = studio.state.space.elements().next().unwrap().clone();
+    let start = studio.rect(&window);
+
+    studio.tap(&[LOGO, M]);
+    let (steps, _) = studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    assert!(steps > 5, "maximizing jumped in {steps} steps");
+    println!("ok: Super+M fills the screen in {steps} steps");
+
+    studio.tap(&[LOGO, M]);
+    studio.run(4)?;
+    let middle = studio.shown(&window);
+    studio.tap(&[LOGO, M]);
+    studio.step()?;
+    let gap = (studio.shown(&window).size.w - middle.size.w).abs();
+    assert!(gap < 400.0, "turning around jumped by {gap}");
+    studio.follow(&window)?;
+    studio.tap(&[LOGO, F11]);
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    studio.tap(&[LOGO, F11]);
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    let back = studio.rect(&window);
+    assert_eq!(back.loc, start.loc);
+    println!("ok: reversing midway, F11, and restoring to {back:?}");
+
+    let grip = back.loc.to_f64() + Point::from((200.0, 100.0));
+    studio.drag(LEFT_BUTTON, grip, (150.0, -80.0).into())?;
+    let moved = studio.rect(&window);
+    assert_eq!(moved.loc, back.loc + Point::from((150, -80)));
+    assert_eq!(moved.size, back.size);
+    println!("ok: Super+left drag moves the window");
+
+    let grip = moved.loc.to_f64() + Point::from((20.0, 20.0));
+    studio.drag(RIGHT_BUTTON, grip, (-90.0, -60.0).into())?;
+    let grown = studio.rect(&window);
+    let far = |rect: Rectangle<i32, Logical>| rect.loc + rect.size;
+    assert!(grown.size.w > moved.size.w && grown.size.h > moved.size.h);
+    assert_eq!(far(grown), far(moved));
+    println!("ok: Super+right drag resizes and keeps the opposite corner");
+
+    let other = screen("beside");
+    studio.state.space.map_output(&other, (SIZE.0, 0));
+    studio.tap(&[LOGO, SHIFT, ALT, RIGHT]);
+    studio.follow(&window)?;
+    assert_eq!(studio.state.screen_of(&window), Some(other.clone()));
+    studio.tap(&[LOGO, ALT, LEFT]);
+    assert!(studio.state.pointer_location().x < f64::from(SIZE.0));
+    assert_eq!(studio.state.active_window(), None);
+    studio.tap(&[LOGO, ALT, RIGHT]);
+    assert_eq!(studio.state.active_window(), Some(window.clone()));
+    studio.tap(&[LOGO, SHIFT, ALT, LEFT]);
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), grown);
+    studio.state.remove_output(&other);
+    println!("ok: throwing a window to the next screen and back, and visiting it");
+
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    let grip = Point::from((960.0, 10.0));
+    studio.drag(LEFT_BUTTON, grip, (0.0, 200.0).into())?;
+    studio.follow(&window)?;
+    let torn = studio.rect(&window);
+    assert_eq!(torn.size, grown.size);
+    assert!(torn.to_f64().contains(grip + Point::from((0.0, 200.0))));
+    println!("ok: dragging a filled window tears it off under the pointer");
+
+    studio
+        .state
+        .move_pointer((600.0, 400.0).into(), InputTime::now());
+    Ok(())
+}
+
+fn check_snapping(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let window = studio.state.space.elements().next().unwrap().clone();
+    let free = studio.rect(&window);
+    let half = SIZE.0 / 2;
+    let push = [LOGO, SHIFT];
+
+    studio.tap(&[&push[..], &[LEFT]].concat());
+    studio.follow(&window)?;
+    let left = studio.rect(&window);
+    assert!(left.loc.x < 20 && left.loc.x + left.size.w <= half);
+    studio.tap(&[&push[..], &[UP]].concat());
+    studio.follow(&window)?;
+    let corner = studio.rect(&window);
+    assert!(corner.loc == left.loc && corner.size.h < SIZE.1 / 2);
+    studio.tap(&[&push[..], &[DOWN]].concat());
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), left);
+    studio.tap(&[&push[..], &[RIGHT]].concat());
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window), free);
+    println!("ok: pushing to halves, corners, the whole screen, and back");
+
+    let grip = free.loc.to_f64() + Point::from((60.0, 40.0));
+    let edge = Point::from((f64::from(SIZE.0) - 2.0, 540.0));
+    studio.drag(LEFT_BUTTON, grip, edge - grip)?;
+    studio.follow(&window)?;
+    let right = studio.rect(&window);
+    assert!(right.loc.x >= half && right.size.h > 1000);
+    assert!(studio.state.preview.is_none());
+    let grip = right.loc.to_f64() + Point::from((60.0, 40.0));
+    studio.drag(LEFT_BUTTON, grip, (-500.0, 200.0).into())?;
+    studio.follow(&window)?;
+    assert_eq!(studio.rect(&window).size, free.size);
+    println!("ok: dragging to an edge snaps, dragging away restores the size");
+    Ok(())
+}
+
+fn check_desks(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let output = studio.output.clone();
+    let first = studio.state.space.elements().next().unwrap().clone();
+    let place = studio.rect(&first);
+    let visible = |studio: &Studio| studio.state.space.elements().cloned().collect::<Vec<_>>();
+    let desk = |studio: &Studio| studio.state.desks.position(&studio.output);
+
+    studio.tap(&[LOGO, CTRL, DOWN]);
+    let steps = studio.slide()?;
+    assert!(steps > 5, "the desk jumped in {steps} steps");
+    assert_eq!((visible(studio), desk(studio)), (vec![], (1, 2)));
+    assert_eq!(studio.state.active_window(), None);
+    studio.tap(&[LOGO, T]);
+    studio.wait_for("a terminal opens on the second desk", |state| {
+        state.space.elements().count() == 1
+    })?;
+    let second = studio.state.space.elements().next().unwrap().clone();
+    assert_ne!(first, second);
+
+    studio.tap(&[LOGO, ONE]);
+    let begun = Instant::now();
+    while begun.elapsed() < HALFWAY {
+        studio.step()?;
+    }
+    studio.save(&format!("{picture}.sliding.ppm"))?;
+    studio.slide()?;
+    assert_eq!(
+        (visible(studio), desk(studio)),
+        (vec![first.clone()], (0, 3))
+    );
+    assert_eq!(studio.rect(&first), place);
+    assert_eq!(studio.state.active_window(), Some(first.clone()));
+    println!("ok: Super+1 returns to the first desk with its window in place");
+
+    studio.tap(&[LOGO, TAB]);
+    studio.slide()?;
+    assert_eq!(studio.state.active_window(), Some(second.clone()));
+    studio.tap(&[LOGO, TAB]);
+    studio.slide()?;
+    assert_eq!(studio.state.active_window(), Some(first.clone()));
+    println!("ok: Super+Tab finds the window on the other desk and comes back");
+
+    studio.tap(&[LOGO, SHIFT, TWO]);
+    studio.slide()?;
+    assert_eq!(visible(studio).len(), 2);
+    assert_eq!(studio.rect(&first), place);
+    studio.tap(&[LOGO, CTRL, UP]);
+    studio.slide()?;
+    assert_eq!(desk(studio), (1, 2), "the empty first desk goes away");
+    studio.tap(&[LOGO, CTRL, DOWN]);
+    studio.slide()?;
+    assert_eq!((visible(studio).len(), desk(studio).0), (2, 0));
+    println!("ok: carrying a window along, removing the empty desk, and wrapping around");
+
+    let other = screen("spare");
+    studio.state.space.map_output(&other, (SIZE.0, 0));
+    studio.state.settle_desks();
+    studio.tap(&[LOGO, SHIFT, CTRL, DOWN]);
+    studio.slide()?;
+    assert_eq!(visible(studio).len(), 1);
+    let carried = visible(studio).remove(0);
+    for _ in 0..2 {
+        studio.state.remove_output(&output);
+        studio.state.apply_layout(&[(other.clone(), (0, 0).into())]);
+        studio.state.settle_desks();
+        studio.state.bring_windows_home();
+        studio.state.rescue_lost_windows();
+        assert_eq!(studio.state.screen_of(&carried), Some(other.clone()));
+        let hidden = studio.state.desks.parked().next().unwrap().clone();
+        studio.state.reveal(&hidden);
+        assert_eq!(studio.state.screen_of(&hidden), Some(other.clone()));
+
+        studio.state.apply_layout(&[
+            (output.clone(), (0, 0).into()),
+            (other.clone(), (SIZE.0, 0).into()),
+        ]);
+        studio.state.settle_desks();
+        studio.state.bring_windows_home();
+        studio.run(60)?;
+        assert_eq!(visible(studio), std::slice::from_ref(&carried));
+        assert_eq!(studio.state.screen_of(&carried), Some(output.clone()));
+        assert_eq!(studio.state.desks.parked().count(), 1);
+    }
+    println!("ok: desks survive unplugging their monitor and return with it");
+
+    studio.state.remove_output(&other);
+    studio.state.settle_desks();
+    studio.state.focus(Some(carried.clone()));
+    studio.tap(&[LOGO, SHIFT, CTRL, UP]);
+    studio.slide()?;
+    let extra = visible(studio)
+        .into_iter()
+        .find(|window| *window != carried);
+    studio.state.focus(extra);
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("one window is left", |state| {
+        state.space.elements().count() == 1
+    })?;
+    studio
+        .state
+        .move_pointer((600.0, 400.0).into(), InputTime::now());
     Ok(())
 }
 
@@ -202,6 +440,7 @@ impl Studio {
 
     fn step(&mut self) -> Result<(), Box<dyn Error>> {
         self.event_loop.dispatch(STEP, &mut self.state)?;
+        self.state.advance_motions();
         let elements: Vec<Element<GlesRenderer>> = self
             .state
             .scene()
@@ -212,6 +451,73 @@ impl Studio {
         self.state.send_frames(&self.output);
         self.state.after_events();
         Ok(())
+    }
+
+    fn rect(&self, window: &Window) -> Rectangle<i32, Logical> {
+        self.state.space.element_geometry(window).unwrap()
+    }
+
+    fn shown(&self, window: &Window) -> Rectangle<f64, Logical> {
+        self.state
+            .motions
+            .rect(window)
+            .unwrap_or_else(|| self.rect(window).to_f64())
+    }
+
+    fn follow(&mut self, window: &Window) -> Result<(u32, f64), Box<dyn Error>> {
+        let mut last = self.shown(window);
+        let mut largest = 0.0_f64;
+        for steps in 0..400 {
+            self.step()?;
+            let now = self.shown(window);
+            largest = largest.max((now.loc.x - last.loc.x).abs());
+            last = now;
+            if self.state.motions.is_empty() {
+                self.run(5)?;
+                return Ok((steps, largest));
+            }
+        }
+        Err("the window never came to rest".into())
+    }
+
+    fn slide(&mut self) -> Result<u32, Box<dyn Error>> {
+        for steps in 0..400 {
+            self.step()?;
+            if !self.state.desks.sliding() {
+                self.run(5)?;
+                return Ok(steps);
+            }
+        }
+        Err("the desk never came to rest".into())
+    }
+
+    fn drag(
+        &mut self,
+        button: u32,
+        from: Point<f64, Logical>,
+        by: Point<f64, Logical>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.state.move_pointer(from, InputTime::now());
+        self.key(LOGO, KeyState::Pressed);
+        self.state
+            .press_button(button, ButtonState::Pressed, InputTime::now());
+        for step in 1..=20 {
+            let share = f64::from(step) / 20.0;
+            self.state.move_pointer(
+                from + Point::from((by.x * share, by.y * share)),
+                InputTime::now(),
+            );
+            self.step()?;
+        }
+        self.state
+            .press_button(button, ButtonState::Released, InputTime::now());
+        self.key(LOGO, KeyState::Released);
+        self.run(20)
+    }
+
+    fn key(&mut self, key: u32, state: KeyState) {
+        self.state
+            .press_key((key + 8).into(), state, InputTime::now());
     }
 
     fn run(&mut self, steps: u32) -> Result<(), Box<dyn Error>> {

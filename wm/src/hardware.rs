@@ -33,7 +33,7 @@ use smithay::{
             timer::{TimeoutAction, Timer},
         },
         drm::control::{Device as _, ModeTypeFlags, connector, crtc},
-        input::Libinput,
+        input::{ClickMethod, Device, DeviceConfigError, Libinput},
         rustix::fs::OFlags,
         wayland_server::backend::GlobalId,
     },
@@ -42,7 +42,7 @@ use smithay::{
 };
 
 use crate::{
-    config::{BACKGROUND, SCREENS_LEFT_TO_RIGHT, SLOW_FRAME, STUCK_AFTER},
+    config::{BACKGROUND, POINTER_SPEED, SCREENS_LEFT_TO_RIGHT, SLOW_FRAME, STUCK_AFTER},
     frame::{Element, Scene},
     gpus::{self, Gpus, Painter},
     retry::{Retry, Verdict},
@@ -61,13 +61,13 @@ pub struct Hardware {
     sleep: Option<SleepWatch>,
     gpus: Gpus,
     main_gpu: DrmNode,
-    devices: Vec<Device>,
+    devices: Vec<Card>,
     asleep: bool,
     running: bool,
     turn: u64,
 }
 
-struct Device {
+struct Card {
     node: DrmNode,
     gpu: DrmNode,
     manager: Manager,
@@ -117,10 +117,8 @@ pub fn start() -> Result<(EventLoop<'static, Euphony>, Euphony), Box<dyn Error>>
         LibinputInputBackend::new(libinput.clone()),
         |event, _, state| {
             if let InputEvent::DeviceAdded { mut device } = event {
-                if device.config_tap_finger_count() > 0
-                    && let Err(error) = device.config_tap_set_enabled(true)
-                {
-                    eprintln!("cannot enable tapping: {error:?}");
+                if let Err(error) = configure(&mut device) {
+                    eprintln!("cannot configure {}: {error:?}", device.name());
                 }
                 return;
             }
@@ -202,13 +200,24 @@ pub fn start() -> Result<(EventLoop<'static, Euphony>, Euphony), Box<dyn Error>>
     Ok((event_loop, state))
 }
 
+fn configure(device: &mut Device) -> Result<(), DeviceConfigError> {
+    if device.config_tap_finger_count() > 0 {
+        device.config_tap_set_enabled(true)?;
+        return device.config_click_set_method(ClickMethod::Clickfinger);
+    }
+    if device.config_accel_is_available() {
+        device.config_accel_set_speed(POINTER_SPEED)?;
+    }
+    Ok(())
+}
+
 fn render_node(node: DrmNode) -> DrmNode {
     node.node_with_type(NodeType::Render)
         .and_then(Result::ok)
         .unwrap_or(node)
 }
 
-impl Device {
+impl Card {
     fn restart(&mut self) {
         if let Err(error) = self.manager.device_mut().reset_state() {
             eprintln!("{}: cannot reset: {error}", self.node);
@@ -248,7 +257,7 @@ impl Hardware {
         accepted
     }
 
-    fn device(&mut self, node: DrmNode) -> Option<&mut Device> {
+    fn device(&mut self, node: DrmNode) -> Option<&mut Card> {
         self.devices.iter_mut().find(|device| device.node == node)
     }
 
@@ -314,7 +323,7 @@ impl Euphony {
             [Fourcc::Xrgb8888, Fourcc::Argb8888],
             formats,
         );
-        hardware.devices.push(Device {
+        hardware.devices.push(Card {
             node,
             gpu,
             manager,
@@ -505,6 +514,7 @@ impl Euphony {
             left += width;
         }
         self.apply_layout(&layout);
+        self.settle_desks();
         self.bring_windows_home();
         self.rescue_lost_windows();
         self.fit_all_windows();
@@ -562,6 +572,7 @@ impl Euphony {
     }
 
     fn draw(&mut self, place: Place) {
+        self.advance_motions();
         let pointer = self.pointer_location();
         let Some(hardware) = &mut self.hardware else {
             return;
@@ -582,6 +593,9 @@ impl Euphony {
             pointer,
             cursor: &self.cursor,
             arrow: &self.arrow,
+            motions: &self.motions,
+            desks: &self.desks,
+            preview: self.preview.as_ref(),
         };
         let output = screen.output.clone();
         let started = Instant::now();
@@ -609,6 +623,9 @@ impl Euphony {
                     self.later(rest, move |state| state.finish(place));
                 }
                 self.send_frames(&output);
+                if self.animating() {
+                    self.redraw(&[output]);
+                }
             }
             Err(error) => self.draw_failed(place, &*error),
         }

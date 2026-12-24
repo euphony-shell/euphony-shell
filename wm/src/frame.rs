@@ -6,20 +6,30 @@ use smithay::{
         element::{
             AsRenderElements, Kind,
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            solid::SolidColorRenderElement,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+            utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
         },
     },
     desktop::{Space, Window},
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     output::Output,
-    utils::{IsAlive, Logical, Point, Scale},
+    utils::{IsAlive, Logical, Point, Rectangle, Scale},
     wayland::compositor::with_states,
+};
+
+use crate::{
+    desks::{Desks, Parked},
+    motion::Motions,
+    snap::Preview,
 };
 
 smithay::backend::renderer::element::render_elements! {
     pub Element<R> where R: ImportAll + ImportMem;
     Surface=WaylandSurfaceRenderElement<R>,
+    Moving=RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
     Arrow=MemoryRenderBufferRenderElement<R>,
+    Tint=SolidColorRenderElement,
 }
 
 pub struct Scene<'a> {
@@ -27,6 +37,9 @@ pub struct Scene<'a> {
     pub pointer: Point<f64, Logical>,
     pub cursor: &'a CursorImageStatus,
     pub arrow: &'a MemoryRenderBuffer,
+    pub motions: &'a Motions,
+    pub desks: &'a Desks,
+    pub preview: Option<&'a Preview>,
 }
 
 impl Scene<'_> {
@@ -48,20 +61,113 @@ impl Scene<'_> {
                 &mut elements,
             );
         }
-        for window in self.space.elements_for_output(output).rev() {
-            let Some(place) = self.space.element_location(window) else {
-                continue;
-            };
-            let corner = place - window.geometry().loc - area.loc;
-            elements.extend(AsRenderElements::<R>::render_elements::<Element<R>>(
-                window,
-                renderer,
-                corner.to_physical_precise_round(scale),
-                scale,
-                1.0,
-            ));
+        let desk = self.desks.on(output);
+        let layers = desk.map(|desk| desk.layers()).unwrap_or_default();
+        let carried = desk.and_then(|desk| desk.carried());
+        let height = f64::from(area.size.h);
+        let slid = layers
+            .iter()
+            .find(|layer| layer.parked.is_none())
+            .map(|layer| layer.shift * height);
+        let mut view = View {
+            area,
+            scale,
+            renderer,
+            elements,
+        };
+        let mut windows = self.space.elements().rev().peekable();
+        if let Some(carried) = carried {
+            self.push_mapped(&mut view, carried, 0.0);
         }
-        elements
+        if self.preview.is_some()
+            && let Some(top) = windows.next_if(|window| Some(*window) != carried)
+        {
+            self.push_mapped(&mut view, top, 0.0);
+        }
+        self.push_preview(&mut view);
+        for window in windows.filter(|window| Some(*window) != carried) {
+            let ours = !layers.is_empty() && self.belongs(window, area);
+            match slid {
+                Some(shift) if ours => self.push_mapped(&mut view, window, shift),
+                None if ours => {}
+                _ => self.push_mapped(&mut view, window, 0.0),
+            }
+        }
+        for layer in &layers {
+            for Parked { window, offset } in layer.parked.unwrap_or_default().iter().rev() {
+                let place = Rectangle::new(area.loc + *offset, window.geometry().size);
+                let mut rect = place.to_f64();
+                rect.loc.y += layer.shift * height;
+                view.push(window, place, Some(rect));
+            }
+        }
+        view.elements
+    }
+
+    fn belongs(&self, window: &Window, area: Rectangle<i32, Logical>) -> bool {
+        self.space.element_geometry(window).is_some_and(|place| {
+            let shared = |area: Rectangle<i32, Logical>| {
+                area.intersection(place)
+                    .map_or(0, |shared| shared.size.w * shared.size.h)
+            };
+            let here = shared(area);
+            here > 0
+                && self
+                    .space
+                    .outputs()
+                    .filter_map(|output| self.space.output_geometry(output))
+                    .all(|other| shared(other) <= here)
+        })
+    }
+
+    fn push_mapped<R>(&self, view: &mut View<'_, R>, window: &Window, shift: f64)
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Texture + Clone + Send + 'static,
+    {
+        let Some(place) = self.space.element_geometry(window) else {
+            return;
+        };
+        let moving = self.motions.rect(window);
+        let shown = (moving.is_some() || shift != 0.0).then(|| {
+            let mut rect = moving.unwrap_or_else(|| place.to_f64());
+            rect.loc.y += shift;
+            rect
+        });
+        let visible = match shown {
+            Some(rect) => rect.overlaps(view.area.to_f64()),
+            None => self
+                .space
+                .element_bbox(window)
+                .is_some_and(|bbox| bbox.overlaps(view.area)),
+        };
+        if visible {
+            view.push(window, place, shown);
+        }
+    }
+
+    fn push_preview<R>(&self, view: &mut View<'_, R>)
+    where
+        R: Renderer + ImportAll + ImportMem,
+        R::TextureId: Texture + Clone + Send + 'static,
+    {
+        let Some(preview) = self.preview else {
+            return;
+        };
+        let rect = preview.rect();
+        if rect.overlaps(view.area.to_f64()) {
+            let corner = (rect.loc - view.area.loc.to_f64())
+                .to_physical(view.scale)
+                .to_i32_round::<i32>();
+            let tint = SolidColorRenderElement::from_buffer(
+                &preview.tint,
+                corner,
+                view.scale,
+                preview.alpha(),
+                Kind::Unspecified,
+            );
+            view.elements.push(tint.into());
+        }
     }
 
     fn push_cursor<R>(
@@ -109,5 +215,56 @@ impl Scene<'_> {
                 }
             }
         }
+    }
+}
+
+struct View<'a, R: Renderer + ImportAll + ImportMem> {
+    area: Rectangle<i32, Logical>,
+    scale: Scale<f64>,
+    renderer: &'a mut R,
+    elements: Vec<Element<R>>,
+}
+
+impl<R> View<'_, R>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    fn push(
+        &mut self,
+        window: &Window,
+        place: Rectangle<i32, Logical>,
+        shown: Option<Rectangle<f64, Logical>>,
+    ) {
+        let scale = self.scale;
+        let corner = (place.loc - self.area.loc).to_physical_precise_round(scale);
+        let shadow = window.geometry().loc.to_physical_precise_round(scale);
+        let surfaces = AsRenderElements::<R>::render_elements::<WaylandSurfaceRenderElement<R>>(
+            window,
+            self.renderer,
+            corner - shadow,
+            scale,
+            1.0,
+        );
+        let Some(rect) = shown else {
+            self.elements
+                .extend(surfaces.into_iter().map(Element::from));
+            return;
+        };
+        let stretch = Scale {
+            x: rect.size.w / f64::from(place.size.w.max(1)),
+            y: rect.size.h / f64::from(place.size.h.max(1)),
+        };
+        let shift = (rect.loc - place.loc.to_f64())
+            .to_physical(scale)
+            .to_i32_round();
+        self.elements.extend(surfaces.into_iter().map(|surface| {
+            let stretched = RescaleRenderElement::from_element(surface, corner, stretch);
+            Element::from(RelocateRenderElement::from_element(
+                stretched,
+                shift,
+                Relocate::Relative,
+            ))
+        }));
     }
 }

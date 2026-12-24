@@ -1,6 +1,9 @@
 use smithay::{
     backend::{allocator::dmabuf::Dmabuf, renderer::utils::on_commit_buffer_handler},
-    desktop::{PopupKind, Window, find_popup_root_surface, get_popup_toplevel_coords},
+    desktop::{
+        PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window,
+        find_popup_root_surface, get_popup_toplevel_coords,
+    },
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{DnDGrab, DndGrabHandler, GrabType, Source},
@@ -9,11 +12,14 @@ use smithay::{
     output::Output,
     reexports::{
         wayland_protocols::xdg::{
-            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel,
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+            shell::server::xdg_toplevel::{ResizeEdge, State},
         },
         wayland_server::{
             Client, Resource,
-            protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
+            protocol::{
+                wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
+            },
         },
     },
     utils::Serial,
@@ -31,6 +37,9 @@ use smithay::{
             data_device::{
                 DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
             },
+            primary_selection::{
+                PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+            },
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -40,7 +49,10 @@ use smithay::{
     },
 };
 
-use crate::state::{Euphony, owns, visitor};
+use crate::{
+    drag::{Drag, Edges},
+    state::{Euphony, owns, visitor},
+};
 
 impl CompositorHandler for Euphony {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -79,7 +91,12 @@ impl CompositorHandler for Euphony {
             }
             return;
         }
-        self.fit_window(&window);
+        if self.desks.whereabouts(&window).is_some() {
+            return;
+        }
+        if !self.keep_resize_anchor(&window) {
+            self.fit_window(&window);
+        }
         let outputs: Vec<Output> = self.space.outputs_for_element(&window);
         self.redraw(&outputs);
     }
@@ -124,37 +141,50 @@ impl XdgShellHandler for Euphony {
         self.arriving.retain(|window| !owns(window, surface));
         self.homes.retain(|home| !owns(&home.window, surface));
         if let Some(window) = self.window_of(surface) {
+            self.motions.forget(&window);
+            self.recent.forget(&window);
+            self.desks.forget(&window);
+            self.resizing.take_if(|resizing| resizing.window == window);
             self.space.unmap_elem(&window);
         }
-        let next = self.space.elements().next_back().cloned();
-        self.focus(next);
+        if self.active_window().is_none() {
+            let next = self
+                .active_output()
+                .and_then(|output| self.top_window_on(&output));
+            self.focus(next);
+        }
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        let output = self
-            .window_of(surface.wl_surface())
-            .and_then(|window| self.screen_of(&window))
-            .or_else(|| self.output_under_pointer());
-        let size = output
-            .and_then(|output| self.space.output_geometry(&output))
-            .map(|area| area.size);
-        surface.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Maximized);
-            state.size = size;
-        });
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        self.fill(&surface, State::Maximized, true, None);
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        surface.with_pending_state(|state| {
-            state.states.unset(xdg_toplevel::State::Maximized);
-            state.size = None;
-        });
-        if surface.is_initial_configure_sent() {
-            surface.send_configure();
-        }
+        self.fill(&surface, State::Maximized, false, None);
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        let output = output.and_then(|output| Output::from_resource(&output));
+        self.fill(&surface, State::Fullscreen, true, output);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.fill(&surface, State::Fullscreen, false, None);
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, serial: Serial) {
+        self.drag_from_client(&surface, serial, Drag::Move);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: WlSeat,
+        serial: Serial,
+        edges: ResizeEdge,
+    ) {
+        let edges = Edges::from_client(edges);
+        self.drag_from_client(&surface, serial, Drag::Resize(edges));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -174,10 +204,55 @@ impl XdgShellHandler for Euphony {
         surface.send_repositioned(token);
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, serial: Serial) {
+        let popup = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&popup) else {
+            return;
+        };
+        let (Some(keyboard), Some(pointer)) = (self.seat.get_keyboard(), self.seat.get_pointer())
+        else {
+            return;
+        };
+        let seat = self.seat.clone();
+        let Ok(mut grab) = self.popups.grab_popup::<Self>(root, popup, &seat, serial) else {
+            return;
+        };
+        let earlier = grab.previous_serial().unwrap_or(serial);
+        let foreign = |grabbed: bool, ours: bool| grabbed && !ours;
+        if foreign(
+            keyboard.is_grabbed(),
+            keyboard.has_grab(serial) || keyboard.has_grab(earlier),
+        ) || foreign(
+            pointer.is_grabbed(),
+            pointer.has_grab(serial) || pointer.has_grab(earlier),
+        ) {
+            grab.ungrab(PopupUngrabStrategy::All);
+            return;
+        }
+        keyboard.set_focus(self, grab.current_grab(), serial);
+        keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+    }
 }
 
 impl Euphony {
+    fn drag_from_client(&mut self, surface: &ToplevelSurface, serial: Serial, drag: Drag) {
+        let start = self
+            .seat
+            .get_pointer()
+            .filter(|pointer| pointer.has_grab(serial))
+            .and_then(|pointer| pointer.grab_start_data());
+        let (Some(start), Some(window)) = (start, self.window_of(surface.wl_surface())) else {
+            return;
+        };
+        let same_client = start
+            .focus
+            .is_some_and(|(focus, _)| focus.id().same_client_as(&surface.wl_surface().id()));
+        if same_client {
+            self.drag(&window, drag, start.button);
+        }
+    }
+
     fn fit_popup(&self, popup: &PopupSurface, positioner: PositionerState) {
         let kind = PopupKind::Xdg(popup.clone());
         let room = find_popup_root_surface(&kind)
@@ -239,7 +314,8 @@ impl SeatHandler for Euphony {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|surface| self.display.get_client(surface.id()).ok());
-        set_data_device_focus(&self.display, seat, client);
+        set_data_device_focus(&self.display, seat, client.clone());
+        set_primary_focus(&self.display, seat, client);
     }
 }
 
@@ -273,6 +349,12 @@ impl DmabufHandler for Euphony {
 impl DataDeviceHandler for Euphony {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.data_device_state
+    }
+}
+
+impl PrimarySelectionHandler for Euphony {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection_state
     }
 }
 

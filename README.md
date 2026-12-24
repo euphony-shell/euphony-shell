@@ -18,8 +18,10 @@ The window manager can currently:
 - run native Wayland applications, with keyboard, mouse and touchpad
 - survive switching terminals, unplugging a monitor, and suspend
 - return windows to their monitor when it is plugged back in
+- move, resize, maximize and fullscreen windows, with motion that can turn around midway
+- snap windows to halves and quarters, and keep separate workspaces on every screen
 
-Moving and resizing windows, workspaces, animations and X11 applications are not there yet.
+X11 applications, minimizing and a panel are not there yet.
 
 ## Building
 
@@ -38,8 +40,19 @@ It runs from a text terminal, as a normal user. The default terminal application
 
 | Keys | Action |
 |---|---|
-| `Super+Enter` | Open a terminal |
-| `Super+Q` | Close the active window |
+| `Super+T`, `Super+B` | Open a terminal or the browser |
+| `Super+Q`, `Alt+F4` | Close the active window |
+| `Super+M`, `Super+F11` | Maximize or fullscreen |
+| `Super` + left drag | Move a window |
+| `Super` + right drag | Resize a window |
+| `Super+Arrow` | Focus the next window, then the next screen or workspace |
+| `Super+Shift+Arrow` | Snap a window to halves and quarters, then send it further |
+| `Super+Tab`, `Alt+Tab` | Switch windows, add `Shift` to go backwards |
+| `Super+1` to `9`, `Super+0` | Go to a workspace, or to the last one |
+| `Super+Ctrl+Up/Down` | Go to the previous or next workspace |
+| the same with `Shift` | Take the window along |
+| `Super+Alt+Left/Right` | Go to the next screen |
+| `Super+Shift+Alt+Left/Right` | Send the window to the next screen |
 | `Ctrl+Alt+F1` to `F12` | Switch to another terminal |
 | `Ctrl+Alt+Backspace` | Leave the window manager |
 
