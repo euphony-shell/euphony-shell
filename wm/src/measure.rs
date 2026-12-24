@@ -1,16 +1,17 @@
 use std::{cell::RefCell, collections::HashMap, time::Duration};
 
+use euphony_ui::clock::stamp;
 use smithay::{
     backend::drm::{DrmEventMetadata, DrmEventTime},
     output::Output,
     utils::{Clock, Monotonic},
-    wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
 use crate::state::Euphony;
 
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(100);
+const REST: Duration = Duration::from_secs(2);
 
 thread_local! {
     static METERS: RefCell<HashMap<String, Meter>> = RefCell::default();
@@ -21,6 +22,7 @@ struct Meter {
     since: Option<Duration>,
     last: Option<Duration>,
     gaps: Vec<Duration>,
+    pauses: Vec<Duration>,
     work: Vec<Duration>,
 }
 
@@ -30,6 +32,8 @@ impl Meter {
             let gap = now.saturating_sub(last);
             if gap < PAUSE {
                 self.gaps.push(gap);
+            } else if gap < REST {
+                self.pauses.push(gap);
             }
         }
         let since = *self.since.get_or_insert(now);
@@ -39,6 +43,7 @@ impl Meter {
         let report = self.report(refresh);
         self.since = Some(now);
         self.gaps.clear();
+        self.pauses.clear();
         self.work.clear();
         Some(report)
     }
@@ -50,9 +55,12 @@ impl Meter {
             .filter(|gap| **gap > refresh.mul_f64(1.5))
             .count();
         let frames = self.gaps.len();
+        let longest = self.pauses.iter().max().copied().unwrap_or_default();
         format!(
-            "{frames} frames, {late} late ({:.1}%), gap {}, work {}",
+            "{frames} frames, {late} late ({:.1}%), {} pauses up to {} ms, gap {}, work {}",
             100.0 * late as f64 / frames as f64,
+            self.pauses.len(),
+            longest.as_millis(),
             spread(&mut self.gaps),
             spread(&mut self.work),
         )
@@ -93,7 +101,8 @@ pub fn shown(state: &Euphony, output: &Output, event: Option<DrmEventMetadata>) 
         .with_borrow_mut(|meters| meters.entry(output.name()).or_default().shown(now, refresh));
     if let Some(report) = report {
         eprintln!(
-            "measure {} {:?}: {report}",
+            "{} measure {} {:?}: {report}",
+            stamp().unwrap_or_default(),
             output.name(),
             apps(state, output)
         );
@@ -104,16 +113,7 @@ fn apps(state: &Euphony, output: &Output) -> Vec<String> {
     state
         .space
         .elements_for_output(output)
-        .filter_map(|window| window.toplevel())
-        .map(|toplevel| {
-            with_states(toplevel.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .and_then(|data| data.lock().unwrap().app_id.clone())
-                    .unwrap_or_else(|| "unnamed".into())
-            })
-        })
+        .map(|window| state.app_id_of(window))
         .collect()
 }
 
@@ -122,7 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_late_frames_but_not_pauses() {
+    fn counts_pauses_apart_from_late_frames() {
         let refresh = Duration::from_millis(7);
         let mut meter = Meter::default();
         let mut now = Duration::from_secs(100);
@@ -137,6 +137,7 @@ mod tests {
         }
         let report = report.expect("five seconds have passed");
         assert!(report.contains(" 1 late"), "{report}");
+        assert!(report.contains(" 1 pauses up to 400 ms"), "{report}");
         assert!(report.contains("worst 14.00 ms"), "{report}");
     }
 }

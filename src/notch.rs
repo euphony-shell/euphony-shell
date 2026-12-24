@@ -5,11 +5,16 @@ use crate::{
     canvas::Canvas,
     clock::LocalTime,
     config::{
-        CHOOSING_WIDTH, COLLAPSED, DOT_RADIUS, DOT_STEP, DOTS_AWAY, DOTS_VISIBLE, EXPANDED, Rgba,
-        SWELL, Shape, TITLE_LEFT,
+        CHOOSING_WIDTH, COLLAPSED, DOT_RADIUS, DOT_STEP, DOTS_AWAY, DOTS_VISIBLE, EXPANDED,
+        LEVEL_SIZE, NOTE_ICON, NOTE_LINES, NOTE_RADIUS, NOTE_WIDTH, Rgba, SWELL, Shape, TITLE_LEFT,
     },
     controls::{self, Lights},
+    image::Image,
     knobs::{self, Dial},
+    level::Level,
+    notes::Note,
+    power,
+    prompt::Prompt,
     text::{Align, Style, Text},
     theme::theme,
 };
@@ -19,6 +24,10 @@ const CELL_HEIGHT: f32 = 23.0;
 const CALENDAR_RIGHT: f32 = 26.0;
 const CONTENT_LEFT: f32 = 32.0;
 const HIDING: f32 = 12.0;
+const NOTE_TOP: f32 = 25.0;
+const NOTE_LINE: f32 = 18.0;
+const NOTE_EDGE: f32 = 24.0;
+const NOTE_TEXT: f32 = 76.0;
 
 pub struct Look<'a> {
     pub width: f32,
@@ -35,6 +44,47 @@ pub struct Look<'a> {
     pub desks: f32,
     pub vitals: (&'a str, f32),
     pub dials: [Dial; 4],
+    pub card: Option<&'a Card>,
+    pub noted: f32,
+    pub prompt: Option<&'a Prompt>,
+    pub asking: f32,
+    pub letters: f32,
+    pub caret: f32,
+    pub heat: [f32; 4],
+    pub level: Option<Level>,
+    pub measuring: f32,
+    pub share: f32,
+}
+
+pub struct Card {
+    pub icon: Option<Image>,
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+impl Card {
+    pub fn new(text: &mut Text, note: Note) -> Self {
+        let room = NOTE_WIDTH - NOTE_TEXT - NOTE_EDGE;
+        let mut wrap = |words: &str, style: Style, most: usize| text.wrap(words, style, room, most);
+        Self {
+            title: wrap(&note.title, title_style(), 1).concat(),
+            lines: wrap(&note.body, body_style(), NOTE_LINES),
+            icon: note.icon,
+        }
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        let height = NOTE_TOP * 2.0 + self.lines.len() as f32 * NOTE_LINE;
+        (NOTE_WIDTH, height.max(NOTE_ICON + 24.0))
+    }
+}
+
+fn title_style() -> Style {
+    style(14.0, Weight::SEMIBOLD, theme().text, Align::Start)
+}
+
+fn body_style() -> Style {
+    style(13.0, Weight::MEDIUM, theme().muted, Align::Start)
 }
 
 pub fn shape_at(progress: f32) -> Shape {
@@ -53,6 +103,28 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     let mut panel = shape_at(look.open);
     panel.width += SWELL.0 * look.swell + (CHOOSING_WIDTH - COLLAPSED.width) * look.choosing;
     panel.height += SWELL.1 * look.swell;
+    let noted = look.noted * (1.0 - look.open.clamp(0.0, 1.0));
+    if let Some(card) = look.card {
+        let (width, height) = card.size();
+        panel.width += (width - panel.width) * noted;
+        panel.height += (height - panel.height) * noted;
+        panel.radius += (NOTE_RADIUS - panel.radius) * noted;
+    }
+    let measuring = look.measuring * (1.0 - look.open.clamp(0.0, 1.0));
+    if look.level.is_some() {
+        let (width, height) = LEVEL_SIZE;
+        panel.width += (width - panel.width) * measuring;
+        panel.height += (height - panel.height) * measuring;
+        panel.radius += (height / 2.0 - 4.0 - panel.radius) * measuring;
+    }
+    if let Some(prompt) = look.prompt {
+        let (width, height) = prompt.size();
+        panel.width += (width - panel.width) * look.asking;
+        panel.height += (height - panel.height) * look.asking;
+        panel.radius += (NOTE_RADIUS - panel.radius) * look.asking;
+    }
+    let unasked = 1.0 - (look.asking * 3.0).clamp(0.0, 1.0);
+    let calm = unasked * (1.0 - (measuring * 3.0).clamp(0.0, 1.0));
     let narrow = COLLAPSED.width + SWELL.0 * look.swell * (1.0 - look.wide);
     let bar = Shape {
         width: narrow + (look.width - narrow) * look.wide,
@@ -70,13 +142,16 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     }
     let (left, right) = (center - panel.width / 2.0, center + panel.width / 2.0);
     canvas.clip([left, 0.0, right, top + panel.height]);
-    let choosing = look.choosing.clamp(0.0, 1.0);
+    let choosing = look.choosing.clamp(0.0, 1.0) * calm;
     if choosing > 0.0 {
         let style = style(14.0, Weight::SEMIBOLD, theme().text, Align::Center);
         let position = (center, top + COLLAPSED.height / 2.0);
         text.draw(canvas, look.title, position, style, choosing);
     }
-    let collapsed = (1.0 - look.open * 3.0).clamp(0.0, 1.0) * (1.0 - choosing);
+    let collapsed = (1.0 - look.open * 3.0).clamp(0.0, 1.0)
+        * (1.0 - choosing)
+        * (1.0 - noted * 3.0).clamp(0.0, 1.0)
+        * calm;
     if collapsed > 0.0 {
         let style = style(14.0, Weight::SEMIBOLD, theme().text, Align::Center);
         let position = (center, top + panel.height / 2.0);
@@ -90,7 +165,29 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
             }
         }
     }
-    let expanded = ((look.open - 0.45) / 0.5).clamp(0.0, 1.0);
+    if let Some(card) = look.card {
+        let shown = ((noted - 0.45) / 0.5).clamp(0.0, 1.0) * calm;
+        draw_card(canvas, text, card, (left, top), shown);
+    }
+    if let Some(level) = look.level {
+        let shown = ((measuring - 0.45) / 0.5).clamp(0.0, 1.0) * unasked;
+        if shown > 0.0 {
+            level.draw(canvas, text, (center, top), look.share, shown);
+        }
+    }
+    if let Some(prompt) = look.prompt {
+        let shown = ((look.asking - 0.45) / 0.5).clamp(0.0, 1.0);
+        if shown > 0.0 {
+            prompt.draw(
+                canvas,
+                text,
+                (center, top),
+                (look.letters, look.caret),
+                shown,
+            );
+        }
+    }
+    let expanded = ((look.open - 0.45) / 0.5).clamp(0.0, 1.0) * calm;
     if expanded > 0.0 {
         let half = EXPANDED.width / 2.0;
         let left = center - half + CONTENT_LEFT;
@@ -100,6 +197,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         let known = expanded * known.clamp(0.0, 1.0);
         text.draw(canvas, summary, (left, 184.0), vitals, known);
         knobs::draw(canvas, text, &look.dials, look.width, known);
+        power::draw(canvas, text, look.heat, look.width, expanded);
         let calendar = center + half - CALENDAR_RIGHT - CELL_WIDTH * 7.0;
         draw_calendar(canvas, text, now, calendar, expanded);
     }
@@ -123,6 +221,38 @@ fn draw_bar(canvas: &mut Canvas, text: &mut Text, look: &Look, limit: f32, top: 
     };
     let shown = opacity * look.controls.clamp(0.0, 1.0);
     controls::draw_buttons(canvas, look.width, middle, &lights, shown);
+}
+
+fn draw_card(
+    canvas: &mut Canvas,
+    text: &mut Text,
+    card: &Card,
+    (left, top): (f32, f32),
+    opacity: f32,
+) {
+    if opacity <= 0.0 {
+        return;
+    }
+    let (_, height) = card.size();
+    let x = match &card.icon {
+        Some(icon) => {
+            let (width, tall) = (icon.width as f32, icon.height as f32);
+            let scale = NOTE_ICON / width.max(tall);
+            let (width, tall) = (width * scale, tall * scale);
+            let center = (left + NOTE_EDGE - 4.0 + NOTE_ICON / 2.0, top + height / 2.0);
+            let frame = [center.0 - width / 2.0, center.1 - tall / 2.0, width, tall];
+            canvas.image(icon, frame, 9.0, opacity);
+            left + NOTE_TEXT
+        }
+        None => left + NOTE_EDGE,
+    };
+    let block = NOTE_LINE * card.lines.len() as f32;
+    let first = top + (height - block) / 2.0;
+    text.draw(canvas, &card.title, (x, first), title_style(), opacity);
+    for (index, line) in card.lines.iter().enumerate() {
+        let middle = first + 2.0 + NOTE_LINE * (index + 1) as f32;
+        text.draw(canvas, line, (x, middle), body_style(), opacity);
+    }
 }
 
 fn draw_desks(canvas: &mut Canvas, look: &Look, (right, y): (f32, f32), opacity: f32) {

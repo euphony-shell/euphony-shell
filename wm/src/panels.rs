@@ -15,7 +15,7 @@ use smithay::{
 };
 
 use crate::{
-    config::{LAUNCHER, LAUNCHER_PATIENCE},
+    config::{CAMERA, LAUNCHER, LAUNCHER_PATIENCE},
     state::Euphony,
 };
 
@@ -159,12 +159,23 @@ impl Euphony {
     }
 
     pub fn open_launcher(&mut self) {
+        self.retry_components();
+        self.open_panel(LAUNCHER);
+    }
+
+    pub fn open_camera(&mut self) {
+        if let Some(output) = self.active_output() {
+            self.open_panel(&format!("{CAMERA} {}", output.name()));
+        }
+    }
+
+    fn open_panel(&mut self, program: &str) {
         let waiting = self
             .launching
             .is_some_and(|since| since.elapsed() < LAUNCHER_PATIENCE);
         if !waiting && self.commanding_panel().is_none() {
             self.launching = Some(Instant::now());
-            self.launch(LAUNCHER);
+            self.launch(program);
         }
     }
 }

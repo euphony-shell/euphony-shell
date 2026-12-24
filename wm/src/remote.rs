@@ -17,11 +17,11 @@ use smithay::{
 };
 
 use crate::{
+    clients::{is_filled, is_fullscreen},
     input::LEFT_BUTTON,
     state::Euphony,
     switcher::Parallax,
     titles::{Hit, has_own_buttons},
-    windows::{is_filled, is_fullscreen},
 };
 
 const LONGEST_REQUEST: usize = 256;
@@ -44,7 +44,9 @@ enum Request<'a> {
     Minimize(&'a str),
     Restore(&'a str),
     Drag(&'a str),
+    Picture(&'a str),
     Watch,
+    Lock,
 }
 
 impl<'a> Request<'a> {
@@ -56,6 +58,8 @@ impl<'a> Request<'a> {
             Some(("minimize", window)) => Some(Self::Minimize(window)),
             Some(("restore", screen)) => Some(Self::Restore(screen)),
             Some(("drag", window)) => Some(Self::Drag(window)),
+            Some(("picture", path)) => Some(Self::Picture(path)),
+            None if text == "lock" => Some(Self::Lock),
             None if text == "watch" => Some(Self::Watch),
             _ => None,
         }
@@ -145,6 +149,9 @@ impl Euphony {
             eprintln!("ignored an unknown request");
             return;
         };
+        if self.lock.is_on() && !matches!(request, Request::Watch) {
+            return;
+        }
         match request {
             Request::Focus(name) => {
                 if let Some(window) = self.window_named(name) {
@@ -152,16 +159,14 @@ impl Euphony {
                 }
             }
             Request::Close(name) => {
-                if let Some(toplevel) = self.window_named(name).as_ref().and_then(Window::toplevel)
-                {
-                    toplevel.send_close();
+                if let Some(window) = self.window_named(name) {
+                    self.ask_to_close(&window);
                 }
             }
             Request::Maximize(name) => {
-                let window = self.window_named(name);
-                if let Some(toplevel) = window.and_then(|window| window.toplevel().cloned()) {
-                    let on = !is_filled(&toplevel);
-                    self.fill(&toplevel, State::Maximized, on, None);
+                if let Some(window) = self.window_named(name) {
+                    let on = !is_filled(&window);
+                    self.fill(&window, State::Maximized, on, None);
                 }
             }
             Request::Minimize(name) => {
@@ -184,6 +189,8 @@ impl Euphony {
                     self.restore(&window);
                 }
             }
+            Request::Lock => self.lock_screen(),
+            Request::Picture(path) => self.offer_picture(Path::new(path)),
             Request::Watch => match stream.try_clone() {
                 Ok(stream) => {
                     self.watchers.streams.push(stream);
@@ -223,8 +230,8 @@ impl Euphony {
             .filter(|window| self.screen_of(window).as_ref() == Some(output))
             .collect();
         let shows = |test: fn(&Window) -> bool| windows.iter().find(|window| test(window)).copied();
-        let covering = shows(|window| window.toplevel().is_some_and(is_fullscreen));
-        let filling = shows(|window| window.toplevel().is_some_and(is_filled));
+        let covering = shows(is_fullscreen);
+        let filling = shows(is_filled);
         let choosing = self
             .parallax
             .as_ref()
@@ -256,10 +263,17 @@ impl Euphony {
         } else {
             "ours"
         };
+        let active = if self.active_output().as_ref() == Some(output) {
+            "here"
+        } else {
+            "away"
+        };
         let screen = output.name();
         let stars = self.stars.count_on(&screen);
         let (desk, desks) = self.desks.position(output);
-        format!("screen\t{screen}\t{mode}\t{stars}\t{desk}\t{desks}\t{controls}\t{name}\t{title}\n")
+        format!(
+            "screen\t{screen}\t{mode}\t{stars}\t{desk}\t{desks}\t{controls}\t{active}\t{name}\t{title}\n"
+        )
     }
 }
 

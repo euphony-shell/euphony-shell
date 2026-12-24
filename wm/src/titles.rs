@@ -22,13 +22,13 @@ use smithay::{
 };
 
 use crate::{
+    clients::{draws_its_own_frame, is_filled},
     config::{GRIP, LABEL_WIDTH, SNAP_GAP, TITLE_HEIGHT, TITLE_LEFT, TITLE_TWICE},
     drag::{Drag, Edges},
     handlers::decorate,
     motion::Slide,
     snap::{snapped, square_edges},
     state::Euphony,
-    windows::is_filled,
 };
 
 type Rect = Rectangle<i32, Logical>;
@@ -162,9 +162,7 @@ pub fn has_own_buttons(window: &Window) -> bool {
 }
 
 pub fn is_titled(window: &Window) -> bool {
-    window
-        .toplevel()
-        .is_some_and(|toplevel| !is_filled(toplevel) && !has_own_buttons(window))
+    !is_filled(window) && !has_own_buttons(window)
 }
 
 pub fn below_title(frame: Rect, window: &Window) -> Rect {
@@ -193,6 +191,10 @@ impl Titles {
     pub fn take(&mut self, window: &Window) -> Option<Title> {
         let index = self.list.iter().position(|title| &title.window == window)?;
         Some(self.list.remove(index))
+    }
+
+    pub fn let_go(&mut self) {
+        self.pressed = None;
     }
 
     pub fn forget(&mut self, window: &Window) {
@@ -285,7 +287,8 @@ impl Euphony {
         let own = lists::read(OWN_BUTTONS_FILE)
             .unwrap_or_default()
             .iter()
-            .any(|id| id.eq_ignore_ascii_case(&app_id));
+            .any(|id| id.eq_ignore_ascii_case(&app_id))
+            || draws_its_own_frame(window);
         let buttons = window.user_data().get_or_insert(OwnButtons::default);
         buttons.0.set(own);
         square_edges(window);
@@ -347,10 +350,7 @@ impl Euphony {
                     &last == window && now.saturating_sub(at) < TITLE_TWICE
                 });
                 if twice {
-                    if let Some(toplevel) = window.toplevel().cloned() {
-                        let on = !is_filled(&toplevel);
-                        self.fill(&toplevel, State::Maximized, on, None);
-                    }
+                    self.fill(window, State::Maximized, !is_filled(window), None);
                 } else {
                     self.titles.clicked = Some((window.clone(), now));
                     self.drag(window, Drag::Move, button);
@@ -367,13 +367,13 @@ impl Euphony {
             self.window_under(at),
             Some((under, Hit::Button(released))) if under == window && released == button
         );
-        let Some(toplevel) = window.toplevel().cloned().filter(|_| still) else {
+        if !still {
             return;
-        };
+        }
         match button {
-            Button::Close => toplevel.send_close(),
+            Button::Close => self.ask_to_close(&window),
             Button::Minimize => self.minimize(&window),
-            Button::Resize => self.fill(&toplevel, State::Maximized, true, None),
+            Button::Resize => self.fill(&window, State::Maximized, true, None),
         }
     }
 }

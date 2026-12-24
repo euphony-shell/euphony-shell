@@ -8,6 +8,7 @@ pub const BROWSER: &str = concat!(
 );
 pub const COMPONENTS: &str = "euphony-ui";
 pub const LAUNCHER: &str = "euphony-ui orbit";
+pub const CAMERA: &str = "euphony-ui momento";
 pub const LAUNCHER_PATIENCE: Duration = Duration::from_secs(2);
 pub const TRUSTED_PROGRAM: &str = "euphony-ui";
 pub const LOCK_INPUT: &str = "inputlockctl lock";
@@ -15,7 +16,12 @@ pub const SCREENS_LEFT_TO_RIGHT: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 
 pub const KEY_REPEAT_DELAY: i32 = 600;
 pub const KEY_REPEAT_RATE: i32 = 25;
+pub const LEVEL_REPEAT_RATE: u32 = 12;
 pub const KEY_OPTIONS: &str = "lv3:ralt_switch,compose:rctrl";
+pub const PLAY: &str = "playerctl play-pause";
+pub const PLAY_NEXT: &str = "playerctl next";
+pub const PLAY_PREVIOUS: &str = "playerctl previous";
+pub const PICTURE_KIND: &str = "image/png";
 pub const POINTER_SPEED: f64 = -0.103;
 pub const WHEEL_STEP: f64 = 15.0;
 
@@ -65,3 +71,21 @@ pub const LINE_ACTIVE: f32 = 0.3;
 pub const LINE_IDLE: f32 = 0.14;
 pub const DOOR_SCALE: f64 = 0.93;
 pub const SNAP_STRENGTH: f32 = 0.22;
+
+pub const X11_REST: Duration = Duration::from_secs(5);
+pub const X11_START: Duration = Duration::from_secs(20);
+pub const X11_SHORT_LIFE: Duration = Duration::from_secs(3);
+pub const X11_FAILURES: u32 = 3;
+
+pub const RETURN_DELAY: Duration = Duration::from_millis(250);
+pub const CRASHES_ALLOWED: usize = 3;
+pub const CRASH_MEMORY: Duration = Duration::from_secs(60);
+pub const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
+pub const PANEL_PATIENCE: Duration = Duration::from_secs(1);
+
+pub const LOCK_AFTER: Duration = Duration::from_secs(10 * 60);
+pub const LOCKER: &str = "swaylock";
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(1);
+pub const LOCK_FONT: &str = "Inter";
+pub const SHARE_SESSION: &str = "systemctl --user import-environment \
+    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DCONF_PROFILE";

@@ -271,15 +271,20 @@ impl Hardware {
 
 impl Euphony {
     pub fn develop_photos(&mut self) {
-        let Some(hardware) = &mut self.hardware else {
+        if self.photos.is_empty() {
+            return;
+        }
+        let Some(mut hardware) = self.hardware.take() else {
             return;
         };
-        for photo in self.photos.drain(..) {
+        let photos = std::mem::take(&mut self.photos);
+        for photo in photos {
             match hardware.gpus.single_renderer(&hardware.main_gpu) {
-                Ok(mut painter) => photo.develop(&mut painter),
-                Err(error) => eprintln!("cannot photograph a window: {error}"),
+                Ok(mut painter) => photo.develop(&mut painter, self.scene()),
+                Err(error) => eprintln!("cannot take a picture: {error}"),
             }
         }
+        self.hardware = Some(hardware);
     }
 
     fn offer_gpu_buffers(&mut self) -> Result<(), Box<dyn Error>> {
@@ -610,11 +615,13 @@ impl Euphony {
             preview: self.preview.as_ref(),
             stars: &self.stars,
             gallery: &self.gallery,
+            menus: &self.x11.menus,
             looks: &self.looks,
             doors: &self.doors,
             titles: &self.titles,
             parallax: self.parallax.as_ref(),
             shade: &self.shade,
+            lock: &self.lock,
         };
         let output = screen.output.clone();
         let started = Instant::now();
@@ -775,12 +782,13 @@ impl Euphony {
             };
             match watch.news() {
                 Ok(Some(asleep)) => {
-                    hardware.asleep = asleep;
-                    for device in &mut hardware.devices {
-                        device.recheck = true;
+                    if asleep {
+                        self.cover_for_sleep();
+                    } else {
+                        self.lock.sleep_cancelled();
+                        self.idle.touched();
+                        self.set_asleep(false);
                     }
-                    self.settle();
-                    self.hold_sleep(!asleep);
                 }
                 Ok(None) => return,
                 Err(error) => {
@@ -790,6 +798,18 @@ impl Euphony {
                 }
             }
         }
+    }
+
+    pub fn set_asleep(&mut self, asleep: bool) {
+        let Some(hardware) = &mut self.hardware else {
+            return;
+        };
+        hardware.asleep = asleep;
+        for device in &mut hardware.devices {
+            device.recheck = true;
+        }
+        self.settle();
+        self.hold_sleep(!asleep);
     }
 
     fn hold_sleep(&mut self, hold: bool) {

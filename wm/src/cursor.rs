@@ -23,9 +23,8 @@ const SHAPE: [&str; 17] = [
     "......##....",
 ];
 
-pub fn arrow() -> MemoryRenderBuffer {
-    let width = SHAPE[0].len();
-    let pixels: Vec<u8> = SHAPE
+pub fn pixels() -> (Vec<u8>, (usize, usize)) {
+    let pixels = SHAPE
         .iter()
         .flat_map(|row| row.bytes())
         .flat_map(|cell| match cell {
@@ -34,10 +33,15 @@ pub fn arrow() -> MemoryRenderBuffer {
             _ => [0; 4],
         })
         .collect();
+    (pixels, (SHAPE[0].len(), SHAPE.len()))
+}
+
+pub fn arrow() -> MemoryRenderBuffer {
+    let (pixels, (width, height)) = pixels();
     MemoryRenderBuffer::from_slice(
         &pixels,
         Fourcc::Argb8888,
-        (width as i32, SHAPE.len() as i32),
+        (width as i32, height as i32),
         1,
         Transform::Normal,
         None,

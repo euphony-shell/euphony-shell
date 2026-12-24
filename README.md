@@ -20,7 +20,16 @@ The window manager can currently:
 - give every window the same title bar and buttons, merged into Horizon when maximized
 - take every color, the transparency and the corner size from `~/.config/euphony/theme`, applied as soon as it is saved
 - round window corners, and fade windows in and out
-- change sound, brightness, Wi-Fi and Bluetooth from the clock in Horizon
+- change sound, brightness, Wi-Fi and Bluetooth from the clock in Horizon, and lock, suspend, restart or shut down there
+- run X11 applications, starting Xwayland only while one is open
+- let games lock the pointer or keep it inside their window
+- show notifications in Horizon
+- answer the volume, microphone, brightness and media keys, with the level shown in Horizon
+- take screenshots of an area or a whole screen, ready to paste
+- lock the screen with `swaylock`, and stay locked if it crashes
+- lock by itself after ten idle minutes and before every suspend, but not during a video
+- ask for administrator passwords in Horizon, checked by polkit
+- bring Horizon back when it crashes, and end applications that stopped answering
 - switch windows in Parallax, where live windows circle the screen
 - minimize a window into a star that flies into the notch
 - return windows to their monitor when it is plugged back in
@@ -28,7 +37,7 @@ The window manager can currently:
 - show layer-shell panels such as Orbit, with previews of open windows
 - snap windows to halves and quarters, and keep separate workspaces on every screen
 
-X11 applications and notifications are not there yet.
+A login entry is not there yet.
 
 ## Building
 
@@ -43,7 +52,15 @@ cargo build --release
 
 It runs from a text terminal, as a normal user. The default terminal application is [foot](https://codeberg.org/dnkl/foot).
 
-`wm/run.sh` is a development script for systems that use `cosmic-greeter`. It stops the login screen, starts the window manager from `tty3`, and brings the login screen back after five minutes or when you leave.
+`wm/run.sh` is a development script for systems that use `cosmic-greeter`. It stops the login screen, starts the window manager from `tty3`, and brings the login screen back when you leave. Give it a number to stop after that many minutes.
+
+To choose Euphony from the login screen, build it with `cargo build --release -p euphony-shell --features measure --target-dir target/measure` as well as `cargo build --release`, then run this from the repository:
+
+```bash
+sed "s|@SESSION@|$PWD/wm/session.sh|" wm/euphony.desktop | sudo tee /usr/share/wayland-sessions/euphony.desktop
+```
+
+Delete that file to remove it again.
 
 | Keys | Action |
 |---|---|

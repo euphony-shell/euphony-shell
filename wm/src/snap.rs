@@ -9,12 +9,13 @@ use smithay::{
 };
 
 use crate::{
+    clients::{ask_size, change_state, is_filled, is_fullscreen, tell},
     config::{SNAP_GAP, SNAP_REACH, SNAP_STRENGTH, SNAP_TOP_REACH},
     desks::Goal,
     motion::{Glide, Slide},
     state::Euphony,
     titles::{below_title, has_own_buttons},
-    windows::{before, is_filled, is_fullscreen},
+    windows::before,
 };
 
 type Rect = Rectangle<i32, Logical>;
@@ -192,7 +193,7 @@ impl Euphony {
         let Some(window) = self.active_window() else {
             return;
         };
-        let fullscreen = window.toplevel().is_some_and(is_fullscreen);
+        let fullscreen = is_fullscreen(&window);
         let push = match snapped(&window) {
             _ if fullscreen => Push::Further,
             Some(side) => side.pushed(towards),
@@ -200,11 +201,7 @@ impl Euphony {
         };
         match push {
             Push::To(side) => self.snap(&window, side),
-            Push::Whole => {
-                if let Some(toplevel) = window.toplevel().cloned() {
-                    self.fill(&toplevel, State::Maximized, true, None);
-                }
-            }
+            Push::Whole => self.fill(&window, State::Maximized, true, None),
             Push::Further if towards.x != 0 => self.throw(towards.x),
             Push::Further => self.carry_to_desk(Goal::Step(towards.y)),
         }
@@ -214,20 +211,18 @@ impl Euphony {
         let area = self
             .screen_of(window)
             .and_then(|output| self.work_area(&output));
-        let (Some(area), Some(toplevel)) = (area, window.toplevel()) else {
+        let Some(area) = area else {
             return;
         };
-        if !is_filled(toplevel) && snapped(window).is_none() {
+        if !is_filled(window) && snapped(window).is_none() {
             before(window).set(self.settled_place(window));
         }
         set_snapped(window, Some(side));
-        toplevel.with_pending_state(|pending| {
-            pending.states.unset(State::Maximized);
-            pending.states.unset(State::Fullscreen);
-        });
+        change_state(window, State::Maximized, false);
+        change_state(window, State::Fullscreen, false);
         let goal = below_title(side.rect(area), window);
-        toplevel.with_pending_state(|pending| pending.size = Some(goal.size));
-        toplevel.send_pending_configure();
+        ask_size(window, goal.size);
+        tell(window);
         self.glide_to(window, goal);
     }
 
@@ -267,11 +262,7 @@ impl Euphony {
         let zone = preview.zone.take();
         match zone {
             Some(Zone::Side(side)) => self.snap(window, side),
-            Some(Zone::Whole) => {
-                if let Some(toplevel) = window.toplevel().cloned() {
-                    self.fill(&toplevel, State::Maximized, true, None);
-                }
-            }
+            Some(Zone::Whole) => self.fill(window, State::Maximized, true, None),
             None => return,
         }
         before(window).set(Some(size_before));

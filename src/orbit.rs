@@ -5,11 +5,12 @@ use cosmic_text::Weight;
 use crate::{
     apps::{App, search},
     canvas::Canvas,
+    caret::{self, Caret},
     config::{
-        CLOSE_SECONDS, ICON_FADE, ICON_SHARE, IDLE_RADIUS, IDLE_STRENGTH, MAX_FRAME_STEP,
-        MAX_RESULTS, OPEN_SECONDS, PLANETS, PREVIEW_GAP, RESULT_HEIGHT, RESULT_ICON, RINGS,
-        RUNNING_RADIUS, SEARCH_HEIGHT, SEARCH_MARGIN, SEARCH_WIDTH, STARS, SWIRL, TRACK_GAP,
-        TRACK_OPACITY, VEIL_SECONDS,
+        CARET_GAP, CLOSE_SECONDS, ICON_FADE, ICON_SHARE, IDLE_RADIUS, IDLE_STRENGTH,
+        MAX_FRAME_STEP, MAX_RESULTS, OPEN_SECONDS, PLANETS, PREVIEW_GAP, RESULT_HEIGHT,
+        RESULT_ICON, RINGS, RUNNING_RADIUS, SEARCH_HEIGHT, SEARCH_MARGIN, SEARCH_WIDTH, STARS,
+        SWIRL, TRACK_GAP, TRACK_OPACITY, VEIL_SECONDS,
     },
     image::Image,
     spring::{Ramp, Spring, fade, glide},
@@ -94,6 +95,8 @@ pub struct Orbit {
     search: Option<Search>,
     faded: Option<Search>,
     shade: Spring,
+    listening: bool,
+    pub caret: Caret,
     stacks: Vec<Stack>,
     icons: HashMap<String, Option<Icon>>,
     ring: Option<usize>,
@@ -123,6 +126,8 @@ impl Orbit {
             search: None,
             faded: None,
             shade: Spring::default(),
+            listening: false,
+            caret: Caret::default(),
             stacks: Vec::new(),
             icons: HashMap::new(),
             ring: None,
@@ -185,6 +190,7 @@ impl Orbit {
         self.glow.step(elapsed);
         self.shade.set_target(f32::from(self.search.is_some()));
         self.shade.step(elapsed);
+        self.caret.step(elapsed);
         if self.shade.rests_at(false) {
             self.faded = None;
         }
@@ -199,6 +205,15 @@ impl Orbit {
         for stack in &mut self.stacks {
             stack.step(elapsed, shown.as_ref() == Some(&stack.app));
         }
+    }
+
+    pub fn listen(&mut self, listening: bool) {
+        self.listening = listening;
+        self.follow_typing();
+    }
+
+    fn follow_typing(&mut self) {
+        self.caret.follow(self.listening && self.search.is_some());
     }
 
     pub fn drifting(&self) -> bool {
@@ -218,6 +233,7 @@ impl Orbit {
             && self.focus.iter().all(Spring::settled)
             && self.glow.rests_at(self.selected.is_some())
             && self.shade.rests_at(self.search.is_some())
+            && self.caret.settled()
             && self.nodes.iter().enumerate().all(lifted)
             && self
                 .stacks
@@ -343,6 +359,7 @@ impl Orbit {
 
     fn hide_search(&mut self) {
         self.faded = self.search.take();
+        self.follow_typing();
     }
 
     pub fn hover(&mut self, point: Point) -> bool {
@@ -403,6 +420,8 @@ impl Orbit {
             results: Vec::new(),
             selected: 0,
         });
+        self.follow_typing();
+        self.caret.wake();
     }
 
     pub fn type_text(&mut self, text: &str) {
@@ -457,6 +476,7 @@ impl Orbit {
             change(&mut search_box.query);
             search_box.results = search(&self.apps, &search_box.query, MAX_RESULTS);
             search_box.selected = 0;
+            self.caret.wake();
         }
     }
 
@@ -709,7 +729,21 @@ impl Orbit {
         let middle = y + SEARCH_HEIGHT / 2.0;
         canvas.clip([x + 12.0, y, x + width - 12.0, y + bounds[3]]);
         text.draw(canvas, "/", (x + 18.0, middle), slash, opacity);
-        text.draw(canvas, label, (x + 36.0, middle), query, opacity);
+        let (left, room) = (x + 36.0, width - 54.0);
+        let typed = if search.query.is_empty() {
+            0.0
+        } else {
+            text.width(label, query) + CARET_GAP
+        };
+        let hidden = (typed - room).max(0.0);
+        canvas.clip([left - CARET_GAP - 1.0, y, x + width - 12.0, y + bounds[3]]);
+        text.draw(canvas, label, (left - hidden, middle), query, opacity);
+        let end = if typed > 0.0 {
+            left + typed - hidden
+        } else {
+            left - CARET_GAP
+        };
+        caret::draw(canvas, (end, middle), 16.0, opacity * self.caret.glow());
         canvas.clip([0.0, 0.0, self.size.0, self.size.1]);
         for (row, &index) in search.results.iter().enumerate() {
             let top = y + SEARCH_HEIGHT + row as f32 * RESULT_HEIGHT;

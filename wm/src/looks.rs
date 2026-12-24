@@ -11,6 +11,8 @@ use smithay::{
     wayland::compositor::{TraversalAction, with_surface_tree_downward},
 };
 
+use crate::clients::surface_of;
+
 #[derive(Default)]
 pub struct Looks(RefCell<Vec<(Window, Look)>>);
 
@@ -65,7 +67,7 @@ impl Look {
     {
         let mut pieces = Vec::new();
         with_surface_tree_downward(
-            window.toplevel()?.wl_surface(),
+            &surface_of(window)?,
             Point::<f64, Logical>::default() - window.geometry().loc.to_f64(),
             |_, states, at| {
                 let view = states

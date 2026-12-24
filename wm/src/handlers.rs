@@ -1,3 +1,5 @@
+use std::os::fd::OwnedFd;
+
 use smithay::{
     backend::{allocator::dmabuf::Dmabuf, renderer::utils::on_commit_buffer_handler},
     desktop::{
@@ -31,9 +33,8 @@ use smithay::{
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         output::OutputHandler,
-        pointer_constraints::PointerConstraintsHandler,
         selection::{
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
                 DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
             },
@@ -42,16 +43,19 @@ use smithay::{
             },
         },
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData, decoration::XdgDecorationHandler,
+            PopupSurface, PositionerState, ShellClient, ToplevelSurface, XdgShellHandler,
+            XdgShellState, XdgToplevelSurfaceData, decoration::XdgDecorationHandler,
         },
         shm::{ShmHandler, ShmState},
     },
 };
 
 use crate::{
+    clients::has_picture,
+    clip::{self, Clip},
     drag::{Drag, Edges},
-    state::{Euphony, owns, visitor},
+    focus::KeyFocus,
+    state::{Euphony, surfaces_of},
     titles::has_own_buttons,
 };
 
@@ -61,7 +65,7 @@ impl CompositorHandler for Euphony {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &visitor(client).compositor_state
+        surfaces_of(client)
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -88,13 +92,16 @@ impl CompositorHandler for Euphony {
         };
         window.on_commit();
         if let Some(index) = self.arriving.iter().position(|other| other == &window) {
-            let greeted = window
-                .toplevel()
-                .is_some_and(ToplevelSurface::is_initial_configure_sent);
-            if !greeted {
-                self.choose_buttons(&window);
-            }
-            if greet_toplevel(&window) && !window.geometry().is_empty() {
+            let ready = match window.toplevel() {
+                Some(toplevel) => {
+                    if !toplevel.is_initial_configure_sent() {
+                        self.choose_buttons(&window);
+                    }
+                    greet_toplevel(toplevel) && !window.geometry().is_empty()
+                }
+                None => has_picture(&window),
+            };
+            if ready {
                 self.arriving.remove(index);
                 self.place(window);
             }
@@ -111,10 +118,7 @@ impl CompositorHandler for Euphony {
     }
 }
 
-fn greet_toplevel(window: &Window) -> bool {
-    let Some(toplevel) = window.toplevel() else {
-        return false;
-    };
+fn greet_toplevel(toplevel: &ToplevelSurface) -> bool {
     let greeted = with_states(toplevel.wl_surface(), |states| {
         states
             .data_map
@@ -141,50 +145,43 @@ impl XdgShellHandler for Euphony {
         &mut self.xdg_shell_state
     }
 
+    fn client_pong(&mut self, client: ShellClient) {
+        self.guard.client_answered(&client);
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.arriving.push(Window::new_wayland_window(surface));
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let surface = surface.wl_surface();
-        self.arriving.retain(|window| !owns(window, surface));
-        self.homes.retain(|home| !owns(&home.window, surface));
-        if let Some(window) = self.window_of(surface) {
-            self.close_door(&window);
-            self.motions.forget(&window);
-            self.titles.forget(&window);
-            self.drop_card(&window);
-            self.stars.forget(&window);
-            self.unlist_window(&window);
-            self.focused.take_if(|focused| *focused == window);
-            self.desks.forget(&window);
-            self.resizing.take_if(|resizing| resizing.window == window);
-            self.space.unmap_elem(&window);
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.window_gone(&window);
         }
-        if self.active_window().is_none() {
-            let next = self
-                .active_output()
-                .and_then(|output| self.top_window_on(&output));
-            self.focus(next);
-        }
-        self.refresh_pointer();
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        self.fill(&surface, State::Maximized, true, None);
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.fill(&window, State::Maximized, true, None);
+        }
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        self.fill(&surface, State::Maximized, false, None);
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.fill(&window, State::Maximized, false, None);
+        }
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
         let output = output.and_then(|output| Output::from_resource(&output));
-        self.fill(&surface, State::Fullscreen, true, output);
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.fill(&window, State::Fullscreen, true, output);
+        }
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        self.fill(&surface, State::Fullscreen, false, None);
+        if let Some(window) = self.window_of(surface.wl_surface()) {
+            self.fill(&window, State::Fullscreen, false, None);
+        }
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
@@ -240,12 +237,18 @@ impl XdgShellHandler for Euphony {
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
+        if self.lock.is_on() {
+            return;
+        }
         let (Some(keyboard), Some(pointer)) = (self.seat.get_keyboard(), self.seat.get_pointer())
         else {
             return;
         };
         let seat = self.seat.clone();
-        let Ok(mut grab) = self.popups.grab_popup::<Self>(root, popup, &seat, serial) else {
+        let Ok(mut grab) =
+            self.popups
+                .grab_popup::<Self>(KeyFocus::Surface(root), popup, &seat, serial)
+        else {
             return;
         };
         let earlier = grab.previous_serial().unwrap_or(serial);
@@ -267,6 +270,29 @@ impl XdgShellHandler for Euphony {
 }
 
 impl Euphony {
+    pub fn window_gone(&mut self, window: &Window) {
+        self.arriving.retain(|other| other != window);
+        self.homes.retain(|home| &home.window != window);
+        self.close_door(window);
+        self.motions.forget(window);
+        self.titles.forget(window);
+        self.guard.forget(window);
+        self.drop_card(window);
+        self.stars.forget(window);
+        self.unlist_window(window);
+        self.focused.take_if(|focused| focused == window);
+        self.desks.forget(window);
+        self.resizing.take_if(|resizing| resizing.window == *window);
+        self.space.unmap_elem(window);
+        if self.active_window().is_none() {
+            let next = self
+                .active_output()
+                .and_then(|output| self.top_window_on(&output));
+            self.focus(next);
+        }
+        self.refresh_pointer();
+    }
+
     fn drag_from_client(&mut self, surface: &ToplevelSurface, serial: Serial, drag: Drag) {
         let start = self
             .seat
@@ -342,7 +368,7 @@ pub fn decorate(toplevel: &ToplevelSurface, own_buttons: bool) {
 }
 
 impl SeatHandler for Euphony {
-    type KeyboardFocus = WlSurface;
+    type KeyboardFocus = KeyFocus;
     type PointerFocus = WlSurface;
     type TouchFocus = WlSurface;
 
@@ -355,8 +381,9 @@ impl SeatHandler for Euphony {
         self.redraw_all();
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
-        let client = focused.and_then(|surface| self.display.get_client(surface.id()).ok());
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyFocus>) {
+        let surface = focused.map(KeyFocus::surface);
+        let client = surface.and_then(|surface| self.display.get_client(surface.id()).ok());
         set_data_device_focus(&self.display, seat, client.clone());
         set_primary_focus(&self.display, seat, client);
     }
@@ -424,7 +451,39 @@ impl WaylandDndGrabHandler for Euphony {
 }
 
 impl SelectionHandler for Euphony {
-    type SelectionUserData = ();
+    type SelectionUserData = Clip;
+
+    fn new_selection(
+        &mut self,
+        target: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if let Some(wm) = self.x11.wm()
+            && let Err(error) = wm.new_selection(target, source.map(|source| source.mime_types()))
+        {
+            eprintln!("X11 windows cannot see the clipboard: {error}");
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        target: SelectionTarget,
+        kind: String,
+        output: OwnedFd,
+        _seat: Seat<Self>,
+        clip: &Clip,
+    ) {
+        if let Clip::Picture(path) = clip {
+            clip::send(path.clone(), output);
+            return;
+        }
+        if let Some(wm) = self.x11.wm()
+            && let Err(error) = wm.send_selection(target, kind, output)
+        {
+            eprintln!("cannot paste from an X11 window: {error}");
+        }
+    }
 }
 
 impl ShmHandler for Euphony {
@@ -438,7 +497,6 @@ impl BufferHandler for Euphony {
 }
 
 impl DndGrabHandler for Euphony {}
-impl PointerConstraintsHandler for Euphony {}
 impl OutputHandler for Euphony {}
 
 smithay::delegate_dispatch2!(Euphony);

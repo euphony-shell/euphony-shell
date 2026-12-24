@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Euphony
+Comment=This session logs you into Euphony Shell
+Exec=@SESSION@
+Type=Application
+DesktopNames=Euphony

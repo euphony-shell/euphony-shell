@@ -1,10 +1,10 @@
 #!/bin/bash
 cd "$(dirname "$0")/.." || exit 1
-minutes=${1:-5}
+minutes=$1
 wm=$(realpath -m "${EUPHONY_WM:-target/release/euphony-shell}")
 log=$PWD/target/euphony-shell.log
 
-[[ $minutes =~ ^[1-9][0-9]*$ ]] || { echo "Usage: wm/run.sh [MINUTES]"; exit 1; }
+[[ -z $minutes || $minutes =~ ^[1-9][0-9]*$ ]] || { echo "Usage: wm/run.sh [MINUTES]"; exit 1; }
 [ -x "$wm" ] || { echo "Build it first: cargo build --release"; exit 1; }
 if pgrep -u "$USER" -x cosmic-session > /dev/null; then
     echo "COSMIC is still running. Log out first, then try again."
@@ -12,25 +12,24 @@ if pgrep -u "$USER" -x cosmic-session > /dev/null; then
 fi
 [ "$(tty)" = /dev/tty3 ] || { echo "Run this from Ctrl+Alt+F3."; exit 1; }
 
-export PATH=$PWD/target/release:$PATH
-echo "Euphony Shell starts now and stops by itself after $minutes minutes."
-echo "Leave earlier with Ctrl+Alt+Backspace."
+export EUPHONY_WM=$wm
+limit=()
+if [ -n "$minutes" ]; then
+    limit=(timeout -k 5 "$((minutes * 60))")
+    echo "Euphony Shell starts now and stops by itself after $minutes minutes."
+else
+    echo "Euphony Shell starts now and runs until you leave."
+fi
+echo "Leave with Ctrl+Alt+Backspace."
 sudo -v || exit 1
-sudo systemctl stop euphony-safety.timer 2> /dev/null
-sudo systemd-run --quiet --unit=euphony-safety --on-active=$((minutes * 60 + 30)) systemctl start cosmic-greeter || {
-    echo "The safety timer could not be set, nothing was changed."
+sudo systemd-run --quiet --collect --unit=euphony-return \
+    sh -c "tail --pid=$$ -f /dev/null; systemctl start cosmic-greeter; chvt 1" || {
+    echo "The way back to the login screen could not be set, nothing was changed."
     exit 1
 }
-login_screen=1
-back_to_login() {
-    sudo systemctl start cosmic-greeter && sudo systemctl stop euphony-safety.timer
-    sudo chvt "$login_screen"
-}
-trap back_to_login EXIT
 sudo systemctl stop cosmic-greeter || exit 1
 sleep 2
 
-echo "=== $(date '+%F %T')" >> "$log"
 (
     sleep 30
     pid=$(pgrep -u "$USER" -x euphony-shell) || exit
@@ -43,9 +42,7 @@ echo "=== $(date '+%F %T')" >> "$log"
     nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader >> "$log" 2>&1
     nvidia-smi --query-gpu=memory.used --format=csv,noheader >> "$log" 2>&1
 ) &
-systemd-inhibit --what=handle-power-key --who="Euphony Shell" --why="The power key wakes the laptop" --mode=block \
-    timeout -k 5 "$((minutes * 60))" "$wm" 2>> "$log"
-echo "exit $?" >> "$log"
+"${limit[@]}" wm/session.sh inside
 sync
 echo "Finished. The login screen returns now, the log is in $log"
 sleep 2

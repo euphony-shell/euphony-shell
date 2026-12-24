@@ -6,16 +6,18 @@ use smithay::{
         renderer::{
             Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture,
             damage::OutputDamageTracker,
-            element::{AsRenderElements, surface::WaylandSurfaceRenderElement},
+            element::{AsRenderElements, RenderElement, surface::WaylandSurfaceRenderElement},
             gles::GlesRenderbuffer,
         },
     },
     desktop::Window,
+    input::pointer::CursorImageStatus,
+    output::{Output, WeakOutput},
     reexports::wayland_server::{
         Client, DisplayHandle,
         protocol::{wl_buffer::WlBuffer, wl_shm},
     },
-    utils::{Buffer, Point, Rectangle, Size, Transform},
+    utils::{Buffer, Physical, Point, Rectangle, Size, Transform},
     wayland::{
         compositor::with_states,
         foreign_toplevel_list::{
@@ -23,8 +25,8 @@ use smithay::{
             ForeignToplevelWeakHandle,
         },
         image_capture_source::{
-            ImageCaptureSource, ImageCaptureSourceHandler, ToplevelCaptureSourceHandler,
-            ToplevelCaptureSourceState,
+            ImageCaptureSource, ImageCaptureSourceHandler, OutputCaptureSourceHandler,
+            OutputCaptureSourceState, ToplevelCaptureSourceHandler, ToplevelCaptureSourceState,
         },
         image_copy_capture::{
             BufferConstraints, CaptureFailureReason, Frame, ImageCopyCaptureHandler,
@@ -35,13 +37,23 @@ use smithay::{
     },
 };
 
-use crate::{config::TRUSTED_PROGRAM, state::Euphony};
+use crate::{
+    config::TRUSTED_PROGRAM,
+    corners::Corners,
+    frame::{Scene, backdrop},
+    state::Euphony,
+};
 
 #[derive(Default)]
 struct Listed(OnceCell<ForeignToplevelHandle>);
 
+enum Subject {
+    Window(Window),
+    Screen(Output),
+}
+
 pub struct Photo {
-    window: Window,
+    subject: Subject,
     frame: Frame,
 }
 
@@ -59,6 +71,9 @@ pub fn trusted(display: &DisplayHandle, client: &Client) -> bool {
 }
 
 fn names(window: &Window) -> (String, String) {
+    if let Some(surface) = window.x11_surface() {
+        return (surface.title(), surface.class());
+    }
     let names = window.toplevel().and_then(|toplevel| {
         with_states(toplevel.wl_surface(), |states| {
             let data = states.data_map.get::<XdgToplevelSurfaceData>()?;
@@ -121,6 +136,17 @@ impl Euphony {
             .cloned()
     }
 
+    fn subject_of(&self, source: &ImageCaptureSource) -> Option<Subject> {
+        let screen = source
+            .user_data()
+            .get::<WeakOutput>()
+            .and_then(WeakOutput::upgrade)
+            .filter(|output| self.space.outputs().any(|other| other == output));
+        screen
+            .map(Subject::Screen)
+            .or_else(|| self.window_behind(source).map(Subject::Window))
+    }
+
     fn window_behind(&self, source: &ImageCaptureSource) -> Option<Window> {
         let handle = source
             .user_data()
@@ -130,83 +156,111 @@ impl Euphony {
     }
 }
 
+impl Subject {
+    fn size(&self) -> Option<Size<i32, Physical>> {
+        match self {
+            Self::Window(window) => {
+                let size = window.geometry().size;
+                Some((size.w, size.h).into())
+            }
+            Self::Screen(output) => {
+                let size = output.current_mode()?.size;
+                Some(output.current_transform().transform_size(size))
+            }
+        }
+    }
+}
+
 impl Photo {
-    pub fn develop<R>(self, renderer: &mut R)
+    pub fn develop<R>(self, renderer: &mut R, mut scene: Scene<'_>)
     where
-        R: Renderer + ImportAll + ImportMem + ExportMem,
+        R: Corners + ImportAll + ImportMem + ExportMem,
         R: Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
-        R::TextureId: Texture + Clone + 'static,
+        R::TextureId: Texture + Clone + Send + 'static,
         R::Error: 'static,
     {
         let buffer = self.frame.buffer();
-        let size = self.window.geometry().size;
-        match shoot(renderer, &self.window, &buffer) {
-            Ok(()) => {
+        let shot = match &self.subject {
+            Subject::Window(window) => {
+                let corner = window.geometry().loc;
+                let elements: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(
+                    renderer,
+                    Point::from((-corner.x, -corner.y)),
+                    1.0.into(),
+                    1.0,
+                );
+                self.shoot(renderer, &elements, [0.0; 4], &buffer)
+            }
+            Subject::Screen(output) => {
+                scene.cursor = &CursorImageStatus::Hidden;
+                let elements = scene.elements(renderer, output);
+                self.shoot(renderer, &elements, backdrop(), &buffer)
+            }
+        };
+        match shot {
+            Ok(size) => {
                 let everything = Rectangle::from_size((size.w, size.h).into());
                 let now = smithay::utils::Clock::<smithay::utils::Monotonic>::new().now();
                 self.frame
                     .success(Transform::Normal, Some(vec![everything]), now);
             }
             Err(error) => {
-                eprintln!("cannot photograph a window: {error}");
+                eprintln!("cannot take a picture: {error}");
                 self.frame.fail(CaptureFailureReason::Unknown);
             }
         }
     }
-}
 
-fn shoot<R>(
-    renderer: &mut R,
-    window: &Window,
-    buffer: &WlBuffer,
-) -> Result<(), Box<dyn std::error::Error>>
-where
-    R: Renderer + ImportAll + ImportMem + ExportMem,
-    R: Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
-    R::TextureId: Texture + Clone + 'static,
-    R::Error: 'static,
-{
-    let place = window.geometry();
-    let (width, height) = (place.size.w, place.size.h);
-    let elements: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(
-        renderer,
-        Point::from((-place.loc.x, -place.loc.y)),
-        1.0.into(),
-        1.0,
-    );
-    let size = Size::<i32, Buffer>::from((width, height));
-    let mut target = renderer.create_buffer(Fourcc::Abgr8888, size)?;
-    let mut canvas = renderer.bind(&mut target)?;
-    OutputDamageTracker::new((width, height), 1.0, Transform::Normal)
-        .render_output(renderer, &mut canvas, 0, &elements, [0.0; 4])
-        .map_err(|error| error.to_string())?
-        .sync
-        .wait()?;
-    let mapping =
-        renderer.copy_framebuffer(&canvas, Rectangle::from_size(size), Fourcc::Abgr8888)?;
-    let pixels = renderer.map_texture(&mapping)?;
-    with_buffer_contents_mut(buffer, |start, length, layout| {
-        let stride = layout.stride as usize;
-        let row = width as usize * 4;
-        let end = layout.offset as usize + stride * height as usize;
-        if (layout.width, layout.height) != (width, height) || stride < row || end > length {
-            return Err("the buffer does not match the window");
-        }
-        for (index, line) in pixels.chunks_exact(row).enumerate() {
-            let place = layout.offset as usize + index * stride;
-            let target = unsafe { std::slice::from_raw_parts_mut(start.add(place), row) };
-            for (to, from) in target
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(line.as_chunks::<4>().0)
-            {
-                *to = [from[2], from[1], from[0], from[3]];
+    fn shoot<R, E>(
+        &self,
+        renderer: &mut R,
+        elements: &[E],
+        background: [f32; 4],
+        buffer: &WlBuffer,
+    ) -> Result<Size<i32, Physical>, Box<dyn std::error::Error>>
+    where
+        R: Renderer + ImportAll + ExportMem,
+        R: Offscreen<GlesRenderbuffer> + Bind<GlesRenderbuffer>,
+        R::TextureId: Texture,
+        R::Error: 'static,
+        E: RenderElement<R>,
+    {
+        let shown = self.subject.size().ok_or("there is nothing to see")?;
+        let (width, height) = (shown.w, shown.h);
+        let size = Size::<i32, Buffer>::from((width, height));
+        let mut target = renderer.create_buffer(Fourcc::Abgr8888, size)?;
+        let mut canvas = renderer.bind(&mut target)?;
+        OutputDamageTracker::new((width, height), 1.0, Transform::Normal)
+            .render_output(renderer, &mut canvas, 0, elements, background)
+            .map_err(|error| error.to_string())?
+            .sync
+            .wait()?;
+        let mapping =
+            renderer.copy_framebuffer(&canvas, Rectangle::from_size(size), Fourcc::Abgr8888)?;
+        let pixels = renderer.map_texture(&mapping)?;
+        with_buffer_contents_mut(buffer, |start, length, layout| {
+            let stride = layout.stride as usize;
+            let row = width as usize * 4;
+            let end = layout.offset as usize + stride * height as usize;
+            if (layout.width, layout.height) != (width, height) || stride < row || end > length {
+                return Err("the buffer does not match the picture");
             }
-        }
-        Ok(())
-    })??;
-    Ok(())
+            for (index, line) in pixels.chunks_exact(row).enumerate() {
+                let place = layout.offset as usize + index * stride;
+                let target = unsafe { std::slice::from_raw_parts_mut(start.add(place), row) };
+                for (to, from) in target
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<4>().0)
+                {
+                    *to = [from[2], from[1], from[0], from[3]];
+                }
+            }
+            Ok(())
+        })??;
+        Ok(shown)
+    }
 }
 
 impl ForeignToplevelListHandler for Euphony {
@@ -233,13 +287,23 @@ impl ToplevelCaptureSourceHandler for Euphony {
     }
 }
 
+impl OutputCaptureSourceHandler for Euphony {
+    fn output_capture_source_state(&mut self) -> &mut OutputCaptureSourceState {
+        &mut self.screen_sources
+    }
+
+    fn output_source_created(&mut self, source: ImageCaptureSource, output: &Output) {
+        source.user_data().insert_if_missing(|| output.downgrade());
+    }
+}
+
 impl ImageCopyCaptureHandler for Euphony {
     fn image_copy_capture_state(&mut self) -> &mut ImageCopyCaptureState {
         &mut self.captures
     }
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
-        let size = self.window_behind(source)?.geometry().size;
+        let size = self.subject_of(source)?.size()?;
         Some(BufferConstraints {
             size: (size.w, size.h).into(),
             shm: vec![wl_shm::Format::Argb8888],
@@ -252,8 +316,8 @@ impl ImageCopyCaptureHandler for Euphony {
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
-        match self.window_behind(&session.source()) {
-            Some(window) => self.photos.push(Photo { window, frame }),
+        match self.subject_of(&session.source()) {
+            Some(subject) => self.photos.push(Photo { subject, frame }),
             None => frame.fail(CaptureFailureReason::Stopped),
         }
     }

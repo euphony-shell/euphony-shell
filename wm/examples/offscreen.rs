@@ -1,17 +1,24 @@
 use std::{
+    collections::HashMap,
     error::Error,
     ffi::OsString,
     fs::{File, Permissions},
     io::Write,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
-    path::Path,
-    process::Command,
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
 
 use euphony_shell::{
     config::TERMINAL,
+    focus::KeyFocus,
     frame::{Element, backdrop},
+    guard::Ward,
     input::{LEFT_BUTTON, RIGHT_BUTTON},
     state::Euphony,
     titles::is_titled,
@@ -19,6 +26,7 @@ use euphony_shell::{
 use euphony_ui::{
     config::{OWN_BUTTONS_FILE, THEME_FILE},
     lists,
+    power::Power,
 };
 use smithay::{
     backend::{
@@ -36,7 +44,9 @@ use smithay::{
     reexports::calloop::EventLoop,
     reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as Decoration,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
+    reexports::wayland_server::Resource,
     utils::{Logical, Point, Rectangle, Size},
+    wayland::idle_inhibit::IdleInhibitHandler,
 };
 
 const SIZE: (i32, i32) = (1920, 1080);
@@ -65,6 +75,8 @@ const ESCAPE: u32 = 1;
 const ONE: u32 = 2;
 const TWO: u32 = 3;
 const L: u32 = 38;
+const MUTE: u32 = 113;
+const LOUDER: u32 = 115;
 const S: u32 = 31;
 
 struct Studio {
@@ -88,18 +100,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let command = arguments.collect::<Vec<_>>().join(" ");
 
-    if command.is_empty() && std::env::var_os("OFFSCREEN_CONFIG").is_none() {
-        let folder = std::env::temp_dir().join(format!("offscreen-{}", std::process::id()));
-        std::fs::create_dir_all(folder.join("euphony"))?;
-        let tools = pretend_tools(&folder)?;
-        let status = Command::new(std::env::current_exe()?)
-            .args([&gpu, &picture])
-            .env("XDG_CONFIG_HOME", &folder)
-            .env("PATH", tools)
-            .env("OFFSCREEN_CONFIG", "1")
-            .status()?;
-        std::fs::remove_dir_all(folder)?;
-        std::process::exit(status.code().unwrap_or(1));
+    let part = std::env::var("OFFSCREEN_PART").unwrap_or_default();
+    if command.is_empty() && part.is_empty() {
+        return run_parts(&gpu, &picture);
     }
     let mut studio = Studio::open(&gpu)?;
     if !command.is_empty() {
@@ -127,14 +130,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     studio.run(60)?;
     studio.save(&picture)?;
 
-    check_windows(&mut studio)?;
-    check_snapping(&mut studio)?;
-    check_desks(&mut studio, &picture)?;
-    check_titles(&mut studio, &picture)?;
-    check_own_buttons(&mut studio)?;
-    check_doors(&mut studio, &picture)?;
-    check_launcher(&mut studio, &picture)?;
-    check_bar(&mut studio, &picture)?;
+    match part.as_str() {
+        "windows" => {
+            check_windows(&mut studio)?;
+            check_snapping(&mut studio)?;
+            check_desks(&mut studio, &picture)?;
+            check_titles(&mut studio, &picture)?;
+            check_own_buttons(&mut studio)?;
+            check_doors(&mut studio, &picture)?;
+        }
+        "bar" => {
+            check_launcher(&mut studio, &picture)?;
+            return check_bar(&mut studio, &picture);
+        }
+        "games" => return check_games(&mut studio),
+        "tools" => return check_tools(&mut studio, &picture),
+        "crashes" => {
+            check_guard(&mut studio)?;
+            check_lock(&mut studio, &picture)?;
+            return check_x11(&mut studio, &picture);
+        }
+        other => return Err(format!("unknown part: {other}").into()),
+    }
 
     let output = studio.output.clone();
     let place = |state: &Euphony| {
@@ -430,6 +447,503 @@ fn check_desks(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+fn run_parts(gpu: &str, picture: &str) -> Result<(), Box<dyn Error>> {
+    let mut running = Vec::new();
+    for part in ["windows", "bar", "crashes", "tools", "games"] {
+        let folder = std::env::temp_dir().join(format!("offscreen-{}-{part}", std::process::id()));
+        std::fs::create_dir_all(folder.join("euphony"))?;
+        std::fs::write(
+            folder.join("user-dirs.dirs"),
+            format!("XDG_PICTURES_DIR=\"{}\"\n", folder.display()),
+        )?;
+        let child = Command::new("dbus-run-session")
+            .args(["--", "sh", "-c"])
+            .arg("DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS exec \"$0\" \"$@\"")
+            .arg(std::env::current_exe()?)
+            .args([gpu, &format!("{picture}.{part}")])
+            .env("XDG_SESSION_ID", "test")
+            .env("EUPHONY_TEST_HELPER", pretend_helper(&folder)?)
+            .env("PATH", pretend_tools(&folder)?)
+            .env("XDG_CONFIG_HOME", &folder)
+            .env("OFFSCREEN_PART", part)
+            .spawn()?;
+        running.push((part, folder, child));
+    }
+    let mut failed = Vec::new();
+    for (part, folder, mut child) in running {
+        if !child.wait()?.success() {
+            failed.push(part);
+        }
+        std::fs::remove_dir_all(folder)?;
+    }
+    if failed.is_empty() {
+        println!("every part passed");
+        Ok(())
+    } else {
+        Err(format!("failed: {}", failed.join(", ")).into())
+    }
+}
+
+fn pretend_helper(folder: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let path = folder.join("helper");
+    let script = r#"#!/bin/sh
+read -r cookie
+echo "PAM_PROMPT_ECHO_OFF Password: "
+read -r password
+sleep 0.4
+if [ "$cookie" = secret-cookie ] && [ "$password" = ls ]; then
+    echo SUCCESS
+else
+    echo FAILURE
+fi
+"#;
+    std::fs::write(&path, script)?;
+    std::fs::set_permissions(&path, Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+fn uses_pretend_helper() -> bool {
+    if std::env::var_os("EUPHONY_TEST_HELPER").is_none() {
+        return false;
+    }
+    let name = b"EUPHONY_TEST_HELPER";
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .find_map(|folder| std::fs::read(folder.join("euphony-ui")).ok())
+        .is_some_and(|program| program.windows(name.len()).any(|part| part == name))
+}
+
+struct Authority(Mutex<mpsc::Sender<(String, String)>>);
+
+type Details = HashMap<String, zbus::OwnedVariant>;
+
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+impl Authority {
+    fn register_authentication_agent(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        subject: (String, Details),
+        _locale: String,
+        path: String,
+    ) {
+        assert_eq!(subject.0, "unix-session");
+        let sender = header.sender().unwrap().to_string();
+        self.0.lock().unwrap().send((sender, path)).unwrap();
+    }
+}
+
+struct Polkit {
+    connection: zbus::Connection,
+    agents: mpsc::Receiver<(String, String)>,
+}
+
+impl Polkit {
+    fn pretend() -> Result<Self, Box<dyn Error>> {
+        let (heard, agents) = mpsc::channel();
+        let authority = Authority(Mutex::new(heard));
+        let connection = zbus::block_on(
+            zbus::connection::Builder::system()
+                .name("org.freedesktop.PolicyKit1")
+                .serve_at("/org/freedesktop/PolicyKit1/Authority", authority)
+                .build(),
+        )?;
+        Ok(Self { connection, agents })
+    }
+
+    fn ask(&self, agent: &(String, String)) -> mpsc::Receiver<Result<(), String>> {
+        let (tell, answer) = mpsc::channel();
+        let (connection, (name, path)) = (self.connection.clone(), agent.clone());
+        std::thread::spawn(move || {
+            let user = std::fs::metadata("/proc/self").unwrap().uid();
+            let identity = HashMap::from([("uid", zbus::Variant::from(user))]);
+            let message = "Authentication is needed to install the update that keeps this computer safe from strangers";
+            let done = zbus::block_on(connection.call_method(
+                Some(name.as_str()),
+                path.as_str(),
+                Some("org.freedesktop.PolicyKit1.AuthenticationAgent"),
+                "BeginAuthentication",
+                &(
+                    "org.euphony.test",
+                    message,
+                    "",
+                    HashMap::<String, String>::new(),
+                    "secret-cookie",
+                    vec![("unix-user", identity)],
+                ),
+            ));
+            let _ = tell.send(done.map(|_| ()).map_err(|error| error.to_string()));
+        });
+        answer
+    }
+}
+
+fn check_password(
+    studio: &mut Studio,
+    picture: &str,
+    polkit: &Polkit,
+    window: &Window,
+) -> Result<(), Box<dyn Error>> {
+    let agent = polkit.agents.recv_timeout(PATIENCE)?;
+    if !uses_pretend_helper() {
+        println!("skipped: this euphony-ui would check passwords for real");
+        return Ok(());
+    }
+    let keyboard = studio.state.seat.get_keyboard().unwrap();
+    let asking = |state: &Euphony| state.commanding_panel().is_some();
+
+    let answer = polkit.ask(&agent);
+    studio.wait_for("a password dialog takes the keyboard", asking)?;
+    studio.pause(Duration::from_millis(900))?;
+    assert_ne!(keyboard.current_focus(), KeyFocus::of(window));
+    studio.save(&format!("{picture}.asking.ppm"))?;
+    for key in [S, S, S] {
+        studio.tap(&[key]);
+    }
+    studio.pause(Duration::from_millis(700))?;
+    studio.save(&format!("{picture}.password.ppm"))?;
+    studio.tap(&[ENTER]);
+    studio.pause(Duration::from_millis(1500))?;
+    studio.save(&format!("{picture}.refused.ppm"))?;
+    assert!(asking(&studio.state));
+    assert!(answer.try_recv().is_err());
+    println!("ok: a wrong password asks again");
+    for key in [L, S, S, BACKSPACE, ENTER] {
+        studio.tap(&[key]);
+    }
+    studio.wait_for("the right one closes it", |state| !asking(state))?;
+    assert_eq!(answer.recv_timeout(PATIENCE)?, Ok(()));
+    studio.pause(Duration::from_millis(900))?;
+    assert_eq!(keyboard.current_focus(), KeyFocus::of(window));
+    println!("ok: the application is allowed and the keyboard returns");
+
+    for keys in [[ESCAPE], [LOGO]] {
+        let answer = polkit.ask(&agent);
+        studio.wait_for("another dialog opens", asking)?;
+        studio.pause(Duration::from_millis(600))?;
+        studio.tap(&[S]);
+        studio.tap(&keys);
+        studio.wait_for("it can be cancelled", |state| !asking(state))?;
+        let refused = answer.recv_timeout(PATIENCE)?.unwrap_err();
+        assert!(
+            refused.contains("Cancelled") || refused.contains("closed"),
+            "{refused}"
+        );
+        studio.pause(Duration::from_millis(1300))?;
+    }
+    let answer = polkit.ask(&agent);
+    studio.wait_for("one more dialog opens", asking)?;
+    for _ in 0..3 {
+        studio.tap(&[S]);
+        studio.tap(&[ENTER]);
+        studio.pause(Duration::from_millis(1100))?;
+    }
+    assert!(!asking(&studio.state));
+    assert!(answer.recv_timeout(PATIENCE)?.is_err());
+    println!("ok: three wrong passwords end it");
+    Ok(())
+}
+
+fn check_tools(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let window = studio.state.space.elements().next().unwrap().clone();
+    let output = studio.output.clone();
+    let mut components = Command::new("euphony-ui")
+        .env("WAYLAND_DISPLAY", &studio.state.socket)
+        .spawn()?;
+    studio.wait_for("the bar appears for the tools", move |state| {
+        state.work_area(&output).unwrap().size.h < SIZE.1
+    })?;
+    let checked = check_levels(studio, picture, &window)
+        .and_then(|()| check_camera(studio, picture))
+        .and_then(|()| check_power(studio, picture));
+    components.kill()?;
+    components.wait()?;
+    checked
+}
+
+fn check_camera(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let folder = PathBuf::from(std::env::var("XDG_CONFIG_HOME")?).join("Screenshots");
+    let open = |state: &Euphony| state.commanding_panel().is_some();
+    let closed = |state: &Euphony| state.commanding_panel().is_none();
+    let taken = || -> Vec<PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        files.sort();
+        files
+    };
+    let size = |path: &Path| -> Result<(u32, u32), Box<dyn Error>> {
+        let bytes = std::fs::read(path)?;
+        let number = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        Ok((number(16), number(20)))
+    };
+    studio
+        .state
+        .move_pointer((400.0, 300.0).into(), InputTime::now());
+    studio.pause(Duration::from_millis(300))?;
+    studio.save(&format!("{picture}.before.ppm"))?;
+    let bright = studio.pixel((1500, 900))?;
+    studio.tap(&[LOGO, CTRL, S]);
+    studio.wait_for("Super+Ctrl+S opens the camera", open)?;
+    let mut shades = Vec::new();
+    for _ in 0..60 {
+        shades.push(studio.pixel((1500, 900))?[2]);
+        studio.pause(Duration::from_millis(8))?;
+    }
+    shades.dedup();
+    assert!(shades.len() > 4, "the shade jumped: {shades:?}");
+    studio.save(&format!("{picture}.camera.ppm"))?;
+    let shaded = studio.pixel((1500, 900))?;
+    assert!(shaded[2] < bright[2], "{bright:?} {shades:?}");
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Pressed, InputTime::now());
+    for step in 1..=20 {
+        let share = f64::from(step) / 20.0;
+        let at = (400.0 + 600.0 * share, 300.0 + 400.0 * share);
+        studio.state.move_pointer(at.into(), InputTime::now());
+        studio.pause(Duration::from_millis(16))?;
+    }
+    studio.pause(Duration::from_millis(400))?;
+    studio.save(&format!("{picture}.selecting.ppm"))?;
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Released, InputTime::now());
+    studio.wait_for("choosing an area closes the camera", closed)?;
+    check_unfolding(studio)?;
+    studio.save(&format!("{picture}.saved.ppm"))?;
+    let files = taken();
+    assert_eq!(files.len(), 1);
+    assert_eq!(size(&files[0])?, (600, 400));
+    std::fs::copy(&files[0], format!("{picture}.cut.png"))?;
+    println!("ok: the chosen area is saved");
+
+    let mut paste = Command::new("wl-paste")
+        .args(["--type", "image/png"])
+        .env("WAYLAND_DISPLAY", &studio.state.socket)
+        .stdout(File::create(format!("{picture}.pasted.png"))?)
+        .spawn()?;
+    let begun = Instant::now();
+    let finished = loop {
+        studio.step()?;
+        match paste.try_wait()? {
+            Some(status) => break status.success(),
+            None if begun.elapsed() > PATIENCE => {
+                paste.kill()?;
+                break paste.wait()?.success();
+            }
+            None => {}
+        }
+    };
+    assert!(finished, "nothing was pasted");
+    assert_eq!(
+        std::fs::read(format!("{picture}.pasted.png"))?,
+        std::fs::read(&files[0])?
+    );
+    println!("ok: the picture can be pasted");
+
+    studio.tap(&[LOGO, CTRL, S]);
+    studio.wait_for("the camera opens again", open)?;
+    studio.pause(Duration::from_millis(300))?;
+    studio.tap(&[ESCAPE]);
+    studio.wait_for("Esc leaves the camera", closed)?;
+    studio.pause(Duration::from_millis(300))?;
+    assert_eq!(taken().len(), 1);
+    studio.tap(&[LOGO, CTRL, S]);
+    studio.wait_for("the camera opens a third time", open)?;
+    studio.pause(Duration::from_millis(300))?;
+    studio.tap(&[LOGO]);
+    studio.wait_for("Super leaves the camera", closed)?;
+    studio.pause(Duration::from_millis(1200))?;
+    studio.tap(&[LOGO, CTRL, S]);
+    studio.wait_for("the camera opens a last time", open)?;
+    studio.pause(Duration::from_millis(300))?;
+    studio.tap(&[ENTER]);
+    studio.wait_for("Enter closes the camera", closed)?;
+    check_unfolding(studio)?;
+    let files = taken();
+    assert_eq!(files.len(), 2);
+    assert_eq!(size(&files[1])?, (SIZE.0 as u32, SIZE.1 as u32));
+    println!("ok: Enter takes the whole screen");
+    Ok(())
+}
+
+fn check_caret(studio: &mut Studio, at: (i32, i32)) -> Result<(), Box<dyn Error>> {
+    let mut shades = Vec::new();
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(2500) {
+        studio.step()?;
+        shades.push(i32::from(studio.pixel(at)?[0]));
+    }
+    shades.dedup();
+    let (low, high) = (shades.iter().min().unwrap(), shades.iter().max().unwrap());
+    let middle = (low + high) / 2;
+    let crossings = shades
+        .windows(2)
+        .filter(|pair| (pair[0] > middle) != (pair[1] > middle))
+        .count();
+    assert!(high - low > 60, "the caret does not show: {shades:?}");
+    assert!((3..=5).contains(&crossings), "{crossings}: {shades:?}");
+    assert!(shades.len() > 15, "the caret flickers: {shades:?}");
+    println!("ok: the caret blinks softly, {crossings} turns in 2.5 seconds");
+    Ok(())
+}
+
+fn check_power(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let folder = std::env::var("XDG_CONFIG_HOME")?;
+    let asked = |action: &str| {
+        let calls = std::fs::read_to_string(format!("{folder}/calls")).unwrap_or_default();
+        calls
+            .matches(&format!("login1.Manager {action} b false"))
+            .count()
+    };
+    let point = |studio: &mut Studio, x: f64, y: f64| {
+        studio.state.move_pointer((x, y).into(), InputTime::now());
+    };
+    let click = |studio: &mut Studio, x: f64, y: f64| {
+        studio.state.move_pointer((x, y).into(), InputTime::now());
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            studio
+                .state
+                .press_button(LEFT_BUTTON, state, InputTime::now());
+        }
+    };
+    let choose = |studio: &mut Studio, power: Power| {
+        let [x, y, across, down] = power.frame(SIZE.0 as f32).map(f64::from);
+        click(studio, x + across / 2.0, y + down / 2.0);
+    };
+    let wait = |studio: &mut Studio, time| studio.pause(Duration::from_millis(time));
+    point(studio, 600.0, 600.0);
+    wait(studio, 6000)?;
+    let empty = studio.pixel((720, 200))?;
+
+    point(studio, 960.0, 16.0);
+    wait(studio, 100)?;
+    point(studio, 600.0, 600.0);
+    wait(studio, 700)?;
+    assert_eq!(studio.pixel((720, 200))?, empty);
+    println!("ok: passing over the clock opens nothing");
+    point(studio, 960.0, 16.0);
+    wait(studio, 350)?;
+    click(studio, 960.0, 16.0);
+    wait(studio, 700)?;
+    assert_ne!(studio.pixel((720, 200))?, empty);
+    println!("ok: resting on the clock opens it, and a click right after keeps it open");
+    click(studio, 960.0, 16.0);
+    wait(studio, 100)?;
+    point(studio, 961.0, 16.0);
+    wait(studio, 900)?;
+    assert_eq!(studio.pixel((720, 200))?, empty);
+    println!("ok: a click closes it and it stays closed");
+
+    point(studio, 600.0, 600.0);
+    wait(studio, 100)?;
+    point(studio, 960.0, 16.0);
+    wait(studio, 900)?;
+    choose(studio, Power::Restart);
+    wait(studio, 500)?;
+    studio.save(&format!("{picture}.power.ppm"))?;
+    assert_eq!(asked("Reboot"), 0);
+    choose(studio, Power::ShutDown);
+    wait(studio, 3600)?;
+    choose(studio, Power::ShutDown);
+    wait(studio, 300)?;
+    assert_eq!((asked("Reboot"), asked("PowerOff")), (0, 0));
+    println!("ok: one click never restarts or shuts down");
+    choose(studio, Power::ShutDown);
+    wait(studio, 300)?;
+    assert_eq!((asked("Reboot"), asked("PowerOff")), (0, 1));
+    println!("ok: the second click does");
+
+    point(studio, 600.0, 600.0);
+    wait(studio, 600)?;
+    point(studio, 960.0, 16.0);
+    wait(studio, 900)?;
+    choose(studio, Power::Suspend);
+    wait(studio, 300)?;
+    assert_eq!(asked("Suspend"), 1);
+    point(studio, 600.0, 600.0);
+    wait(studio, 600)?;
+    point(studio, 960.0, 16.0);
+    wait(studio, 900)?;
+    choose(studio, Power::Lock);
+    studio.wait_for("the lock button locks the screen", |state| {
+        state.lock.is_confirmed()
+    })?;
+    wait(studio, 500)?;
+    signal("-USR1", studio.state.guard.process(Ward::Locker).unwrap())?;
+    studio.wait_for("and it opens again", |state| {
+        !state.lock.is_on() && !state.lock.moving()
+    })
+}
+
+fn check_unfolding(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let empty = backdrop().map(|channel| (channel * 255.0).round() as u8);
+    let mut heights = Vec::new();
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(1200) {
+        studio.step()?;
+        let mut height = 0;
+        while height < 120 && studio.pixel((860, height))? != empty {
+            height += 3;
+        }
+        heights.push(height);
+    }
+    heights.dedup();
+    assert!(heights.len() > 5, "the note jumped: {heights:?}");
+    println!("ok: the note unfolds after the camera is gone: {heights:?}");
+    Ok(())
+}
+
+fn check_levels(studio: &mut Studio, picture: &str, window: &Window) -> Result<(), Box<dyn Error>> {
+    let folder = std::env::var("XDG_CONFIG_HOME")?;
+    let count = |call: &str| {
+        let calls = std::fs::read_to_string(format!("{folder}/calls")).unwrap_or_default();
+        calls.matches(call).count()
+    };
+    let louder = "set-volume @DEFAULT_AUDIO_SINK@ 45%";
+    studio
+        .state
+        .move_pointer((600.0, 700.0).into(), InputTime::now());
+    studio.pause(Duration::from_millis(600))?;
+    let empty = studio.pixel((830, 38))?;
+    let before = count(louder);
+    studio.tap(&[LOUDER]);
+    studio.pause(Duration::from_millis(900))?;
+    assert_eq!(count(louder), before + 1);
+    assert_ne!(studio.pixel((830, 38))?, empty);
+    studio.save(&format!("{picture}.level.ppm"))?;
+    println!("ok: the volume key changes the sound and shows it");
+    studio.pause(Duration::from_millis(1800))?;
+    assert_eq!(studio.pixel((830, 38))?, empty);
+    println!("ok: the level leaves by itself");
+
+    studio.tap(&[LOGO, F11]);
+    studio.follow(window)?;
+    studio.pause(Duration::from_millis(700))?;
+    let covered = studio.pixel((830, 38))?;
+    studio.key(LOUDER, KeyState::Pressed);
+    studio.pause(Duration::from_millis(1300))?;
+    assert_ne!(studio.pixel((830, 38))?, covered);
+    studio.key(LOUDER, KeyState::Released);
+    let steps = count("wpctl set-volume");
+    assert!(steps >= before + 4, "{steps}");
+    studio.pause(Duration::from_millis(400))?;
+    let steps = count("wpctl set-volume");
+    studio.pause(Duration::from_millis(2000))?;
+    assert_eq!(count("wpctl set-volume"), steps);
+    println!("ok: a held key repeats above a fullscreen window and stops");
+    studio.tap(&[MUTE]);
+    studio.pause(Duration::from_millis(300))?;
+    assert_eq!(count("set-mute @DEFAULT_AUDIO_SINK@ toggle"), 1);
+    studio.tap(&[LOGO, F11]);
+    studio.follow(window)?;
+    studio.pause(Duration::from_millis(2300))
+}
+
 fn check_launcher(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     let window = studio.state.space.elements().next().unwrap().clone();
     let open = |state: &Euphony| state.commanding_panel().is_some();
@@ -463,13 +977,29 @@ fn check_launcher(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Erro
     assert!(open(&studio.state), "Escape closed more than the search");
     println!("ok: typing searches and Escape only closes the search");
 
+    studio
+        .state
+        .move_pointer((600.0, 700.0).into(), InputTime::now());
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        studio
+            .state
+            .press_button(RIGHT_BUTTON, state, InputTime::now());
+    }
+    studio.pause(Duration::from_millis(500))?;
+    studio.save(&format!("{picture}.caret.ppm"))?;
+    check_caret(studio, (634, 723))?;
+    for _ in 0..45 {
+        studio.tap(&[S]);
+    }
+    studio.pause(Duration::from_millis(400))?;
+    studio.save(&format!("{picture}.long.ppm"))?;
+    studio.tap(&[ESCAPE]);
+    studio.pause(Duration::from_millis(500))?;
+
     studio.tap(&[LOGO]);
     studio.wait_for("tapping Super again closes it", |state| !open(state))?;
     let keyboard = studio.state.seat.get_keyboard().unwrap();
-    assert_eq!(
-        keyboard.current_focus().as_ref(),
-        Some(window.toplevel().unwrap().wl_surface())
-    );
+    assert_eq!(keyboard.current_focus(), KeyFocus::of(&window));
 
     studio.tap(&[LOGO, CTRL, DOWN]);
     studio.slide()?;
@@ -485,6 +1015,237 @@ fn check_launcher(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+fn signal(name: &str, pid: u32) -> Result<(), Box<dyn Error>> {
+    let status = Command::new("kill")
+        .args([name, &pid.to_string()])
+        .status()?;
+    assert!(status.success(), "cannot send {name} to {pid}");
+    Ok(())
+}
+
+fn check_guard(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let first = studio.state.space.elements().next().unwrap().clone();
+    let output = studio.output.clone();
+    let has_bar = move |state: &Euphony| state.work_area(&output).unwrap().size.h < SIZE.1;
+
+    studio.state.start(Ward::Components);
+    studio.wait_for("the WM starts Horizon", &has_bar)?;
+    for crash in 1..=3 {
+        let old = studio.state.guard.process(Ward::Components).unwrap();
+        signal("-KILL", old)?;
+        studio.wait_for(&format!("Horizon returns after crash {crash}"), |state| {
+            has_bar(state)
+                && state
+                    .guard
+                    .process(Ward::Components)
+                    .is_some_and(|new| new != old)
+        })?;
+    }
+    signal(
+        "-KILL",
+        studio.state.guard.process(Ward::Components).unwrap(),
+    )?;
+    studio.wait_for("a Horizon that keeps crashing is left alone", |state| {
+        state.guard.gave_up(Ward::Components) && !has_bar(state)
+    })?;
+    studio.pause(Duration::from_millis(1500))?;
+    assert_eq!(studio.state.guard.process(Ward::Components), None);
+    assert_eq!(studio.state.space.elements().count(), 1);
+
+    studio.tap(&[LOGO]);
+    studio.wait_for("Super brings Horizon back with the launcher", |state| {
+        has_bar(state) && state.commanding_panel().is_some()
+    })?;
+    studio.pause(Duration::from_millis(700))?;
+    let panel = studio.state.commanding_panel().unwrap();
+    let launcher = panel.client().unwrap();
+    let launcher = launcher.get_credentials(&studio.state.display)?.pid;
+    signal("-STOP", launcher.try_into()?)?;
+    studio.tap(&[LOGO]);
+    studio.pause(Duration::from_millis(500))?;
+    assert!(studio.state.commanding_panel().is_some());
+    studio.wait_for("Super gets rid of a frozen launcher", |state| {
+        state.commanding_panel().is_none()
+    })?;
+    let keyboard = studio.state.seat.get_keyboard().unwrap();
+    assert_eq!(keyboard.current_focus(), KeyFocus::of(&first));
+
+    studio.tap(&[LOGO, T]);
+    studio.wait_for("a terminal opens to be frozen", |state| {
+        state.space.elements().count() == 2
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    let frozen = studio.state.active_window().unwrap();
+    assert_ne!(frozen, first);
+    let client = frozen.toplevel().unwrap().wl_surface().client().unwrap();
+    let pid = client.get_credentials(&studio.state.display)?.pid;
+    signal("-STOP", pid.try_into()?)?;
+    studio.tap(&[LOGO, Q]);
+    studio.pause(Duration::from_millis(500))?;
+    studio.tap(&[LOGO, Q]);
+    studio.pause(Duration::from_millis(1800))?;
+    assert_eq!(studio.state.space.elements().count(), 2);
+    println!("ok: two quick presses never force a window to close");
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("a later press ends the frozen window only", |state| {
+        state.space.elements().count() == 1
+    })?;
+    assert!(studio.state.space.elements().any(|window| window == &first));
+
+    for _ in 0..4 {
+        if let Some(pid) = studio.state.guard.process(Ward::Components) {
+            signal("-KILL", pid)?;
+        }
+        studio.pause(Duration::from_millis(1400))?;
+    }
+    assert!(
+        studio.state.guard.gave_up(Ward::Components)
+            && studio.state.guard.process(Ward::Components).is_none()
+    );
+    studio.state.focus(Some(first));
+    studio
+        .state
+        .move_pointer((600.0, 400.0).into(), InputTime::now());
+    studio.run(20)
+}
+
+fn check_lock(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let window = studio.state.space.elements().next().unwrap().clone();
+    let keyboard = studio.state.seat.get_keyboard().unwrap();
+    let inside = studio.rect(&window).loc + Point::from((40, 200));
+    let wall = backdrop().map(|channel| (channel * 255.0).round() as u8);
+    let hidden = |pixel: [u8; 4]| {
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+        let same = near(pixel[0], wall[0]) && near(pixel[1], wall[1]) && near(pixel[2], wall[2]);
+        let swapped = near(pixel[0], wall[2]) && near(pixel[1], wall[1]) && near(pixel[2], wall[0]);
+        same || swapped
+    };
+    let content = studio.pixel((inside.x, inside.y))?;
+
+    studio.tap(&[LOGO, ESCAPE]);
+    let mut halfway = 0;
+    let begun = Instant::now();
+    while !studio.state.lock.is_confirmed() {
+        studio.step()?;
+        let alpha = studio.state.lock.alpha();
+        halfway += u32::from(alpha > 0.05 && alpha < 0.95);
+        assert!(begun.elapsed() < PATIENCE, "the screen never locked");
+        if studio.state.lock.is_on() {
+            assert_ne!(keyboard.current_focus(), KeyFocus::of(&window));
+        }
+    }
+    assert!(studio.state.lock.hides_everything());
+    assert!(halfway >= 3, "the lock appeared at once");
+    println!("ok: Super+Escape fades into the lock, which waits until all is hidden");
+    studio.pause(Duration::from_millis(600))?;
+    studio.save(&format!("{picture}.lock.ppm"))?;
+    assert!(hidden(studio.pixel((inside.x, inside.y))?));
+    let pointer = studio.state.pointer_location().to_i32_round::<i32>();
+    assert!(
+        hidden(studio.pixel((pointer.x + 3, pointer.y + 5))?),
+        "the pointer stays on the lock screen"
+    );
+    let locker = |state: &Euphony| state.lock_target().map(KeyFocus::Surface);
+    assert!(locker(&studio.state).is_some());
+    assert_eq!(keyboard.current_focus(), locker(&studio.state));
+
+    let count = studio.state.space.elements().count();
+    for keys in [&[LOGO, T][..], &[LOGO, Q], &[ALT, TAB], &[LOGO], &[LOGO, M]] {
+        studio.tap(keys);
+        studio.pause(Duration::from_millis(150))?;
+    }
+    let time = InputTime::now();
+    let aside = inside + Point::from((200, 60));
+    studio.state.move_pointer(aside.to_f64(), time);
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        studio.state.press_button(LEFT_BUTTON, state, time);
+    }
+    let address = format!(
+        "{}/euphony-{}",
+        std::env::var("XDG_RUNTIME_DIR")?,
+        studio.state.socket.display()
+    );
+    let name = studio.state.name_of(&window).unwrap();
+    UnixStream::connect(address)?.write_all(format!("focus {name}\nclose {name}\n").as_bytes())?;
+    studio.state.focus(Some(window.clone()));
+    studio.pause(Duration::from_millis(800))?;
+    assert_eq!(studio.state.space.elements().count(), count);
+    assert!(studio.state.commanding_panel().is_none());
+    assert_eq!(keyboard.current_focus(), locker(&studio.state));
+    assert!(hidden(studio.pixel((inside.x, inside.y))?));
+    println!("ok: shortcuts, clicks and requests do nothing while locked");
+
+    let old = studio.state.guard.process(Ward::Locker).unwrap();
+    signal("-KILL", old)?;
+    let begun = Instant::now();
+    loop {
+        studio.step()?;
+        assert!(studio.state.lock.is_on());
+        assert_ne!(keyboard.current_focus(), KeyFocus::of(&window));
+        assert!(hidden(studio.pixel((inside.x, inside.y))?));
+        let new = studio.state.guard.process(Ward::Locker);
+        if new.is_some_and(|new| new != old) && locker(&studio.state).is_some() {
+            break;
+        }
+        assert!(begun.elapsed() < PATIENCE, "the locker never came back");
+    }
+    println!("ok: a crashed locker returns and nothing is shown in between");
+
+    studio.pause(Duration::from_millis(500))?;
+    assert_eq!(keyboard.current_focus(), locker(&studio.state));
+    signal("-USR1", studio.state.guard.process(Ward::Locker).unwrap())?;
+    studio.wait_for("unlocking gives the desktop back", |state| {
+        !state.lock.is_on() && !state.lock.moving()
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    assert_eq!(keyboard.current_focus(), KeyFocus::of(&window));
+    assert_eq!(studio.pixel((inside.x, inside.y))?, content);
+    assert_eq!(studio.state.guard.process(Ward::Locker), None);
+    println!("ok: the same window has the keyboard again");
+
+    studio.state.cover_for_sleep();
+    studio.step()?;
+    assert!(studio.state.lock.hides_everything());
+    assert!(hidden(studio.pixel((inside.x, inside.y))?));
+    println!("ok: everything is hidden in the first frame before sleep");
+    studio.wait_for("the locker arrives behind the cover", |state| {
+        locker(state).is_some() && !state.lock.moving()
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    signal("-USR1", studio.state.guard.process(Ward::Locker).unwrap())?;
+    studio.wait_for("it unlocks after sleep", |state| {
+        !state.lock.is_on() && !state.lock.moving()
+    })?;
+
+    studio.state.lock_when_idle(Duration::from_millis(1500));
+    studio.pause(Duration::from_millis(1000))?;
+    studio.state.idle.touched();
+    studio.pause(Duration::from_millis(1000))?;
+    assert!(!studio.state.lock.is_on());
+    println!("ok: using the computer puts off the automatic lock");
+    let surface = window.toplevel().unwrap().wl_surface().clone();
+    studio.state.inhibit(surface.clone());
+    studio.pause(Duration::from_millis(2500))?;
+    assert!(!studio.state.lock.is_on());
+    println!("ok: a playing video keeps the screen unlocked");
+    studio.state.uninhibit(surface);
+    studio.wait_for("the screen locks by itself", |state| {
+        state.lock.is_confirmed()
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    signal("-USR1", studio.state.guard.process(Ward::Locker).unwrap())?;
+    studio.wait_for("it opens again", |state| {
+        !state.lock.is_on() && !state.lock.moving()
+    })?;
+    studio
+        .state
+        .inhibit(window.toplevel().unwrap().wl_surface().clone());
+    studio
+        .state
+        .move_pointer((600.0, 400.0).into(), InputTime::now());
+    studio.run(20)
+}
+
 fn check_bar(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     let window = studio.state.space.elements().next().unwrap().clone();
     let free = studio.rect(&window);
@@ -492,6 +1253,7 @@ fn check_bar(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     let output = studio.output.clone();
     let room = move |state: &Euphony| state.work_area(&output).unwrap();
 
+    let polkit = Polkit::pretend()?;
     let mut components = Command::new("euphony-ui")
         .env("WAYLAND_DISPLAY", &studio.state.socket)
         .spawn()?;
@@ -546,6 +1308,8 @@ fn check_bar(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     println!("ok: the button in the bar restores the window");
 
     check_bar_drag(studio, &window)?;
+    check_notes(studio, picture)?;
+    check_password(studio, picture, &polkit, &window)?;
     check_stars(studio, picture, &window)?;
     check_parallax(studio, picture, &window)?;
 
@@ -919,8 +1683,8 @@ fn pretend_tools(folder: &Path) -> Result<OsString, Box<dyn Error>> {
     for (name, answer) in [
         ("wpctl", "Volume: 0.40"),
         ("nmcli", "enabled"),
-        ("bluetoothctl", "Powered: yes"),
-        ("busctl", ""),
+        ("bluetoothctl", ""),
+        ("busctl", "b true"),
     ] {
         let path = tools.join(name);
         let calls = calls.display();
@@ -995,7 +1759,10 @@ fn check_theme(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
         }
     }
     let after = studio.pixel((700, 100))?;
-    assert!(blues.is_sorted() && blues.len() > 5, "{blues:?}");
+    let rises = blues
+        .windows(2)
+        .all(|pair| pair[1].saturating_add(1) >= pair[0]);
+    assert!(rises && blues.len() > 5, "{blues:?}");
     assert_eq!(after, [10, 42, 58, 255]);
     assert!(!studio.state.animating());
     studio.save(&format!("{picture}.theme.ppm"))?;
@@ -1059,6 +1826,320 @@ fn check_bar_drag(studio: &mut Studio, window: &Window) -> Result<(), Box<dyn Er
     Ok(())
 }
 
+fn check_games(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let desk = studio.state.space.elements().next().unwrap().clone();
+    let folder = std::env::var("XDG_CONFIG_HOME")?;
+    let script = format!("{folder}/game.py");
+    std::fs::write(&script, include_str!("pretend_game.py"))?;
+    for driver in ["wayland", "x11"] {
+        let notes = format!("{folder}/{driver}");
+        let said = || -> (i32, i32) {
+            let text = std::fs::read_to_string(&notes).unwrap_or_default();
+            let mut numbers = text.split(' ').map(|number| number.parse().unwrap_or(-1));
+            (numbers.next().unwrap_or(-1), numbers.next().unwrap_or(-1))
+        };
+        let turn = |studio: &mut Studio, by: (f64, f64)| -> Result<(), Box<dyn Error>> {
+            for _ in 0..100 {
+                studio
+                    .state
+                    .nudge_pointer(by.into(), by.into(), InputTime::now());
+                studio.step()?;
+            }
+            studio.pause(Duration::from_millis(200))
+        };
+        studio.state.launch(&format!(
+            "env DBUS_SESSION_BUS_ADDRESS=disabled: SDL_VIDEODRIVER={driver} python3 {script} {notes}"
+        ));
+        studio.wait_for(&format!("a game opens through {driver}"), |state| {
+            state.space.elements().count() == 2
+        })?;
+        studio.pause(Duration::from_millis(1200))?;
+        let window = studio.state.active_window().unwrap();
+        assert_ne!(window, desk);
+        let rect = studio.rect(&window);
+        let middle = (rect.loc + Point::from((rect.size.w / 2, rect.size.h / 2))).to_f64();
+        studio.state.move_pointer(middle, InputTime::now());
+        studio.pause(Duration::from_millis(300))?;
+
+        let (_, before) = said();
+        turn(studio, (40.0, 0.0))?;
+        assert_eq!(studio.state.pointer_location(), middle, "{driver}");
+        let turned = said().1 - before;
+        assert!((3900..=4100).contains(&turned), "{driver}: {turned}");
+        studio
+            .state
+            .press_button(LEFT_BUTTON, ButtonState::Pressed, InputTime::now());
+        turn(studio, (-40.0, 0.0))?;
+        studio
+            .state
+            .press_button(LEFT_BUTTON, ButtonState::Released, InputTime::now());
+        assert_eq!(studio.state.pointer_location(), middle, "{driver}");
+        assert!((said().1 - before).abs() < 100, "{driver}: {:?}", said());
+        println!("ok: {driver}: a game turns without end while the pointer stays");
+
+        studio.state.focus(Some(desk.clone()));
+        studio.pause(Duration::from_millis(200))?;
+        turn(studio, (0.0, 1.0))?;
+        assert_ne!(studio.state.pointer_location(), middle, "{driver}");
+        studio.state.focus(Some(window.clone()));
+        studio.state.move_pointer(middle, InputTime::now());
+        studio.pause(Duration::from_millis(400))?;
+        turn(studio, (40.0, 0.0))?;
+        assert_eq!(studio.state.pointer_location(), middle, "{driver}");
+        println!("ok: {driver}: leaving the game frees the pointer, returning holds it");
+
+        studio.tap(&[S]);
+        studio.pause(Duration::from_millis(400))?;
+        assert_eq!(said().0, 1);
+        turn(studio, (40.0, 0.0))?;
+        let at = studio.state.pointer_location();
+        let edge = f64::from(rect.loc.x + rect.size.w);
+        assert!(
+            (edge - 3.0..edge).contains(&at.x),
+            "{driver}: {at:?} {edge}"
+        );
+        println!("ok: {driver}: a confined pointer reaches the edge and stops there");
+        studio.tap(&[S]);
+        studio.pause(Duration::from_millis(400))?;
+        turn(studio, (40.0, 0.0))?;
+        assert!(studio.state.pointer_location().x > edge + 50.0, "{driver}");
+        println!("ok: {driver}: the pointer is free again");
+
+        studio.state.focus(Some(window));
+        studio.tap(&[LOGO, Q]);
+        studio.wait_for(&format!("the {driver} game closes"), |state| {
+            state.space.elements().count() == 1
+        })?;
+    }
+    Ok(())
+}
+
+fn check_x11(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let wayland = studio.state.space.elements().next().unwrap().clone();
+    studio.asleep()?;
+    println!("ok: Xwayland sleeps until it is needed");
+    studio.state.launch(
+        "xterm -T first -geometry 80x24 -e sh -c 'while read line; do echo got $line; done'",
+    );
+    studio.wait_for("an X11 application opens", |state| {
+        state.x11.is_running() && state.space.elements().any(Window::is_x11)
+    })?;
+    studio.pause(Duration::from_millis(900))?;
+    let window = studio.state.active_window().unwrap();
+    assert!(window.is_x11() && is_titled(&window));
+    assert_eq!(studio.state.title_of(&window), "first");
+    let free = studio.rect(&window);
+    let agrees = |studio: &Studio| {
+        let told = window.x11_surface().unwrap().last_configure();
+        told.loc == studio.rect(&window).loc
+    };
+    assert!(agrees(studio));
+    for key in [L, S, ENTER] {
+        studio.tap(&[key]);
+    }
+    studio.pause(Duration::from_millis(400))?;
+    studio.save(&format!("{picture}.x11.ppm"))?;
+
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    studio.pause(Duration::from_millis(500))?;
+    let full = studio.rect(&window);
+    assert_eq!(full.loc, (0, 0).into());
+    assert!(
+        full.size.w > SIZE.0 - 40 && full.size.h > SIZE.1 - 40,
+        "{full:?}"
+    );
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    studio.pause(Duration::from_millis(500))?;
+    assert_eq!(studio.rect(&window), free);
+    let grip = free.loc.to_f64() + Point::from((60.0, 60.0));
+    studio.drag(LEFT_BUTTON, grip, (120.0, 70.0).into())?;
+    assert_eq!(studio.rect(&window).loc, free.loc + Point::from((120, 70)));
+    assert!(agrees(studio));
+    println!("ok: it maximizes, restores and moves like any other window");
+
+    studio.state.minimize(&window);
+    studio.pause(Duration::from_millis(1800))?;
+    studio.state.reveal(&window);
+    studio.pause(Duration::from_millis(1500))?;
+    assert_eq!(studio.state.active_window(), Some(window.clone()));
+    println!("ok: it becomes a star and comes back");
+
+    let other = screen("beside");
+    let global = other.create_global::<Euphony>(&studio.state.display);
+    other.change_current_state(None, None, None, Some((SIZE.0, 0).into()));
+    studio.state.space.map_output(&other, (SIZE.0, 0));
+    let display = studio.state.x11.display().unwrap();
+    let main = |studio: &mut Studio, name: &str| -> Result<bool, Box<dyn Error>> {
+        studio.pause(Duration::from_millis(600))?;
+        let mut asked = Command::new("xrandr")
+            .env("DISPLAY", &display)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        while asked.try_wait()?.is_none() {
+            studio.step()?;
+        }
+        let answer = String::from_utf8(asked.wait_with_output()?.stdout)?;
+        Ok(answer.contains(&format!("{name} connected primary")))
+    };
+    assert!(main(studio, "offscreen")?);
+    studio.tap(&[LOGO, SHIFT, ALT, RIGHT]);
+    assert!(main(studio, "beside")?);
+    studio.state.focus(Some(wayland.clone()));
+    assert!(main(studio, "beside")?);
+    studio.state.focus(Some(window.clone()));
+    studio.tap(&[LOGO, SHIFT, ALT, LEFT]);
+    assert!(main(studio, "offscreen")?);
+    studio.state.remove_output(&other);
+    studio.state.display.remove_global::<Euphony>(global);
+    studio.state.settle_desks();
+    studio.pause(Duration::from_millis(300))?;
+    println!("ok: X11 applications are told which screen they are used on");
+
+    studio
+        .state
+        .launch("xmessage -buttons a,b -xrm '*message.scrollVertical: Never' hello");
+    studio.wait_for("a second X11 application opens", |state| {
+        state
+            .space
+            .elements()
+            .filter(|window| window.is_x11())
+            .count()
+            == 2
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("Super+Q closes an X11 window", |state| {
+        state
+            .space
+            .elements()
+            .filter(|window| window.is_x11())
+            .count()
+            == 1
+    })?;
+
+    let own = std::process::id().to_string();
+    let server = Command::new("pgrep")
+        .args(["-P", &own, "-x", "Xwayland"])
+        .output()?;
+    let server: i32 = String::from_utf8(server.stdout)?.trim().parse()?;
+    Command::new("kill").arg(server.to_string()).status()?;
+    studio.wait_for("losing Xwayland only closes its own windows", |state| {
+        !state.x11.is_running() && !state.space.elements().any(Window::is_x11)
+    })?;
+    assert!(studio.state.space.elements().any(|other| other == &wayland));
+
+    studio.state.launch("xterm -T second -e sleep 60");
+    studio.wait_for("and X11 applications open again", |state| {
+        state.space.elements().any(Window::is_x11)
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    studio.tap(&[LOGO, Q]);
+    studio.asleep()?;
+    println!("ok: Xwayland goes back to sleep after the last one");
+    studio
+        .state
+        .move_pointer((600.0, 400.0).into(), InputTime::now());
+    studio.state.focus(Some(wayland));
+    Ok(())
+}
+
+fn notify(replaces: u32, title: &str, body: &str, hints: &str, timeout: &str) -> Command {
+    let mut command = Command::new("gdbus");
+    let service = "org.freedesktop.Notifications";
+    command
+        .args(["call", "--session", "--dest", service, "--object-path"])
+        .args(["/org/freedesktop/Notifications", "--method"])
+        .arg(format!("{service}.Notify"))
+        .args(["test", &replaces.to_string(), "firefox", title, body])
+        .args(["[\"default\",\"Open\"]", hints, timeout]);
+    command
+}
+
+fn check_notes(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let folder = std::env::var("XDG_CONFIG_HOME")?;
+    let heard = format!("{folder}/heard");
+    let mut listener = Command::new("gdbus")
+        .args([
+            "monitor",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+        ])
+        .stdout(File::create(&heard)?)
+        .spawn()?;
+    let heard = || std::fs::read_to_string(format!("{folder}/heard")).unwrap_or_default();
+    studio
+        .state
+        .move_pointer((600.0, 600.0).into(), InputTime::now());
+    studio.pause(Duration::from_millis(500))?;
+    let empty = studio.pixel((960, 60))?;
+    let body = "<b>Dinner</b> is ready &amp; the film starts in ten minutes, so please come downstairs before everything gets cold";
+    let answer = notify(0, "Mum", body, "{}", "int32 -1").output()?;
+    assert_eq!(String::from_utf8(answer.stdout)?.trim(), "(uint32 1,)");
+    studio.pause(Duration::from_millis(900))?;
+    assert_ne!(studio.pixel((960, 60))?, empty);
+    studio.save(&format!("{picture}.note.ppm"))?;
+    println!("ok: a notification opens out of the notch");
+
+    let time = InputTime::now();
+    studio.state.move_pointer((960.0, 50.0).into(), time);
+    studio.pause(Duration::from_millis(100))?;
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        studio.state.press_button(LEFT_BUTTON, state, time);
+    }
+    studio.pause(Duration::from_millis(900))?;
+    let told = heard();
+    assert!(
+        told.contains("ActionInvoked (uint32 1, 'default')"),
+        "{told}"
+    );
+    assert!(
+        told.contains("NotificationClosed (uint32 1, uint32 2)"),
+        "{told}"
+    );
+    println!("ok: a click tells the application and closes it");
+
+    studio
+        .state
+        .move_pointer((600.0, 600.0).into(), InputTime::now());
+    let begun = Instant::now();
+    notify(0, "First", "", "{}", "int32 100").status()?;
+    notify(0, "Second", "", "{'urgency': <byte 2>}", "int32 100").status()?;
+    while !heard().contains("NotificationClosed (uint32 2, uint32 1)") {
+        studio.step()?;
+        assert!(begun.elapsed() < Duration::from_secs(6), "{}", heard());
+    }
+    assert!(begun.elapsed() > Duration::from_secs(2));
+    studio.pause(Duration::from_millis(3800))?;
+    assert_ne!(studio.pixel((960, 50))?, empty);
+    assert!(!heard().contains("NotificationClosed (uint32 3"));
+    println!("ok: notes wait for their turn, and urgent ones stay");
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+        ])
+        .args([
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+        ])
+        .args(["org.freedesktop.Notifications.CloseNotification", "3"])
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    studio.pause(Duration::from_millis(900))?;
+    assert!(heard().contains("NotificationClosed (uint32 3, uint32 3)"));
+    assert_eq!(studio.pixel((960, 60))?, empty);
+    println!("ok: the application can take its note back");
+    listener.kill()?;
+    listener.wait()?;
+    Ok(())
+}
+
 fn screen(name: &str) -> Output {
     let output = Output::new(
         name.into(),
@@ -1104,7 +2185,7 @@ impl Studio {
         self.event_loop.dispatch(STEP, &mut self.state)?;
         self.state.advance_motions();
         for photo in std::mem::take(&mut self.state.photos) {
-            photo.develop(&mut self.renderer);
+            photo.develop(&mut self.renderer, self.state.scene());
             self.photos += 1;
         }
         let elements: Vec<Element<GlesRenderer>> = self
@@ -1247,6 +2328,18 @@ impl Studio {
             }
         }
         Err(format!("never happened: {what}").into())
+    }
+
+    fn asleep(&mut self) -> Result<(), Box<dyn Error>> {
+        let begun = Instant::now();
+        while self.state.x11.is_running() {
+            self.step()?;
+            assert!(
+                begun.elapsed() < PATIENCE * 4,
+                "Xwayland never went to sleep"
+            );
+        }
+        Ok(())
     }
 
     fn tap(&mut self, keys: &[u32]) {

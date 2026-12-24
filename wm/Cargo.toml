@@ -25,4 +25,8 @@ features = [
     "renderer_gl",
     "renderer_multi",
     "wayland_frontend",
+    "xwayland",
 ]
+
+[dev-dependencies]
+zbus = { version = "6.8.0", default-features = false, features = ["default-rt", "service"] }

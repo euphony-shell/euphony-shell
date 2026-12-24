@@ -7,6 +7,7 @@ use smithay::{
 };
 
 use crate::{
+    clients::{hide, tell},
     config::{
         FLIGHT_SECONDS, NOTCH_DEPTH, STAR_SIZE, TRAIL_LENGTH, TRAIL_SPACING, WAVE_COUNT,
         WAVE_DELAY, WAVE_SECONDS, WAVE_SIZE,
@@ -262,9 +263,8 @@ impl Euphony {
         self.doors.forget(window);
         self.homes.retain(|home| &home.window != window);
         window.set_activated(false);
-        if let Some(toplevel) = window.toplevel() {
-            toplevel.send_pending_configure();
-        }
+        tell(window);
+        hide(window, true);
         self.space.unmap_elem(window);
         self.active_screen = Some(output.clone());
         let next = self.top_window_on(&output);
@@ -281,6 +281,7 @@ impl Euphony {
             return false;
         };
         let minimized = stars.minimized.remove(index);
+        hide(window, false);
         let output = self
             .space
             .outputs()

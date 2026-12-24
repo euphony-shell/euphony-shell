@@ -46,6 +46,10 @@ impl Recent {
         self.order.insert(0, window.clone());
     }
 
+    pub fn latest(&self) -> impl Iterator<Item = &Window> {
+        self.order.iter()
+    }
+
     pub fn forget(&mut self, window: &Window) {
         self.order.retain(|other| other != window);
     }

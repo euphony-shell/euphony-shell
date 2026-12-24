@@ -47,6 +47,30 @@ unsafe extern "C" {
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
+fn read() -> Option<Tm> {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+    unsafe {
+        if localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+        Some(tm.assume_init())
+    }
+}
+
+pub fn stamp() -> Option<String> {
+    let tm = read()?;
+    Some(format!(
+        "{}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        tm.year + 1900,
+        tm.mon + 1,
+        tm.mday,
+        tm.hour,
+        tm.min,
+        tm.sec
+    ))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalTime {
     pub year: i32,
@@ -59,14 +83,7 @@ pub struct LocalTime {
 
 impl LocalTime {
     pub fn now() -> Option<Self> {
-        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
-        let tm = unsafe {
-            if localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
-                return None;
-            }
-            tm.assume_init()
-        };
+        let tm = read()?;
         Some(Self {
             year: tm.year + 1900,
             month: tm.mon as u32,

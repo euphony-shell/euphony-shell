@@ -6,14 +6,12 @@ use smithay_client_toolkit::{
     dispatch2::Dispatch2,
     reexports::{
         client::{
-            Connection, Dispatch, Proxy, QueueHandle, WEnum, globals::GlobalList, protocol::wl_shm,
+            Connection, Dispatch, Proxy, QueueHandle, WEnum,
+            globals::GlobalList,
+            protocol::{wl_shm, wl_surface::WlSurface},
         },
         protocols::ext::{
-            foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
-            image_capture_source::v1::client::{
-                ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
-                ext_image_capture_source_v1::ExtImageCaptureSourceV1,
-            },
+            image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
             image_copy_capture::v1::client::{
                 ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
                 ext_image_copy_capture_manager_v1::{ExtImageCopyCaptureManagerV1, Options},
@@ -44,6 +42,21 @@ pub struct Picture {
 }
 
 impl Picture {
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn show(&self, surface: &WlSurface) {
+        if let Err(error) = self.buffer.attach_to(surface) {
+            eprintln!("failed to show a picture: {error}");
+        }
+        surface.damage_buffer(0, 0, self.size.0 as i32, self.size.1 as i32);
+    }
+
+    pub fn pixels(&mut self) -> &[u8] {
+        self.pool.raw_data_mut(&self.buffer.slot())
+    }
+
     pub fn shrink(mut self) -> Option<Image> {
         let pixels = self.buffer.canvas(&mut self.pool)?;
         Image::shrink(pixels, self.size, &self.layout, PREVIEW_LIMIT)
@@ -66,7 +79,6 @@ struct Active {
 }
 
 pub struct Capture {
-    sources: ExtForeignToplevelImageCaptureSourceManagerV1,
     manager: ExtImageCopyCaptureManagerV1,
     active: Option<Active>,
 }
@@ -74,12 +86,9 @@ pub struct Capture {
 impl Capture {
     pub fn new<State>(globals: &GlobalList, queue: &QueueHandle<State>) -> Option<Self>
     where
-        State: Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, Silent>
-            + Dispatch<ExtImageCopyCaptureManagerV1, Silent>
-            + 'static,
+        State: Dispatch<ExtImageCopyCaptureManagerV1, Silent> + 'static,
     {
         Some(Self {
-            sources: globals.bind(queue, 1..=1, Silent).ok()?,
             manager: globals.bind(queue, 1..=1, Silent).ok()?,
             active: None,
         })
@@ -93,13 +102,12 @@ impl Capture {
         &mut self,
         queue: &QueueHandle<State>,
         id: String,
-        window: &ExtForeignToplevelHandleV1,
+        source: ExtImageCaptureSourceV1,
     ) where
         State: Dispatch<ExtImageCaptureSourceV1, Silent>
             + Dispatch<ExtImageCopyCaptureSessionV1, CaptureEvents>
             + 'static,
     {
-        let source = self.sources.create_source(window, queue, Silent);
         let session = self
             .manager
             .create_session(&source, Options::empty(), queue, CaptureEvents);

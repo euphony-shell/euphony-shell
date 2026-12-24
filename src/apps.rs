@@ -2,11 +2,14 @@ use std::{
     collections::HashSet,
     fs, io,
     os::unix::process::CommandExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use crate::{config::OWN_BUTTONS_FILE, lists};
+use crate::{
+    config::{NVIDIA_DRIVER, NVIDIA_OFFLOAD, OWN_BUTTONS_FILE},
+    lists,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct App {
@@ -15,6 +18,7 @@ pub struct App {
     pub icon: String,
     class: String,
     command: Vec<String>,
+    strong_gpu: bool,
 }
 
 impl App {
@@ -45,6 +49,9 @@ impl App {
             && let Ok(profile) = std::env::var("DCONF_PROFILE")
         {
             command.env("DCONF_PROFILE", profile + "-own");
+        }
+        if self.strong_gpu && Path::new(NVIDIA_DRIVER).exists() {
+            command.envs(NVIDIA_OFFLOAD);
         }
         command
             .args(arguments)
@@ -125,7 +132,16 @@ pub fn data_folders() -> Vec<PathBuf> {
         .ok()
         .filter(|dirs| !dirs.is_empty())
         .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    order_folders(home, &shared)
+}
+
+fn order_folders(home: Option<PathBuf>, shared: &str) -> Vec<PathBuf> {
+    let flatpak = home
+        .as_ref()
+        .map(|home| home.join("flatpak/exports/share"))
+        .filter(|flatpak| !shared.split(':').any(|folder| Path::new(folder) == flatpak));
     home.into_iter()
+        .chain(flatpak)
         .chain(shared.split(':').map(PathBuf::from))
         .collect()
 }
@@ -153,6 +169,7 @@ fn parse(id: &str, content: &str, desktops: &str) -> Option<App> {
             "OnlyShowIn" if !listed(value) => return None,
             "NotShowIn" if listed(value) => return None,
             "Name" => app.name = value.into(),
+            "PrefersNonDefaultGPU" => app.strong_gpu = value == "true",
             "Icon" => app.icon = value.into(),
             "StartupWMClass" => app.class = value.into(),
             "Exec" => app.command = split_command(value),
@@ -227,6 +244,15 @@ mod tests {
     }
 
     #[test]
+    fn finds_flatpak_apps_of_the_user_once() {
+        let folders = |shared: &str| order_folders(Some("/home/a/.local/share".into()), shared);
+        let flatpak = "/home/a/.local/share/flatpak/exports/share";
+        let expected = ["/home/a/.local/share", flatpak, "/usr/share"].map(PathBuf::from);
+        assert_eq!(folders("/usr/share"), expected);
+        assert_eq!(folders(&format!("{flatpak}/:/usr/share")), expected);
+    }
+
+    #[test]
     fn splits_quoted_commands() {
         assert_eq!(
             split_command(r#"env A=1 "/opt/My App/run" --rate=50%% %F"#),
@@ -244,6 +270,19 @@ mod tests {
         assert!(app("true").launch().is_ok());
         assert!(app("euphony-missing-program").launch().is_err());
         assert!(App::unknown("org.example.Thing").launch().is_err());
+    }
+
+    #[test]
+    fn games_can_ask_for_the_strong_gpu() {
+        let entry = "[Desktop Entry]\nName=Steam\nExec=steam %U\n";
+        let asks = |more: &str| {
+            parse("steam", &format!("{entry}{more}"), "")
+                .unwrap()
+                .strong_gpu
+        };
+        assert!(asks("PrefersNonDefaultGPU=true\n"));
+        assert!(!asks(""));
+        assert!(!asks("[Desktop Action Store]\nPrefersNonDefaultGPU=true\n"));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
 
 use euphony_ui::{
     apps,
-    config::{DRIFT_FRAME, SCROLL_STEP},
+    config::{CARET_TURN, DRIFT_FRAME, SCROLL_STEP},
     favorites, icons,
     orbit::{Action, Direction, OpenWindow, Orbit},
     remote::Remote,
@@ -20,7 +20,10 @@ use smithay_client_toolkit::{
     foreign_toplevel_list::{ForeignToplevelList, ForeignToplevelListHandler},
     output::OutputState,
     reexports::{
-        calloop::{EventLoop, LoopHandle, channel},
+        calloop::{
+            EventLoop, LoopHandle, RegistrationToken, channel,
+            timer::{TimeoutAction, Timer},
+        },
         calloop_wayland_source::WaylandSource,
         client::{
             Connection, QueueHandle,
@@ -28,7 +31,10 @@ use smithay_client_toolkit::{
             protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface},
         },
         protocols::{
-            ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+            ext::{
+                foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+                image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+            },
             wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as CursorShape,
         },
     },
@@ -52,7 +58,7 @@ use smithay_client_toolkit::{
 };
 
 use crate::{
-    backdrop::{Backdrop, Content, Stage},
+    backdrop::{Backdrop, Content, Silent, Stage},
     capture::{Capture, CaptureHandler, Picture},
     frames::Frames,
     wayland::wayland_handlers,
@@ -64,6 +70,7 @@ struct Window {
     outputs: OutputState,
     shm: Shm,
     toplevels: ForeignToplevelList,
+    sources: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
     capture: Option<Capture>,
     cursor: Option<CursorShapeManager>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -83,6 +90,7 @@ struct Window {
     control: bool,
     command: bool,
     super_alone: bool,
+    blinking: Option<RegistrationToken>,
     frame_pending: bool,
     exit: bool,
 }
@@ -118,6 +126,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         outputs: OutputState::new(&globals, &queue),
         shm: Shm::bind(&globals, &queue)?,
         toplevels: ForeignToplevelList::new(&globals, &queue),
+        sources: globals.bind(&queue, 1..=1, Silent).ok(),
         capture: Capture::new(&globals, &queue),
         cursor: CursorShapeManager::bind(&globals, &queue).ok(),
         pointer: None,
@@ -137,6 +146,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         control: false,
         command: false,
         super_alone: false,
+        blinking: None,
         frame_pending: false,
         exit: false,
     };
@@ -183,6 +193,9 @@ impl Window {
     }
 
     fn draw(&mut self) {
+        if self.orbit.caret.blinks() && self.blinking.is_none() {
+            self.blink();
+        }
         for request in self.orbit.missing_icons() {
             if self.icons.send(request).is_err() {
                 eprintln!("icons can no longer be loaded");
@@ -210,8 +223,32 @@ impl Window {
         self.request_preview();
     }
 
+    fn blink(&mut self) {
+        if let Some(timer) = self.blinking.take() {
+            self.events.remove(timer);
+        }
+        let timer = Timer::from_duration(CARET_TURN);
+        self.blinking = self
+            .events
+            .insert_source(timer, |_, _, window| {
+                if window.orbit.caret.blinks() {
+                    window.orbit.caret.turn();
+                    window.redraw();
+                    TimeoutAction::ToDuration(CARET_TURN)
+                } else {
+                    window.blinking = None;
+                    TimeoutAction::Drop
+                }
+            })
+            .ok();
+    }
+
     fn request_preview(&mut self) {
-        let (Some(capture), Some(id)) = (&mut self.capture, self.orbit.missing_preview()) else {
+        let (Some(sources), Some(capture), Some(id)) = (
+            &self.sources,
+            &mut self.capture,
+            self.orbit.missing_preview(),
+        ) else {
             return;
         };
         if !capture.idle() {
@@ -222,7 +259,8 @@ impl Window {
             info.is_some_and(|info| info.identifier == id)
         });
         if let Some(window) = window {
-            capture.start(&self.queue, id.into(), window);
+            let source = sources.create_source(window, &self.queue, Silent);
+            capture.start(&self.queue, id.into(), source);
         }
     }
 
@@ -290,14 +328,20 @@ impl Window {
             Keysym::ISO_Left_Tab | Keysym::Up | Keysym::Left => {
                 self.orbit.advance(Direction::Previous);
             }
-            Keysym::BackSpace => self.orbit.erase(),
+            Keysym::BackSpace => {
+                self.orbit.erase();
+                self.blink();
+            }
             Keysym::d if self.control => {
                 let before = self.orbit.favorites().to_vec();
                 self.orbit.toggle_selected_favorite();
                 self.save_favorites(&before);
             }
             _ => match &event.utf8 {
-                Some(text) => self.orbit.type_text(text),
+                Some(text) => {
+                    self.orbit.type_text(text);
+                    self.blink();
+                }
                 None => return,
             },
         }
@@ -407,6 +451,7 @@ impl PointerHandler for Window {
                     button: BTN_RIGHT, ..
                 } => {
                     self.orbit.open_search(point);
+                    self.blink();
                     self.redraw();
                 }
                 PointerEventKind::Axis { vertical, .. } => {
@@ -438,6 +483,8 @@ impl KeyboardHandler for Window {
         _: &[u32],
         _: &[Keysym],
     ) {
+        self.orbit.listen(true);
+        self.redraw();
     }
 
     fn leave(
@@ -448,6 +495,8 @@ impl KeyboardHandler for Window {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.orbit.listen(false);
+        self.redraw();
     }
 
     fn press_key(

@@ -11,14 +11,13 @@ use smithay::{
         wayland_server::protocol::wl_surface::WlSurface,
     },
     utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Size},
-    wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
 };
 
 use crate::{
+    clients::{ask_size, asked_size, change_state, is_filled, size_limits, tell},
     config::{DRAG_THRESHOLD, SMALLEST_WINDOW},
     snap::{set_snapped, snapped},
     state::Euphony,
-    windows::is_filled,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,7 +109,7 @@ impl Euphony {
         else {
             return;
         };
-        if matches!(drag, Drag::Resize(_)) && window.toplevel().is_none_or(is_filled) {
+        if matches!(drag, Drag::Resize(_)) && is_filled(window) {
             return;
         }
         self.homes.retain(|home| &home.window != window);
@@ -147,10 +146,7 @@ impl Euphony {
         }
         let size = window.geometry().size;
         let corner = resizing.edges.corner(resizing.rect, size);
-        let last = resizing.finished
-            && window.toplevel().is_none_or(|toplevel| {
-                toplevel.with_pending_state(|state| state.size) == Some(size)
-            });
+        let last = resizing.finished && (asked_size(window) == Some(size) || window.is_x11());
         if self.space.element_location(window) != Some(corner) {
             self.space.relocate_element(window, corner);
         }
@@ -163,7 +159,7 @@ impl Euphony {
 
 impl DragGrab {
     fn arranged(&self) -> bool {
-        self.window.toplevel().is_some_and(is_filled) || snapped(&self.window).is_some()
+        is_filled(&self.window) || snapped(&self.window).is_some()
     }
 
     fn carry(&mut self, state: &mut Euphony, at: Point<f64, Logical>) {
@@ -178,11 +174,7 @@ impl DragGrab {
                 self.start.location = at;
                 let place = state.space.element_location(&self.window);
                 self.rect.loc = place.unwrap_or(self.rect.loc);
-                self.rect.size = self
-                    .window
-                    .toplevel()
-                    .and_then(|toplevel| toplevel.with_pending_state(|state| state.size))
-                    .unwrap_or(self.rect.size);
+                self.rect.size = asked_size(&self.window).unwrap_or(self.rect.size);
                 return;
             }
         }
@@ -194,27 +186,21 @@ impl DragGrab {
     }
 
     fn stretch(&self, edges: Edges, at: Point<f64, Logical>) {
-        let Some(toplevel) = self.window.toplevel() else {
-            return;
-        };
-        let (least, most) = with_states(toplevel.wl_surface(), |states| {
-            let mut cached = states.cached_state.get::<SurfaceCachedState>();
-            let limits = cached.current();
-            (limits.min_size, limits.max_size)
-        });
+        let (least, most) = size_limits(&self.window);
         let limit = |wanted: i32, least: i32, most: i32| {
             let most = if most > 0 { most } else { i32::MAX };
             wanted.min(most).max(least).max(SMALLEST_WINDOW)
         };
         let wanted = edges.stretch(self.rect.size, at - self.start.location);
-        toplevel.with_pending_state(|state| {
-            state.states.set(State::Resizing);
-            state.size = Some(Size::from((
+        change_state(&self.window, State::Resizing, true);
+        ask_size(
+            &self.window,
+            Size::from((
                 limit(wanted.w, least.w, most.w),
                 limit(wanted.h, least.h, most.h),
-            )));
-        });
-        toplevel.send_pending_configure();
+            )),
+        );
+        tell(&self.window);
     }
 }
 
@@ -354,14 +340,9 @@ impl PointerGrab<Euphony> for DragGrab {
         if let Some(resizing) = &mut state.resizing {
             resizing.finished = true;
         }
-        if matches!(self.drag, Drag::Resize(_))
-            && self.window.alive()
-            && let Some(toplevel) = self.window.toplevel()
-        {
-            toplevel.with_pending_state(|pending| {
-                pending.states.unset(State::Resizing);
-            });
-            toplevel.send_pending_configure();
+        if matches!(self.drag, Drag::Resize(_)) && self.window.alive() {
+            change_state(&self.window, State::Resizing, false);
+            tell(&self.window);
         }
     }
 }

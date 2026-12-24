@@ -6,7 +6,7 @@ use smithay::{
     utils::{IsAlive, Logical, Point},
 };
 
-use crate::{motion::Slide, state::Euphony};
+use crate::{clients::tell, motion::Slide, state::Euphony};
 
 #[derive(Default)]
 pub struct Desks {
@@ -247,9 +247,7 @@ impl Euphony {
             .collect();
         for Parked { window, .. } in &parked {
             window.set_activated(false);
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.send_pending_configure();
-            }
+            tell(window);
             self.motions.forget(window);
             self.space.unmap_elem(window);
         }

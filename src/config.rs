@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-pub const SURFACE_HEIGHT: u32 = 332;
+pub const SURFACE_HEIGHT: u32 = 370;
 
 pub struct Shape {
     pub width: f32,
@@ -18,7 +18,7 @@ pub const COLLAPSED: Shape = Shape {
 
 pub const EXPANDED: Shape = Shape {
     width: 560.0,
-    height: 312.0,
+    height: 350.0,
     radius: 30.0,
     ear: 14.0,
 };
@@ -34,6 +34,8 @@ pub const DOTS_AWAY: f32 = 32.0;
 pub const DESKS_VISIBLE: usize = 5;
 pub const DOT_RADIUS: f32 = 2.5;
 pub const DOTS_VISIBLE: usize = 3;
+pub const HOVER_DELAY: Duration = Duration::from_millis(200);
+pub const HOVER_GRACE: Duration = Duration::from_millis(600);
 pub const LEAVE_DELAY: Duration = Duration::from_millis(350);
 
 pub type Rgba = [u8; 4];
@@ -142,4 +144,50 @@ pub const BUTTON_ASLEEP: f32 = 0.7;
 pub const KNOB_TOP: f32 = 214.0;
 pub const KNOB_WIDTH: f32 = 238.0;
 pub const KNOB_HEIGHT: f32 = 34.0;
+pub const POWER_TOP: f32 = 302.0;
+pub const POWER_HEIGHT: f32 = 30.0;
+pub const SURE_SECONDS: Duration = Duration::from_secs(3);
 pub const DIMMEST: u32 = 5;
+
+pub const NOTE_WIDTH: f32 = 430.0;
+pub const NOTE_ICON: f32 = 40.0;
+pub const NOTE_LINES: usize = 2;
+pub const NOTE_RADIUS: f32 = 24.0;
+pub const NOTE_SECONDS: Duration = Duration::from_secs(5);
+pub const NOTE_SHORTEST: Duration = Duration::from_secs(3);
+pub const NOTE_LONGEST: Duration = Duration::from_secs(12);
+pub const NOTE_LINGER: Duration = Duration::from_secs(2);
+pub const NOTES_KEPT: usize = 5;
+
+pub const WRONG: Rgba = [232, 92, 92, 255];
+
+pub const HELPER: &str = "/usr/lib/polkit-1/polkit-agent-helper-1";
+pub const SECRET_LIMIT: usize = 256;
+pub const PASSWORD_TRIES: u32 = 3;
+pub const PROMPT_TITLE: &str = "Administrator permission";
+pub const PROMPT_WIDTH: f32 = 430.0;
+pub const PROMPT_LINES: usize = 4;
+pub const PROMPT_FIELD: f32 = 38.0;
+pub const PROMPT_DOTS: usize = 24;
+
+pub const LEVEL_SIZE: (f32, f32) = (340.0, 46.0);
+pub const LEVEL_STEP: i32 = 5;
+pub const LEVEL_SECONDS: Duration = Duration::from_millis(1500);
+
+pub const SAVED_NOTE: u32 = u32::MAX;
+pub const SHADE: f32 = 0.45;
+pub const FRAME_LINE: f32 = 2.0;
+pub const SMALLEST_CUT: f32 = 6.0;
+
+pub const NVIDIA_DRIVER: &str = "/proc/driver/nvidia/version";
+pub const NVIDIA_OFFLOAD: [(&str, &str); 3] = [
+    ("__NV_PRIME_RENDER_OFFLOAD", "1"),
+    ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
+    ("__VK_LAYER_NV_optimus", "NVIDIA_only"),
+];
+
+pub const CARET_GAP: f32 = 3.0;
+pub const CARET_WIDTH: f32 = 2.0;
+pub const CARET_FADE: f32 = 0.16;
+pub const CARET_TURN: Duration = Duration::from_millis(560);
+pub const CARET_BLINKS: u32 = 10;

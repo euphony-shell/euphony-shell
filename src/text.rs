@@ -50,6 +50,47 @@ impl Text {
         })
     }
 
+    pub fn wrap(&mut self, text: &str, style: Style, width: f32, most: usize) -> Vec<String> {
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(style.size, style.size));
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.family))
+            .weight(style.weight);
+        buffer.set_size(Some(width), None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        let mut lines: Vec<String> = buffer
+            .layout_runs()
+            .filter_map(|run| {
+                let start = run.glyphs.iter().map(|glyph| glyph.start).min()?;
+                let end = run.glyphs.iter().map(|glyph| glyph.end).max()?;
+                Some(run.text.get(start..end)?.trim().to_owned())
+            })
+            .collect();
+        if lines.len() > most {
+            lines.truncate(most);
+            if let Some(last) = lines.last_mut() {
+                last.pop();
+                last.push('…');
+            }
+        }
+        lines
+    }
+
+    pub fn width(&mut self, text: &str, style: Style) -> f32 {
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(style.size, style.size));
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.family))
+            .weight(style.weight);
+        buffer.set_size(None, None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs)
+            .map(|glyph| glyph.x + glyph.w)
+            .fold(0.0, f32::max)
+    }
+
     pub fn draw(
         &mut self,
         canvas: &mut Canvas,

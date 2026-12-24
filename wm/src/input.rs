@@ -1,14 +1,16 @@
+use std::time::Duration;
+
 use smithay::{
     backend::input::{
         Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, InputTime, KeyState,
         KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
-    desktop::Window,
     input::{
         keyboard::{FilterResult, Keycode, Keysym, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent},
     },
     reexports::{
+        calloop::timer::{TimeoutAction, Timer},
         wayland_protocols::xdg::shell::server::xdg_toplevel::State,
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
@@ -16,7 +18,10 @@ use smithay::{
 };
 
 use crate::{
-    config::{BROWSER, LOCK_INPUT, TERMINAL, WHEEL_STEP},
+    config::{
+        BROWSER, KEY_REPEAT_DELAY, LEVEL_REPEAT_RATE, LOCK_INPUT, PLAY, PLAY_NEXT, PLAY_PREVIOUS,
+        TERMINAL, WHEEL_STEP,
+    },
     desks::Goal,
     drag::{Drag, Edges},
     panels::ABOVE,
@@ -42,13 +47,19 @@ pub enum Shortcut {
     CarryToDesk(Goal),
     Cycle(i32),
     Launcher,
+    Camera,
     StopCycling,
+    Lock,
+    Media(&'static str),
 }
 
 pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Option<Shortcut> {
     let first = Keysym::XF86_Switch_VT_1.raw();
     if (first..=Keysym::XF86_Switch_VT_12.raw()).contains(&key.raw()) {
         return Some(Shortcut::Terminal((key.raw() - first) as i32 + 1));
+    }
+    if let Some(action) = media_key(plain) {
+        return Some(action);
     }
     let ModifiersState {
         ctrl,
@@ -59,6 +70,7 @@ pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Optio
     } = *modifiers;
     match (logo, ctrl, alt, shift, plain) {
         (_, true, true, _, Keysym::BackSpace) => Some(Shortcut::Quit),
+        (true, false, false, false, Keysym::Escape) => Some(Shortcut::Lock),
         (true, false, false, false, Keysym::t) => Some(Shortcut::Start(TERMINAL)),
         (true, false, false, false, Keysym::b) => Some(Shortcut::Start(BROWSER)),
         (true, false, true, false, Keysym::_1) => Some(Shortcut::Start(LOCK_INPUT)),
@@ -75,6 +87,7 @@ pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Optio
         (true, false, false, false, Keysym::Tab) | (false, false, true, false, Keysym::Tab) => {
             Some(Shortcut::Cycle(1))
         }
+        (true, true, false, false, Keysym::s) => Some(Shortcut::Camera),
         (true, true, false, shift, key) => {
             let side = direction(key).filter(|side| side.y != 0)?;
             Some(to_desk(shift, Goal::Step(side.y)))
@@ -95,6 +108,28 @@ pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Optio
         }
         _ => None,
     }
+}
+
+fn media_key(key: Keysym) -> Option<Shortcut> {
+    Some(match key {
+        Keysym::XF86_AudioRaiseVolume => Shortcut::Media("louder"),
+        Keysym::XF86_AudioLowerVolume => Shortcut::Media("quieter"),
+        Keysym::XF86_AudioMute => Shortcut::Media("mute"),
+        Keysym::XF86_AudioMicMute => Shortcut::Media("microphone"),
+        Keysym::XF86_MonBrightnessUp => Shortcut::Media("brighter"),
+        Keysym::XF86_MonBrightnessDown => Shortcut::Media("dimmer"),
+        Keysym::XF86_AudioPlay | Keysym::XF86_AudioPause => Shortcut::Start(PLAY),
+        Keysym::XF86_AudioNext => Shortcut::Start(PLAY_NEXT),
+        Keysym::XF86_AudioPrev => Shortcut::Start(PLAY_PREVIOUS),
+        _ => return None,
+    })
+}
+
+fn repeats(action: &Shortcut) -> bool {
+    matches!(
+        action,
+        Shortcut::Media("louder" | "quieter" | "brighter" | "dimmer")
+    )
 }
 
 fn direction(key: Keysym) -> Option<Side> {
@@ -126,13 +161,13 @@ fn towards(shift: bool, step: i32) -> Shortcut {
 
 impl Euphony {
     pub fn handle_input<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        self.idle.touched();
         match event {
             InputEvent::Keyboard { event } => {
                 self.press_key(event.key_code(), event.state(), event.time())
             }
             InputEvent::PointerMotion { event } => {
-                let target = self.pointer_location() + event.delta();
-                self.move_pointer(target, event.time());
+                self.nudge_pointer(event.delta(), event.delta_unaccel(), event.time());
             }
             InputEvent::PointerButton { event } => {
                 self.press_button(event.button_code(), event.state(), event.time())
@@ -146,7 +181,8 @@ impl Euphony {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let commanded = self.commanding_panel().is_some();
+        let locked = self.lock.is_on();
+        let commanded = locked || self.commanding_panel().is_some();
         let cycling = self.cycling();
         let action = keyboard.input(
             self,
@@ -158,8 +194,13 @@ impl Euphony {
                 let plain = key.raw_syms().first().copied().unwrap_or(Keysym::NoSymbol);
                 let is_super = matches!(plain, Keysym::Super_L | Keysym::Super_R);
                 if key_state == KeyState::Released {
-                    if is_super && std::mem::take(&mut state.super_alone) && !commanded {
-                        return FilterResult::Intercept(Some(Shortcut::Launcher));
+                    if is_super && std::mem::take(&mut state.super_alone) {
+                        if !commanded {
+                            return FilterResult::Intercept(Some(Shortcut::Launcher));
+                        }
+                        if !locked {
+                            state.expect_panel_to_leave();
+                        }
                     }
                     let held = state.held_shortcuts.len();
                     state.held_shortcuts.retain(|other| *other != code);
@@ -178,7 +219,13 @@ impl Euphony {
                     !commanded
                         || matches!(
                             action,
-                            Shortcut::Quit | Shortcut::Terminal(_) | Shortcut::Start(LOCK_INPUT)
+                            Shortcut::Quit
+                                | Shortcut::Terminal(_)
+                                | Shortcut::Lock
+                                | Shortcut::Media(_)
+                                | Shortcut::Start(PLAY | PLAY_NEXT | PLAY_PREVIOUS)
+                        )
+                        || matches!(action, Shortcut::Start(LOCK_INPUT) if !locked
                         )
                 };
                 match shortcut(modifiers, key.modified_sym(), plain).filter(allowed) {
@@ -190,13 +237,32 @@ impl Euphony {
                 }
             },
         );
+        if let Some(timer) = self.repeating.take() {
+            self.handle.remove(timer);
+        }
         if let Some(Some(action)) = action {
+            if repeats(&action) {
+                self.repeat(action);
+            }
             self.perform(action);
         }
         let held = keyboard.modifier_state();
         if !held.logo && !held.alt {
             self.finish_cycling();
         }
+    }
+
+    fn repeat(&mut self, action: Shortcut) {
+        let first = Duration::from_millis(KEY_REPEAT_DELAY.unsigned_abs().into());
+        let next = Duration::from_secs(1) / LEVEL_REPEAT_RATE;
+        let timer = Timer::from_duration(first);
+        self.repeating = self
+            .handle
+            .insert_source(timer, move |_, _, state| {
+                state.perform(action);
+                TimeoutAction::ToDuration(next)
+            })
+            .ok();
     }
 
     fn perform(&mut self, action: Shortcut) {
@@ -217,10 +283,13 @@ impl Euphony {
             Shortcut::CarryToDesk(goal) => self.carry_to_desk(goal),
             Shortcut::Cycle(step) => self.cycle_windows(step),
             Shortcut::Launcher => self.open_launcher(),
+            Shortcut::Camera => self.open_camera(),
             Shortcut::StopCycling => self.cancel_cycling(),
+            Shortcut::Lock => self.lock_screen(),
+            Shortcut::Media(key) => self.watchers.tell(&format!("key\t{key}\n")),
             Shortcut::CloseWindow => {
-                if let Some(toplevel) = self.active_window().as_ref().and_then(Window::toplevel) {
-                    toplevel.send_close();
+                if let Some(window) = self.active_window() {
+                    self.ask_to_close(&window);
                 }
             }
         }
@@ -243,7 +312,10 @@ impl Euphony {
         }
         let under = self.surface_under(location);
         if !pointer.is_grabbed() {
-            self.point_at_titles(location, self.panel_under(location, ABOVE).is_some());
+            let covered = self.lock.is_on()
+                || self.panel_under(location, ABOVE).is_some()
+                || self.x11.menu_under(location).is_some();
+            self.point_at_titles(location, covered);
         }
         if !pointer.is_grabbed() {
             let owner = |surface: &WlSurface| surface.client().map(|client| client.id());
@@ -271,6 +343,10 @@ impl Euphony {
         };
         self.super_alone = false;
         let at = pointer.current_location();
+        if self.lock.is_on() {
+            self.send_button(button, state, time);
+            return;
+        }
         if self.cycling() {
             if state == ButtonState::Pressed {
                 self.choose_card(at);
@@ -283,6 +359,7 @@ impl Euphony {
         if state == ButtonState::Pressed
             && !pointer.is_grabbed()
             && self.panel_under(at, ABOVE).is_none()
+            && self.x11.menu_under(at).is_none()
         {
             let (window, hit) = self.window_under(at).unzip();
             self.active_screen = self.output_under_pointer();
@@ -306,6 +383,13 @@ impl Euphony {
                 self.press_frame(&window, &hit, button, self.clock.now().into());
             }
         }
+        self.send_button(button, state, time);
+    }
+
+    fn send_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
         pointer.button(
             self,
             &ButtonEvent {
@@ -373,6 +457,16 @@ mod tests {
             logo,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn media_keys_work_with_any_modifier() {
+        let key = Keysym::XF86_AudioRaiseVolume;
+        for held in [holding(false, false, false), holding(true, false, true)] {
+            assert_eq!(shortcut(&held, key, key), Some(Shortcut::Media("louder")));
+        }
+        assert!(repeats(&Shortcut::Media("dimmer")));
+        assert!(!repeats(&Shortcut::Media("mute")));
     }
 
     #[test]

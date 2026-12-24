@@ -11,7 +11,7 @@ use smithay::{
         input::InputTime,
         renderer::element::{Id, memory::MemoryRenderBuffer},
     },
-    desktop::{PopupManager, Space, Window, layer_map_for_output},
+    desktop::{PopupManager, Space, Window, layer_map_for_output, utils::send_frames_surface_tree},
     input::{
         Seat, SeatState,
         keyboard::{Keycode, XkbConfig},
@@ -20,7 +20,8 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{
-            EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic,
+            EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
+            generic::Generic,
         },
         wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
         wayland_server::{
@@ -33,9 +34,11 @@ use smithay::{
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         foreign_toplevel_list::ForeignToplevelListState,
-        image_capture_source::ToplevelCaptureSourceState,
+        image_capture_source::{OutputCaptureSourceState, ToplevelCaptureSourceState},
         image_copy_capture::{ImageCopyCaptureState, Session},
         output::OutputManagerState,
+        pointer_constraints::PointerConstraintsState,
+        relative_pointer::RelativePointerManagerState,
         selection::{data_device::DataDeviceState, primary_selection::PrimarySelectionState},
         shell::wlr_layer::WlrLayerShellState,
         shell::xdg::{XdgShellState, decoration::XdgDecorationState},
@@ -43,17 +46,24 @@ use smithay::{
         single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
+        xwayland_shell::XWaylandShellState,
     },
+    xwayland::XWaylandClientData,
 };
 
 use crate::{
+    clients::{ask_size, surface_of, tell, unanswered_size},
     config::{KEY_OPTIONS, KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
     cursor,
     desks::Desks,
     doors::Doors,
     drag::Resizing,
+    focus::KeyFocus,
     frame::Scene,
+    guard::Guard,
     hardware::Hardware,
+    idle::Idle,
+    lock::Lock,
     looks::Looks,
     motion::Motions,
     panels::{ABOVE, BELOW},
@@ -66,7 +76,7 @@ use crate::{
     switcher::{Parallax, Recent},
     themes::{self, Themes},
     titles::{Hit, Titles, below_title},
-    windows::unanswered_size,
+    x11::X11,
 };
 
 pub struct Home {
@@ -96,6 +106,11 @@ pub struct Euphony {
     pub shade: Id,
     pub stars: Stars,
     pub gallery: Gallery,
+    pub x11: X11,
+    pub guard: Guard,
+    pub lock: Lock,
+    pub idle: Idle,
+    pub xwayland_shell_state: XWaylandShellState,
     pub themes: Themes,
     pub looks: Looks,
     pub doors: Doors,
@@ -111,12 +126,14 @@ pub struct Euphony {
     pub cursor: CursorImageStatus,
     pub arrow: MemoryRenderBuffer,
     pub held_shortcuts: Vec<Keycode>,
+    pub repeating: Option<RegistrationToken>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub layer_shell_state: WlrLayerShellState,
     pub window_list: ForeignToplevelListState,
     pub capture_sources: ToplevelCaptureSourceState,
+    pub screen_sources: OutputCaptureSourceState,
     pub captures: ImageCopyCaptureState,
     _viewporter: ViewporterState,
     _single_pixels: SinglePixelBufferState,
@@ -128,6 +145,8 @@ pub struct Euphony {
     pub seat: Seat<Euphony>,
     _output_state: OutputManagerState,
     _decoration_state: XdgDecorationState,
+    _pointer_holds: PointerConstraintsState,
+    _pointer_turns: RelativePointerManagerState,
 
     pub hardware: Option<Hardware>,
 }
@@ -164,6 +183,7 @@ impl Euphony {
 
         let socket = listen(&handle, display)?;
         let remote = Remote::listen(&handle, &socket)?;
+        let x11 = X11::new(&handle);
         let themes = Themes::new();
         if let Err(error) = themes::watch(&handle) {
             eprintln!("theme changes need a restart: {error}");
@@ -188,6 +208,11 @@ impl Euphony {
             stars: Stars::default(),
             themes,
             gallery: Gallery::default(),
+            x11,
+            xwayland_shell_state: XWaylandShellState::new::<Self>(&dh),
+            guard: Guard::default(),
+            lock: Lock::new(&dh),
+            idle: Idle::new(&dh),
             looks: Looks::default(),
             doors: Doors::default(),
             titles: Titles::default(),
@@ -204,12 +229,14 @@ impl Euphony {
             cursor: CursorImageStatus::default_named(),
             arrow: cursor::arrow(),
             held_shortcuts: Vec::new(),
+            repeating: None,
             compositor_state: CompositorState::new::<Self>(&dh),
             layer_shell_state: WlrLayerShellState::new::<Self>(&dh),
             window_list: ForeignToplevelListState::new_with_filter::<Self>(&dh, is_trusted),
             capture_sources: ToplevelCaptureSourceState::new_with_filter::<Self, _>(
                 &dh, is_trusted,
             ),
+            screen_sources: OutputCaptureSourceState::new_with_filter::<Self, _>(&dh, is_trusted),
             captures: ImageCopyCaptureState::new_with_filter::<Self, _>(&dh, is_trusted),
             _viewporter: ViewporterState::new::<Self>(&dh),
             _single_pixels: SinglePixelBufferState::new::<Self>(&dh),
@@ -227,6 +254,8 @@ impl Euphony {
             primary_selection_state: PrimarySelectionState::new::<Self>(&dh),
             _output_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
             _decoration_state: XdgDecorationState::new::<Self>(&dh),
+            _pointer_holds: PointerConstraintsState::new::<Self>(&dh),
+            _pointer_turns: RelativePointerManagerState::new::<Self>(&dh),
             seat_state,
             seat,
             display: dh,
@@ -237,6 +266,10 @@ impl Euphony {
     pub fn after_events(&mut self) {
         self.space.refresh();
         self.popups.cleanup();
+        self.place_x11_windows();
+        self.choose_x11_screen();
+        self.settle_hold();
+        self.keep_locked();
         self.develop_photos();
         self.inform_watchers();
         if let Err(error) = self.display.flush_clients() {
@@ -244,21 +277,29 @@ impl Euphony {
         }
     }
 
-    pub fn launch(&self, command: &str) {
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{command} &"))
+    pub fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
             .env("WAYLAND_DISPLAY", &self.socket)
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "Euphony")
             .env_remove("DISPLAY")
+            .envs(self.x11.display().map(|display| ("DISPLAY", display)))
             .envs(
                 self.settings
                     .iter()
                     .map(|settings| ("DCONF_PROFILE", &settings.profile)),
             )
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::null());
+        command
+    }
+
+    pub fn launch(&self, command: &str) {
+        let child = self
+            .command("sh")
+            .arg("-c")
+            .arg(format!("{command} &"))
             .status();
         if let Err(error) = child {
             eprintln!("cannot start {command}: {error}");
@@ -284,10 +325,12 @@ impl Euphony {
         self.doors.advance(now);
         self.advance_theme();
         self.titles.advance(now);
+        self.advance_lock();
     }
 
     pub fn animating(&self) -> bool {
         !self.motions.is_empty()
+            || self.lock.moving()
             || self.desks.sliding()
             || self.preview_moving()
             || self.stars.moving()
@@ -312,11 +355,13 @@ impl Euphony {
             preview: self.preview.as_ref(),
             stars: &self.stars,
             gallery: &self.gallery,
+            menus: &self.x11.menus,
             looks: &self.looks,
             doors: &self.doors,
             titles: &self.titles,
             parallax: self.parallax.as_ref(),
             shade: &self.shade,
+            lock: &self.lock,
         }
     }
 
@@ -324,7 +369,11 @@ impl Euphony {
         &self,
         at: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.lock.is_on() {
+            return self.lock_under(at);
+        }
         self.panel_under(at, ABOVE)
+            .or_else(|| self.x11.menu_under(at))
             .or_else(|| match self.window_under(at) {
                 Some((_, Hit::Content(surface, corner))) => Some((surface, corner)),
                 Some(_) => None,
@@ -332,14 +381,17 @@ impl Euphony {
             })
     }
 
-    pub fn window_of(&self, surface: &WlSurface) -> Option<Window> {
+    pub fn every_window(&self) -> impl Iterator<Item = Window> {
         self.space
             .elements()
             .chain(&self.arriving)
             .chain(self.desks.parked())
             .chain(self.stars.hidden())
-            .find(|window| owns(window, surface))
             .cloned()
+    }
+
+    pub fn window_of(&self, surface: &WlSurface) -> Option<Window> {
+        self.every_window().find(|window| owns(window, surface))
     }
 
     pub fn focus(&mut self, window: Option<Window>) {
@@ -352,9 +404,10 @@ impl Euphony {
         }
         if let Some(window) = &window {
             self.space.raise_element(window, true);
+            self.raise_x11(&window.clone());
         }
-        for toplevel in self.space.elements().filter_map(|other| other.toplevel()) {
-            toplevel.send_pending_configure();
+        for other in self.space.elements() {
+            tell(other);
         }
         self.focused = window;
         self.refresh_titles();
@@ -366,12 +419,13 @@ impl Euphony {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let target = self.commanding_panel().or_else(|| {
-            let window = self.active_window()?;
-            window
-                .toplevel()
-                .map(|toplevel| toplevel.wl_surface().clone())
-        });
+        let target = if self.lock.is_on() {
+            self.lock_target().map(KeyFocus::Surface)
+        } else {
+            self.commanding_panel()
+                .map(KeyFocus::Surface)
+                .or_else(|| KeyFocus::of(&self.active_window()?))
+        };
         if keyboard.current_focus() != target {
             keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
@@ -413,21 +467,20 @@ impl Euphony {
         let Some(output) = self.screen_of(window) else {
             return;
         };
-        let (Some(room), Some(toplevel)) = (self.work_area(&output), window.toplevel()) else {
+        let Some(room) = self.work_area(&output) else {
             return;
         };
         let room = below_title(room, window);
         let goal = self.arranged_place(window, &output);
         let size = window.geometry().size;
-        let settled = unanswered_size(toplevel).is_none();
-        toplevel.with_pending_state(|state| {
-            if let Some(goal) = goal {
-                state.size = Some(goal.size);
-            } else if settled && (size.w > room.size.w || size.h > room.size.h) {
-                state.size = Some((size.w.min(room.size.w), size.h.min(room.size.h)).into());
-            }
-        });
-        toplevel.send_pending_configure();
+        let settled = unanswered_size(window).is_none();
+        if let Some(goal) = goal {
+            ask_size(window, goal.size);
+        } else if settled && (size.w > room.size.w || size.h > room.size.h) {
+            let smaller = (size.w.min(room.size.w), size.h.min(room.size.h));
+            ask_size(window, smaller.into());
+        }
+        tell(window);
         if let Some(goal) = goal
             && self.space.element_location(window) != Some(goal.loc)
         {
@@ -485,6 +538,7 @@ impl Euphony {
             self.space.relocate_element(&window, place);
         }
         self.arrange_panels();
+        self.fit_lock();
         self.space.refresh();
         self.move_pointer(pointer, InputTime::now());
     }
@@ -548,8 +602,15 @@ impl Euphony {
         self.move_pointer(pointer, InputTime::now());
     }
 
-    pub fn send_frames(&self, output: &Output) {
+    pub fn send_frames(&mut self, output: &Output) {
+        self.count_covered(output);
         let now = self.clock.now();
+        if let Some(surface) = self.lock.surface_on(output) {
+            send_frames_surface_tree(surface, output, now, None, |_, _| Some(output.clone()));
+        }
+        if self.lock.hides_everything() {
+            return;
+        }
         for window in self.space.elements_for_output(output) {
             if self.screen_of(window).as_ref() == Some(output) {
                 window.send_frame(output, now, None, |_, _| Some(output.clone()));
@@ -564,17 +625,16 @@ impl Euphony {
                 window.send_frame(output, now, None, |_, _| Some(output.clone()));
             }
         }
+        for menu in &self.x11.menus {
+            if let Some(surface) = menu.wl_surface() {
+                send_frames_surface_tree(&surface, output, now, None, |_, _| Some(output.clone()));
+            }
+        }
         for panel in layer_map_for_output(output).layers() {
             panel.send_frame(output, now, None, |_, _| Some(output.clone()));
         }
         if let CursorImageStatus::Surface(surface) = &self.cursor {
-            smithay::desktop::utils::send_frames_surface_tree(
-                surface,
-                output,
-                now,
-                None,
-                |_, _| Some(output.clone()),
-            );
+            send_frames_surface_tree(surface, output, now, None, |_, _| Some(output.clone()));
         }
     }
 
@@ -596,15 +656,18 @@ fn is_trusted(client: &Client) -> bool {
 }
 
 pub fn owns(window: &Window, surface: &WlSurface) -> bool {
-    window
-        .toplevel()
-        .is_some_and(|toplevel| toplevel.wl_surface() == surface)
+    surface_of(window).as_ref() == Some(surface)
 }
 
-pub fn visitor(client: &Client) -> &Visitor {
+pub fn surfaces_of(client: &Client) -> &CompositorClientState {
     client
-        .get_data::<Visitor>()
-        .expect("every client is accepted with visitor data")
+        .get_data::<XWaylandClientData>()
+        .map(|xwayland| &xwayland.compositor_state)
+        .or_else(|| {
+            let visitor = client.get_data::<Visitor>()?;
+            Some(&visitor.compositor_state)
+        })
+        .expect("every client is accepted with its own data")
 }
 
 pub fn centered(

@@ -8,6 +8,8 @@ use std::{
     path::Path,
 };
 
+use crate::level::Key;
+
 const CHUNK: usize = 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,6 +29,7 @@ pub struct Status {
     pub desk: usize,
     pub desks: usize,
     pub controls: bool,
+    pub active: bool,
     pub window: String,
     pub title: String,
 }
@@ -36,6 +39,8 @@ pub enum News {
     Status(Status),
     Bump(String),
     Theme,
+    Key(Key),
+    Saved(String),
 }
 
 pub struct Remote {
@@ -49,6 +54,8 @@ impl News {
         match fields.next()? {
             "screen" => {}
             "theme" => return Some(Self::Theme),
+            "saved" => return Some(Self::Saved(fields.next()?.into())),
+            "key" => return Key::parse(fields.next()?).map(Self::Key),
             "bump" => return Some(Self::Bump(fields.next()?.into())),
             _ => return None,
         }
@@ -65,6 +72,7 @@ impl News {
             desk: fields.next()?.parse().ok()?,
             desks: fields.next()?.parse().ok()?,
             controls: fields.next()? == "ours",
+            active: fields.next()? == "here",
             window: fields.next()?.into(),
             title: fields.next()?.into(),
         }))
@@ -126,18 +134,18 @@ mod tests {
 
     #[test]
     fn lines_from_the_shell_are_understood() {
-        let line = "screen\teDP-1\tfilled\t2\t1\t3\tours\tabc\tMy window";
+        let line = "screen\teDP-1\tfilled\t2\t1\t3\tours\there\tabc\tMy window";
         let Some(News::Status(status)) = News::parse(line) else {
             panic!("not a status");
         };
         assert_eq!((status.mode, status.stars), (Mode::Filled, 2));
         assert_eq!((status.desk, status.desks), (1, 3));
-        assert!(status.controls);
+        assert!(status.controls && status.active);
         assert_eq!((&*status.screen, &*status.window), ("eDP-1", "abc"));
         assert_eq!(status.title, "My window");
         assert_eq!(News::parse("bump\teDP-1"), Some(News::Bump("eDP-1".into())));
         assert_eq!(
-            News::parse("screen\teDP-1\tupside down\t0\t0\t1\tours\t\t"),
+            News::parse("screen\teDP-1\tupside down\t0\t0\t1\tours\taway\t\t"),
             None
         );
         assert_eq!(News::parse("theme"), Some(News::Theme));

@@ -86,6 +86,57 @@ impl Stage {
         };
         (backdrop, content)
     }
+
+    pub fn pane<State: StageEvents>(
+        &self,
+        queue: &QueueHandle<State>,
+        surface: &WlSurface,
+        content: &Content,
+    ) -> Pane {
+        let (subsurface, pane) = self.subcompositor.create_subsurface(surface.clone(), queue);
+        subsurface.place_below(&content.surface);
+        Pane {
+            subsurface,
+            backdrop: Backdrop {
+                viewport: self.viewporter.get_viewport(&pane, queue, Silent),
+                surface: pane,
+                pixels: self.pixels.clone(),
+                shown: None,
+            },
+        }
+    }
+}
+
+pub struct Pane {
+    subsurface: WlSubsurface,
+    backdrop: Backdrop,
+}
+
+impl Pane {
+    pub fn show<State>(
+        &mut self,
+        queue: &QueueHandle<State>,
+        [x, y, width, height]: [u32; 4],
+        color: Rgba,
+    ) where
+        State: Dispatch<WlBuffer, Silent> + 'static,
+    {
+        if width > 0 && height > 0 {
+            self.subsurface.set_position(x as i32, y as i32);
+            self.backdrop.resize(width, height);
+            self.backdrop.show(queue, color);
+        } else {
+            self.backdrop.hide();
+        }
+        self.backdrop.surface.commit();
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.subsurface.destroy();
+        self.backdrop.surface.destroy();
+    }
 }
 
 pub struct Content {
@@ -119,6 +170,13 @@ impl Drop for Backdrop {
 impl Backdrop {
     pub fn resize(&self, width: u32, height: u32) {
         self.viewport.set_destination(width as i32, height as i32);
+    }
+
+    fn hide(&mut self) {
+        if let Some((_, buffer)) = self.shown.take() {
+            self.surface.attach(None, 0, 0);
+            buffer.destroy();
+        }
     }
 
     pub fn show<State>(&mut self, queue: &QueueHandle<State>, color: Rgba)

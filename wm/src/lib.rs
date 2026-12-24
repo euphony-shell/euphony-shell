@@ -1,14 +1,21 @@
+pub mod clients;
+pub mod clip;
 pub mod config;
 pub mod corners;
 pub mod cursor;
 pub mod desks;
 pub mod doors;
 pub mod drag;
+pub mod focus;
 pub mod frame;
 pub mod gpus;
+pub mod guard;
 pub mod handlers;
 pub mod hardware;
+pub mod hold;
+pub mod idle;
 pub mod input;
+pub mod lock;
 pub mod looks;
 #[cfg(feature = "measure")]
 pub mod measure;
@@ -29,3 +36,4 @@ pub mod switcher;
 pub mod themes;
 pub mod titles;
 pub mod windows;
+pub mod x11;

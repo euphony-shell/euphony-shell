@@ -5,10 +5,12 @@ use smithay::{
     output::Output,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
     utils::{Logical, Point, Rectangle, Size},
-    wayland::shell::xdg::ToplevelSurface,
 };
 
 use crate::{
+    clients::{
+        answer, ask_size, change_state, has_state, is_filled, is_fullscreen, tell, unanswered_size,
+    },
     config::RESTORED_SHARE,
     desks::Goal,
     snap::{Side, set_snapped, snapped},
@@ -25,22 +27,6 @@ pub fn before(window: &Window) -> &Cell<Option<Rect>> {
     &window.user_data().get_or_insert(Before::default).0
 }
 
-pub fn is_filled(toplevel: &ToplevelSurface) -> bool {
-    toplevel.with_pending_state(|state| {
-        state.states.contains(State::Maximized) || state.states.contains(State::Fullscreen)
-    })
-}
-
-pub fn is_fullscreen(toplevel: &ToplevelSurface) -> bool {
-    toplevel.with_pending_state(|state| state.states.contains(State::Fullscreen))
-}
-
-pub fn unanswered_size(toplevel: &ToplevelSurface) -> Option<Size<i32, Logical>> {
-    let asked = toplevel.with_pending_state(|pending| pending.size);
-    let answered = toplevel.with_committed_state(|state| state.and_then(|state| state.size));
-    asked.filter(|_| asked != answered)
-}
-
 impl Euphony {
     pub fn work_area(&self, output: &Output) -> Option<Rect> {
         let whole = self.space.output_geometry(output)?;
@@ -49,8 +35,8 @@ impl Euphony {
         Some(room)
     }
 
-    pub fn room_for(&self, toplevel: &ToplevelSurface, output: &Output) -> Option<Rect> {
-        if is_fullscreen(toplevel) {
+    pub fn room_for(&self, window: &Window, output: &Output) -> Option<Rect> {
+        if is_fullscreen(window) {
             self.space.output_geometry(output)
         } else {
             self.work_area(output)
@@ -59,16 +45,15 @@ impl Euphony {
 
     pub fn settled_place(&self, window: &Window) -> Option<Rect> {
         let mut place = self.space.element_geometry(window)?;
-        if let Some(asked) = unanswered_size(window.toplevel()?) {
+        if let Some(asked) = unanswered_size(window) {
             place.size = asked;
         }
         Some(place)
     }
 
     pub fn arranged_place(&self, window: &Window, output: &Output) -> Option<Rect> {
-        let toplevel = window.toplevel()?;
-        let room = self.room_for(toplevel, output)?;
-        if is_filled(toplevel) {
+        let room = self.room_for(window, output)?;
+        if is_filled(window) {
             Some(room)
         } else {
             snapped(window).map(|side| below_title(side.rect(room), window))
@@ -83,79 +68,57 @@ impl Euphony {
             }
             let goal = self.arranged_place(&window, output);
             let place = self.space.element_geometry(&window);
-            if let (Some(goal), Some(place), Some(toplevel)) = (goal, place, window.toplevel())
+            if let (Some(goal), Some(place)) = (goal, place)
                 && goal != place
             {
-                toplevel.with_pending_state(|pending| pending.size = Some(goal.size));
-                toplevel.send_pending_configure();
+                ask_size(&window, goal.size);
+                tell(&window);
                 self.move_smoothly(&window, place, goal);
             }
         }
     }
 
-    pub fn fill(
-        &mut self,
-        toplevel: &ToplevelSurface,
-        state: State,
-        on: bool,
-        output: Option<Output>,
-    ) {
-        let Some(window) = self.window_of(toplevel.wl_surface()) else {
-            return;
-        };
-        let place = self.settled_place(&window);
+    pub fn fill(&mut self, window: &Window, state: State, on: bool, output: Option<Output>) {
+        let place = self.settled_place(window);
         let output = output
-            .or_else(|| self.screen_of(&window))
+            .or_else(|| self.screen_of(window))
             .or_else(|| self.active_output());
         let Some(output) = output else {
             return;
         };
-        let was_filled = is_filled(toplevel);
-        toplevel.with_pending_state(|pending| {
-            if on {
-                pending.states.set(state);
-            } else {
-                pending.states.unset(state);
-            }
-        });
-        let filled = is_filled(toplevel);
-        if filled && !was_filled && snapped(&window).is_none() {
-            before(&window).set(place);
+        let was_filled = is_filled(window);
+        change_state(window, state, on);
+        let filled = is_filled(window);
+        if filled && !was_filled && snapped(window).is_none() {
+            before(window).set(place);
         }
         if filled {
-            set_snapped(&window, None);
+            set_snapped(window, None);
         }
-        let Some(area) = self.room_for(toplevel, &output) else {
+        let Some(area) = self.room_for(window, &output) else {
             return;
         };
-        let area = below_title(area, &window);
+        let area = below_title(area, window);
         let goal = match (filled, was_filled) {
             (true, _) => Some(area),
-            (false, true) => Some(restored(before(&window).take(), area)),
+            (false, true) => Some(restored(before(window).take(), area)),
             (false, false) => None,
         };
         if let Some(goal) = goal {
-            toplevel.with_pending_state(|pending| pending.size = Some(goal.size));
+            ask_size(window, goal.size);
         }
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
-        }
+        answer(window);
         if place.is_some()
             && let Some(goal) = goal
         {
-            self.glide_to(&window, goal);
+            self.glide_to(window, goal);
         }
     }
 
     pub fn toggle_fill(&mut self, state: State) {
-        let Some(toplevel) = self
-            .active_window()
-            .and_then(|window| window.toplevel().cloned())
-        else {
-            return;
-        };
-        let on = !toplevel.with_pending_state(|pending| pending.states.contains(state));
-        self.fill(&toplevel, state, on, None);
+        if let Some(window) = self.active_window() {
+            self.fill(&window, state, !has_state(&window, state), None);
+        }
     }
 
     pub fn glide_to(&mut self, window: &Window, goal: Rect) {
@@ -188,9 +151,8 @@ impl Euphony {
         };
         let Some((from, to)) = self.screen_of(&window).and_then(|output| {
             let target = self.screen_beside(&output, step)?;
-            let toplevel = window.toplevel()?;
             let room = |output| {
-                let room = self.room_for(toplevel, output)?;
+                let room = self.room_for(&window, output)?;
                 Some(if snapped(&window).is_some() {
                     room
                 } else {
@@ -201,13 +163,11 @@ impl Euphony {
         }) else {
             return;
         };
-        let (Some(place), Some(toplevel)) =
-            (self.space.element_geometry(&window), window.toplevel())
-        else {
+        let Some(place) = self.space.element_geometry(&window) else {
             return;
         };
         let carried = |rect: Rect| within(Rect::new(rect.loc - from.loc + to.loc, rect.size), to);
-        let goal = if is_filled(toplevel) {
+        let goal = if is_filled(&window) {
             let before = before(&window);
             before.set(before.get().map(carried));
             to
@@ -219,18 +179,17 @@ impl Euphony {
             carried(place)
         };
         if goal.size != place.size {
-            toplevel.with_pending_state(|pending| pending.size = Some(goal.size));
+            ask_size(&window, goal.size);
         }
-        toplevel.send_pending_configure();
+        tell(&window);
         self.glide_to(&window, goal);
         self.active_screen = self.screen_of(&window);
     }
 
     pub fn look(&mut self, towards: Side) {
-        let fullscreen = |window: &Window| window.toplevel().is_some_and(is_fullscreen);
         let next = self
             .active_window()
-            .filter(|window| !fullscreen(window))
+            .filter(|window| !is_fullscreen(window))
             .and_then(|window| self.neighbour(&window, towards));
         match next {
             Some(window) => self.focus(Some(window)),
@@ -275,9 +234,6 @@ impl Euphony {
     }
 
     pub fn unfill_under(&mut self, window: &Window, pointer: Point<f64, Logical>) {
-        let Some(toplevel) = window.toplevel() else {
-            return;
-        };
         let area = self
             .screen_of(window)
             .and_then(|output| self.work_area(&output));
@@ -285,10 +241,8 @@ impl Euphony {
             return;
         };
         set_snapped(window, None);
-        toplevel.with_pending_state(|pending| {
-            pending.states.unset(State::Maximized);
-            pending.states.unset(State::Fullscreen);
-        });
+        change_state(window, State::Maximized, false);
+        change_state(window, State::Fullscreen, false);
         let area = below_title(area, window);
         let size = restored(before(window).take(), area).size;
         let share = |at: f64, start: i32, length: i32, new: i32| {
@@ -302,8 +256,8 @@ impl Euphony {
                 share(pointer.y, place.loc.y, place.size.h, size.h)
             },
         ));
-        toplevel.with_pending_state(|pending| pending.size = Some(size));
-        toplevel.send_pending_configure();
+        ask_size(window, size);
+        tell(window);
         self.glide_to(window, Rect::new(corner.to_i32_round(), size));
     }
 }

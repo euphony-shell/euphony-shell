@@ -100,7 +100,7 @@ fn decode(path: &Path) -> Option<Image> {
     Image::shrink(&pixels, (info.width, info.height), &layout, (side, side))
 }
 
-fn premultiply(&[r, g, b, a]: &[u8; 4]) -> [u8; 4] {
+pub fn premultiply(&[r, g, b, a]: &[u8; 4]) -> [u8; 4] {
     let shade = |channel: u8| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;
     [shade(r), shade(g), shade(b), a]
 }

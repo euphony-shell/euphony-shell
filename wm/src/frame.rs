@@ -20,6 +20,7 @@ use smithay::{
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::{compositor::with_states, shell::wlr_layer::Layer},
+    xwayland::X11Surface,
 };
 
 use euphony_ui::{
@@ -28,10 +29,12 @@ use euphony_ui::{
 };
 
 use crate::{
+    clients::surface_of,
     config::{LABEL_WIDTH, LINE_ACTIVE, LINE_IDLE, LINE_WIDTH, TITLE_HEIGHT},
     corners::{Corners, Round, Rounded},
     desks::{Desks, Parked},
     doors::{Doors, Ghost, grown},
+    lock::Lock,
     looks::Looks,
     motion::Motions,
     panels::{ABOVE, BELOW},
@@ -72,11 +75,13 @@ pub struct Scene<'a> {
     pub preview: Option<&'a Preview>,
     pub stars: &'a Stars,
     pub gallery: &'a Gallery,
+    pub menus: &'a [X11Surface],
     pub looks: &'a Looks,
     pub doors: &'a Doors,
     pub titles: &'a Titles,
     pub parallax: Option<&'a Parallax>,
     pub shade: &'a Id,
+    pub lock: &'a Lock,
 }
 
 impl Scene<'_> {
@@ -98,6 +103,21 @@ impl Scene<'_> {
                 &mut elements,
             );
         }
+        if let Some(surface) = self.lock.surface_on(output) {
+            elements.extend(render_elements_from_surface_tree::<R, Element<R>>(
+                renderer,
+                surface,
+                Point::default(),
+                scale,
+                self.lock.alpha(),
+                Kind::Unspecified,
+            ));
+        }
+        let size = area.size.to_physical_precise_round(scale);
+        elements.extend(self.lock.veil(size).map(Element::Tint));
+        if self.lock.hides_everything() {
+            return elements;
+        }
         self.gallery.hang(renderer);
         let corners = renderer.corners();
         let desk = self.desks.on(output);
@@ -118,6 +138,9 @@ impl Scene<'_> {
             corners,
         };
         view.push_panels(output, ABOVE);
+        for menu in self.menus.iter().rev() {
+            view.push_menu(menu);
+        }
         self.push_stars(&mut view, output);
         self.push_parallax(&mut view, output);
         for ghost in self.doors.ghosts.iter().rev() {
@@ -396,6 +419,16 @@ where
         self.elements.extend(shown.map(Element::Effect));
     }
 
+    fn push_menu(&mut self, menu: &X11Surface) {
+        let Some(surface) = menu.wl_surface() else {
+            return;
+        };
+        let place = menu.last_configure();
+        if place.overlaps(self.area) {
+            self.push_tree(&surface, Point::default(), place, None, 1.0, None);
+        }
+    }
+
     fn push_panels(&mut self, output: &Output, layers: [Layer; 2]) {
         let map = layer_map_for_output(output);
         for panel in layers
@@ -447,18 +480,15 @@ where
     ) {
         let content = shown.unwrap_or_else(|| place.to_f64());
         let round = self.round(title, place, content);
-        let surface = window.toplevel().map(|toplevel| toplevel.wl_surface());
-        for (popup, offset) in surface
-            .into_iter()
-            .flat_map(PopupManager::popups_for_surface)
-        {
+        let surface = surface_of(window);
+        for (popup, offset) in surface.iter().flat_map(PopupManager::popups_for_surface) {
             let corner = offset - popup.geometry().loc;
             self.push_tree(popup.wl_surface(), corner, place, shown, alpha, None);
         }
         if let Some(title) = title {
             self.push_title(title, place, content, alpha, round.as_ref());
         }
-        if let Some(surface) = surface {
+        if let Some(surface) = &surface {
             let corner = Point::default() - window.geometry().loc;
             self.push_tree(surface, corner, place, shown, alpha, round.as_ref());
         }

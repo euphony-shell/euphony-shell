@@ -1,7 +1,8 @@
 use std::{error::Error, process::ExitCode};
 
 use euphony_shell::{
-    config::{COMPONENTS, TERMINAL},
+    config::{LOCK_AFTER, SHARE_SESSION, TERMINAL},
+    guard::Ward,
     hardware,
     state::Euphony,
 };
@@ -25,7 +26,9 @@ fn main() -> ExitCode {
 
 fn run(command: &str) -> Result<bool, Box<dyn Error>> {
     let (mut event_loop, mut state) = hardware::start()?;
-    state.launch(COMPONENTS);
+    state.start(Ward::Components);
+    state.lock_when_idle(LOCK_AFTER);
+    state.launch(SHARE_SESSION);
     state.launch(command);
     event_loop.run(None, &mut state, Euphony::after_events)?;
     Ok(!state.failed)
