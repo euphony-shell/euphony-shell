@@ -3,6 +3,10 @@ name = "euphony-shell"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+measure = []
+sabotage = []
+
 [dependencies.smithay]
 git = "https://github.com/Smithay/smithay"
 rev = "907cdaa774f9"

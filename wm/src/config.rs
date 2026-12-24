@@ -14,3 +14,4 @@ pub const RETRY_LIMIT: u32 = 6;
 pub const RESET_AFTER: u32 = 2;
 pub const STUCK_AFTER: Duration = Duration::from_secs(1);
 pub const SLOW_FRAME: Duration = Duration::from_millis(20);
+pub const SHARED_WIDTH_STEP: u32 = 128;

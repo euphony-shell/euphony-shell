@@ -8,7 +8,9 @@ use smithay::{
     },
     output::Output,
     reexports::{
-        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode, shell::server::xdg_toplevel,
+        },
         wayland_server::{
             Client, Resource,
             protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
@@ -77,6 +79,7 @@ impl CompositorHandler for Euphony {
             }
             return;
         }
+        self.fit_window(&window);
         let outputs: Vec<Output> = self.space.outputs_for_element(&window);
         self.redraw(&outputs);
     }
@@ -127,6 +130,33 @@ impl XdgShellHandler for Euphony {
         self.focus(next);
     }
 
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let output = self
+            .window_of(surface.wl_surface())
+            .and_then(|window| self.screen_of(&window))
+            .or_else(|| self.output_under_pointer());
+        let size = output
+            .and_then(|output| self.space.output_geometry(&output))
+            .map(|area| area.size);
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Maximized);
+            state.size = size;
+        });
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|state| {
+            state.states.unset(xdg_toplevel::State::Maximized);
+            state.size = None;
+        });
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         self.fit_popup(&surface, positioner);
         if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface)) {
@@ -155,7 +185,7 @@ impl Euphony {
             .and_then(|root| self.window_of(&root))
             .and_then(|window| {
                 let place = self.space.element_geometry(&window)?;
-                let output = self.space.outputs_for_element(&window).into_iter().next()?;
+                let output = self.screen_of(&window)?;
                 let mut room = self.space.output_geometry(&output)?;
                 room.loc -= get_popup_toplevel_coords(&kind) + place.loc;
                 Some(room)

@@ -1,4 +1,9 @@
-use std::{error::Error, fs::File, io::Write, time::Duration};
+use std::{
+    error::Error,
+    fs::File,
+    io::Write,
+    time::{Duration, Instant},
+};
 
 use euphony_shell::{
     config::{BACKGROUND, TERMINAL},
@@ -23,6 +28,7 @@ use smithay::{
 
 const SIZE: (i32, i32) = (1920, 1080);
 const REFRESH: i32 = 60_000;
+const WATCH: Duration = Duration::from_secs(10);
 const STEP: Duration = Duration::from_millis(16);
 
 const ALT: u32 = 56;
@@ -45,10 +51,27 @@ struct Studio {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args().skip(1);
-    let gpu = arguments.next().ok_or("usage: offscreen GPU PICTURE")?;
-    let picture = arguments.next().ok_or("usage: offscreen GPU PICTURE")?;
+    let gpu = arguments
+        .next()
+        .ok_or("usage: offscreen GPU PICTURE [COMMAND]")?;
+    let picture = arguments
+        .next()
+        .ok_or("usage: offscreen GPU PICTURE [COMMAND]")?;
+
+    let command = arguments.collect::<Vec<_>>().join(" ");
 
     let mut studio = Studio::open(&gpu)?;
+    if !command.is_empty() {
+        studio.state.launch(&command);
+        studio.wait_for("the application opens a window", |state| {
+            state.space.elements().count() == 1
+        })?;
+        let opened = Instant::now();
+        while opened.elapsed() < WATCH {
+            studio.step()?;
+        }
+        return studio.save(&picture);
+    }
     studio.state.launch(TERMINAL);
     studio.wait_for("the terminal opens", |state| {
         state.space.elements().count() == 1

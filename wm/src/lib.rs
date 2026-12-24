@@ -1,9 +1,14 @@
 pub mod config;
 pub mod cursor;
 pub mod frame;
+pub mod gpus;
 pub mod handlers;
 pub mod hardware;
 pub mod input;
+#[cfg(feature = "measure")]
+pub mod measure;
 pub mod retry;
+#[cfg(feature = "sabotage")]
+pub mod sabotage;
 pub mod sleep;
 pub mod state;

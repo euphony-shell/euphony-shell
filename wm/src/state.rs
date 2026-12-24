@@ -14,6 +14,7 @@ use smithay::{
         calloop::{
             EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, generic::Generic,
         },
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             Client, Display, DisplayHandle,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -203,19 +204,64 @@ impl Euphony {
     }
 
     pub fn place(&mut self, window: Window) {
-        let pointer = self.pointer_location();
-        let output = self
-            .space
-            .output_under(pointer)
-            .next()
-            .or_else(|| self.space.outputs().next())
-            .cloned();
-        let area = output
+        let area = self
+            .output_under_pointer()
             .and_then(|output| self.space.output_geometry(&output))
             .unwrap_or_default();
         self.space
             .map_element(window.clone(), centered(area, window.geometry()), true);
+        self.fit_window(&window);
         self.focus(Some(window));
+    }
+
+    pub fn screen_of(&self, window: &Window) -> Option<Output> {
+        let place = self.space.element_geometry(window)?;
+        self.space
+            .outputs()
+            .filter_map(|output| {
+                let shared = self.space.output_geometry(output)?.intersection(place)?;
+                Some((i64::from(shared.size.w) * i64::from(shared.size.h), output))
+            })
+            .max_by_key(|(area, _)| *area)
+            .map(|(_, output)| output.clone())
+    }
+
+    pub fn fit_window(&mut self, window: &Window) {
+        let area = self
+            .screen_of(window)
+            .and_then(|output| self.space.output_geometry(&output));
+        let (Some(area), Some(toplevel)) = (area, window.toplevel()) else {
+            return;
+        };
+        let size = window.geometry().size;
+        let maximized = toplevel.with_pending_state(|state| {
+            let maximized = state.states.contains(xdg_toplevel::State::Maximized);
+            if maximized {
+                state.size = Some(area.size);
+            } else if size.w > area.size.w || size.h > area.size.h {
+                state.size = Some((size.w.min(area.size.w), size.h.min(area.size.h)).into());
+            }
+            maximized
+        });
+        toplevel.send_pending_configure();
+        if maximized && self.space.element_location(window) != Some(area.loc) {
+            self.space.relocate_element(window, area.loc);
+        }
+    }
+
+    pub fn fit_all_windows(&mut self) {
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in windows {
+            self.fit_window(&window);
+        }
+    }
+
+    pub fn output_under_pointer(&self) -> Option<Output> {
+        self.space
+            .output_under(self.pointer_location())
+            .next()
+            .or_else(|| self.space.outputs().next())
+            .cloned()
     }
 
     pub fn apply_layout(&mut self, layout: &[(Output, Point<i32, Logical>)]) {
@@ -230,7 +276,7 @@ impl Euphony {
                 pointer += shift.to_f64();
             }
             for window in self.space.elements() {
-                if self.space.outputs_for_element(window).first() == Some(output)
+                if self.screen_of(window).as_ref() == Some(output)
                     && let Some(place) = self.space.element_location(window)
                 {
                     moved.push((window.clone(), place + shift));
@@ -251,7 +297,7 @@ impl Euphony {
     pub fn remove_output(&mut self, output: &Output) {
         if let Some(area) = self.space.output_geometry(output) {
             for window in self.space.elements() {
-                if self.space.outputs_for_element(window).first() == Some(output)
+                if self.screen_of(window).as_ref() == Some(output)
                     && !self.homes.iter().any(|home| &home.window == window)
                     && let Some(place) = self.space.element_location(window)
                 {
@@ -304,7 +350,7 @@ impl Euphony {
     pub fn send_frames(&self, output: &Output) {
         let now = self.clock.now();
         for window in self.space.elements_for_output(output) {
-            if self.space.outputs_for_element(window).first() == Some(output) {
+            if self.screen_of(window).as_ref() == Some(output) {
                 window.send_frame(output, now, None, |_, _| Some(output.clone()));
             }
         }

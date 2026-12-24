@@ -19,14 +19,10 @@ use smithay::{
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
         },
-        egl::{EGLContext, EGLDevice, EGLDisplay, context::ContextPriority},
+        egl::{EGLDevice, EGLDisplay},
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{
-            ImportDma,
-            gles::GlesRenderer,
-            multigpu::{GpuManager, MultiRenderer, gbm::GbmGlesBackend},
-        },
+        renderer::ImportDma,
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
@@ -48,6 +44,7 @@ use smithay::{
 use crate::{
     config::{BACKGROUND, SCREENS_LEFT_TO_RIGHT, SLOW_FRAME, STUCK_AFTER},
     frame::{Element, Scene},
+    gpus::{self, Gpus, Painter},
     retry::{Retry, Verdict},
     sleep::SleepWatch,
     state::Euphony,
@@ -56,13 +53,6 @@ use crate::{
 type Allocator = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
 type Manager = DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>;
-type Gpus = GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>;
-type Painter<'a> = MultiRenderer<
-    'a,
-    'a,
-    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
-    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
->;
 
 pub struct Hardware {
     pub dmabuf_state: DmabufState,
@@ -154,10 +144,7 @@ pub fn start() -> Result<(EventLoop<'static, Euphony>, Euphony), Box<dyn Error>>
     let main_path = primary_gpu(&seat)?.ok_or("no graphics card found")?;
     let main_node = DrmNode::from_path(main_path)?;
     let main_gpu = render_node(main_node);
-    let gpus = GpuManager::new(GbmGlesBackend::with_factory(|display| {
-        let context = EGLContext::new_with_priority(display, ContextPriority::High)?;
-        Ok(unsafe { GlesRenderer::new(context)? })
-    }))?;
+    let gpus = gpus::open()?;
     let sleep = SleepWatch::start(&handle)
         .inspect_err(|error| eprintln!("cannot watch for sleep: {error}"))
         .ok();
@@ -210,6 +197,8 @@ pub fn start() -> Result<(EventLoop<'static, Euphony>, Euphony), Box<dyn Error>>
         return Err("no screen could be used".into());
     }
     state.offer_gpu_buffers()?;
+    #[cfg(feature = "sabotage")]
+    crate::sabotage::prepare(&handle)?;
     Ok((event_loop, state))
 }
 
@@ -298,14 +287,15 @@ impl Euphony {
             path,
             OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
         )?;
-        let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+        let shared = DeviceFd::from(fd);
+        let fd = DrmDeviceFd::new(shared.clone());
         let (drm, events) = DrmDevice::new(fd.clone(), true)?;
         let gbm = GbmDevice::new(fd)?;
         let egl = unsafe { EGLDisplay::new(gbm.clone())? };
         let gpu = EGLDevice::device_for_display(&egl)?
             .try_get_render_node()?
             .unwrap_or_else(|| render_node(node));
-        hardware.gpus.as_mut().add_node(gpu, gbm.clone())?;
+        hardware.gpus.as_mut().add(gpu, GbmDevice::new(shared)?)?;
         let formats: FormatSet = hardware
             .gpus
             .single_renderer(&gpu)?
@@ -334,8 +324,12 @@ impl Euphony {
             retry: Retry::default(),
         });
         self.handle
-            .insert_source(events, move |event, _, state| match event {
-                DrmEvent::VBlank(crtc) => state.frame_shown(node, crtc),
+            .insert_source(events, move |event, _details, state| match event {
+                DrmEvent::VBlank(crtc) => {
+                    #[cfg(feature = "measure")]
+                    state.measure_frame(node, crtc, _details.take());
+                    state.frame_shown(node, crtc);
+                }
                 DrmEvent::Error(error) => eprintln!("{node}: {error}"),
             })?;
         self.look_for_screens(node);
@@ -354,7 +348,7 @@ impl Euphony {
             return;
         };
         let device = hardware.devices.remove(index);
-        hardware.gpus.as_mut().remove_node(&device.gpu);
+        hardware.gpus.as_mut().remove(&device.gpu);
         for screen in device.screens.into_values() {
             self.forget_screen(screen);
         }
@@ -513,6 +507,7 @@ impl Euphony {
         self.apply_layout(&layout);
         self.bring_windows_home();
         self.rescue_lost_windows();
+        self.fit_all_windows();
         self.redraw_all();
     }
 
@@ -591,6 +586,10 @@ impl Euphony {
         let output = screen.output.clone();
         let started = Instant::now();
         let painted = paint(gpus, device.gpu, screen, &scene);
+        #[cfg(feature = "measure")]
+        if matches!(painted, Ok(true)) {
+            crate::measure::prepared(&output, started.elapsed());
+        }
         if started.elapsed() > SLOW_FRAME {
             eprintln!(
                 "{}: a frame took {} ms to prepare",
@@ -662,6 +661,22 @@ impl Euphony {
             eprintln!("every screen failed, leaving so the login screen can return");
             self.failed = true;
             self.quit();
+        }
+    }
+
+    #[cfg(feature = "measure")]
+    fn measure_frame(
+        &self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        details: Option<smithay::backend::drm::DrmEventMetadata>,
+    ) {
+        let screen = self.hardware.as_ref().and_then(|hardware| {
+            let device = hardware.devices.iter().find(|device| device.node == node)?;
+            device.screens.get(&crtc)
+        });
+        if let Some(screen) = screen {
+            crate::measure::shown(self, &screen.output, details);
         }
     }
 
@@ -849,6 +864,8 @@ fn paint(
     screen: &mut Screen,
     scene: &Scene<'_>,
 ) -> Result<bool, Box<dyn Error>> {
+    #[cfg(feature = "sabotage")]
+    crate::sabotage::check(&screen.output.name())?;
     let mut painter = gpus.single_renderer(&gpu)?;
     let elements = scene.elements(&mut painter, &screen.output);
     let frame =

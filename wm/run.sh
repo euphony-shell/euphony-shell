@@ -1,7 +1,7 @@
 #!/bin/bash
 cd "$(dirname "$0")/.." || exit 1
 minutes=${1:-5}
-wm=$PWD/target/release/euphony-shell
+wm=$(realpath -m "${EUPHONY_WM:-target/release/euphony-shell}")
 log=$PWD/target/euphony-shell.log
 
 [[ $minutes =~ ^[1-9][0-9]*$ ]] || { echo "Usage: wm/run.sh [MINUTES]"; exit 1; }
