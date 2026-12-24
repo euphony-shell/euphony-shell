@@ -1,0 +1,21 @@
+[package]
+name = "euphony-shell"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies.smithay]
+git = "https://github.com/Smithay/smithay"
+rev = "907cdaa774f9"
+default-features = false
+features = [
+    "backend_drm",
+    "backend_egl",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "desktop",
+    "renderer_gl",
+    "renderer_multi",
+    "wayland_frontend",
+]

@@ -1,0 +1,246 @@
+use std::{
+    collections::HashSet,
+    fs, io,
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct App {
+    pub id: String,
+    pub name: String,
+    class: String,
+    command: Vec<String>,
+}
+
+impl App {
+    pub fn unknown(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            name: id.rsplit('.').next().unwrap_or(id).into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn matches(&self, app_id: &str) -> bool {
+        self.id.eq_ignore_ascii_case(app_id)
+            || (!self.class.is_empty() && self.class.eq_ignore_ascii_case(app_id))
+    }
+
+    pub fn launch(&self) -> io::Result<()> {
+        let Some((program, arguments)) = self.command.split_first() else {
+            return Err(io::Error::other(format!("{} has no command", self.name)));
+        };
+        let mut command = Command::new(program);
+        if let Some(home) = std::env::home_dir() {
+            command.current_dir(home);
+        }
+        command
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        Ok(())
+    }
+}
+
+pub fn installed() -> Vec<App> {
+    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+    for directory in directories() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path
+                .extension()
+                .is_none_or(|extension| extension != "desktop")
+            {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&path) {
+                apps.extend(parse(id, &content, &desktops));
+            }
+        }
+    }
+    apps.sort_by_cached_key(|app| app.name.to_lowercase());
+    apps
+}
+
+pub fn search(apps: &[App], query: &str, limit: usize) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, usize)> = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, app)| Some((rank(&app.name.to_lowercase(), &query)?, index)))
+        .collect();
+    ranked.sort();
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+fn rank(name: &str, query: &str) -> Option<u8> {
+    if name.starts_with(query) {
+        Some(0)
+    } else if name
+        .split([' ', '-', ':'])
+        .any(|word| word.starts_with(query))
+    {
+        Some(1)
+    } else if name.contains(query) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn directories() -> Vec<PathBuf> {
+    let home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::home_dir()?.join(".local/share")));
+    let shared = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    home.into_iter()
+        .chain(shared.split(':').map(PathBuf::from))
+        .map(|directory| directory.join("applications"))
+        .collect()
+}
+
+fn parse(id: &str, content: &str, desktops: &str) -> Option<App> {
+    let mut app = App {
+        id: id.into(),
+        ..App::default()
+    };
+    let entry = content
+        .lines()
+        .skip_while(|line| line.trim() != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['));
+    let listed = |value: &str| {
+        value
+            .split(';')
+            .any(|name| !name.is_empty() && desktops.split(':').any(|desktop| desktop == name))
+    };
+    for (key, value) in entry.filter_map(|line| line.split_once('=')) {
+        let value = value.trim();
+        match key.trim() {
+            "Type" if value != "Application" => return None,
+            "NoDisplay" | "Hidden" | "Terminal" if value == "true" => return None,
+            "OnlyShowIn" if !listed(value) => return None,
+            "NotShowIn" if listed(value) => return None,
+            "Name" => app.name = value.into(),
+            "StartupWMClass" => app.class = value.into(),
+            "Exec" => app.command = split_command(value),
+            _ => {}
+        }
+    }
+    (!app.name.is_empty() && !app.command.is_empty()).then_some(app)
+}
+
+fn split_command(value: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let (mut quoted, mut started) = (false, false);
+    let mut characters = value
+        .replace("\\\\", "\\")
+        .chars()
+        .collect::<Vec<_>>()
+        .into_iter();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            '\\' if quoted => current.extend(characters.next()),
+            '%' if !quoted => match characters.next() {
+                Some('%') => current.push('%'),
+                _ => continue,
+            },
+            character if character.is_whitespace() && !quoted => {
+                if started || !current.is_empty() {
+                    arguments.push(std::mem::take(&mut current));
+                }
+                started = false;
+            }
+            character => current.push(character),
+        }
+    }
+    if started || !current.is_empty() {
+        arguments.push(current);
+    }
+    arguments
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(name: &str) -> App {
+        App {
+            name: name.into(),
+            ..App::default()
+        }
+    }
+
+    #[test]
+    fn reads_only_the_main_section() {
+        let content = "[Desktop Entry]\nType=Application\nName=Firefox\nExec=firefox %u\nStartupWMClass=Navigator\n[Desktop Action new]\nName=New Window\nExec=other\n";
+        let app = parse("firefox", content, "COSMIC").unwrap();
+        assert_eq!(app.name, "Firefox");
+        assert_eq!(app.command, ["firefox"]);
+        assert!(app.matches("navigator") && app.matches("Firefox"));
+    }
+
+    #[test]
+    fn hides_entries_meant_for_elsewhere() {
+        let entry = |extra| format!("[Desktop Entry]\nName=A\nExec=a\n{extra}\n");
+        assert!(parse("a", &entry("NoDisplay=true"), "COSMIC").is_none());
+        assert!(parse("a", &entry("OnlyShowIn=GNOME;"), "COSMIC").is_none());
+        assert!(parse("a", &entry("NotShowIn=COSMIC;"), "COSMIC").is_none());
+        assert!(parse("a", &entry("OnlyShowIn=COSMIC;"), "COSMIC").is_some());
+    }
+
+    #[test]
+    fn splits_quoted_commands() {
+        assert_eq!(
+            split_command(r#"env A=1 "/opt/My App/run" --rate=50%% %F"#),
+            ["env", "A=1", "/opt/My App/run", "--rate=50%"]
+        );
+        assert_eq!(split_command(r#"sh -c """#), ["sh", "-c", ""]);
+    }
+
+    #[test]
+    fn launch_reports_missing_programs() {
+        let app = |command: &str| App {
+            command: split_command(command),
+            ..App::default()
+        };
+        assert!(app("true").launch().is_ok());
+        assert!(app("euphony-missing-program").launch().is_err());
+        assert!(App::unknown("org.example.Thing").launch().is_err());
+    }
+
+    #[test]
+    fn search_prefers_the_start_of_the_name() {
+        let apps = [named("Bitcoder"), named("Visual Code"), named("Codex")];
+        assert_eq!(search(&apps, " CODE", 6), [2, 1, 0]);
+        assert_eq!(search(&apps, "code", 1), [2]);
+        assert!(search(&apps, " ", 6).is_empty());
+    }
+}

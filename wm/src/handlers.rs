@@ -1,0 +1,289 @@
+use smithay::{
+    backend::{allocator::dmabuf::Dmabuf, renderer::utils::on_commit_buffer_handler},
+    desktop::{PopupKind, Window, find_popup_root_surface, get_popup_toplevel_coords},
+    input::{
+        Seat, SeatHandler, SeatState,
+        dnd::{DnDGrab, DndGrabHandler, GrabType, Source},
+        pointer::{CursorImageStatus, Focus},
+    },
+    output::Output,
+    reexports::{
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+        wayland_server::{
+            Client, Resource,
+            protocol::{wl_buffer::WlBuffer, wl_seat::WlSeat, wl_surface::WlSurface},
+        },
+    },
+    utils::Serial,
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, get_parent,
+            is_sync_subsurface, with_states,
+        },
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        output::OutputHandler,
+        pointer_constraints::PointerConstraintsHandler,
+        selection::{
+            SelectionHandler,
+            data_device::{
+                DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
+            },
+        },
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            XdgToplevelSurfaceData, decoration::XdgDecorationHandler,
+        },
+        shm::{ShmHandler, ShmState},
+    },
+};
+
+use crate::state::{Euphony, owns, visitor};
+
+impl CompositorHandler for Euphony {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &visitor(client).compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+        self.popups.commit(surface);
+        greet_popup(self, surface);
+        if is_sync_subsurface(surface) {
+            return;
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(popup) = self.popups.find_popup(&root)
+            && let Ok(owner) = find_popup_root_surface(&popup)
+        {
+            root = owner;
+        }
+        let Some(window) = self.window_of(&root) else {
+            self.redraw_all();
+            return;
+        };
+        window.on_commit();
+        if let Some(index) = self.arriving.iter().position(|other| other == &window) {
+            if greet_toplevel(&window) && !window.geometry().is_empty() {
+                self.arriving.remove(index);
+                self.place(window);
+            }
+            return;
+        }
+        let outputs: Vec<Output> = self.space.outputs_for_element(&window);
+        self.redraw(&outputs);
+    }
+}
+
+fn greet_toplevel(window: &Window) -> bool {
+    let Some(toplevel) = window.toplevel() else {
+        return false;
+    };
+    let greeted = with_states(toplevel.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .is_some_and(|data| data.lock().unwrap().initial_configure_sent)
+    });
+    if !greeted {
+        toplevel.send_configure();
+    }
+    greeted
+}
+
+fn greet_popup(state: &Euphony, surface: &WlSurface) {
+    if let Some(PopupKind::Xdg(popup)) = state.popups.find_popup(surface)
+        && !popup.is_initial_configure_sent()
+        && let Err(error) = popup.send_configure()
+    {
+        eprintln!("cannot open a popup: {error}");
+    }
+}
+
+impl XdgShellHandler for Euphony {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        self.arriving.push(Window::new_wayland_window(surface));
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let surface = surface.wl_surface();
+        self.arriving.retain(|window| !owns(window, surface));
+        self.homes.retain(|home| !owns(&home.window, surface));
+        if let Some(window) = self.window_of(surface) {
+            self.space.unmap_elem(&window);
+        }
+        let next = self.space.elements().next_back().cloned();
+        self.focus(next);
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.fit_popup(&surface, positioner);
+        if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface)) {
+            eprintln!("cannot follow a popup: {error}");
+        }
+    }
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        self.fit_popup(&surface, positioner);
+        surface.send_repositioned(token);
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+}
+
+impl Euphony {
+    fn fit_popup(&self, popup: &PopupSurface, positioner: PositionerState) {
+        let kind = PopupKind::Xdg(popup.clone());
+        let room = find_popup_root_surface(&kind)
+            .ok()
+            .and_then(|root| self.window_of(&root))
+            .and_then(|window| {
+                let place = self.space.element_geometry(&window)?;
+                let output = self.space.outputs_for_element(&window).into_iter().next()?;
+                let mut room = self.space.output_geometry(&output)?;
+                room.loc -= get_popup_toplevel_coords(&kind) + place.loc;
+                Some(room)
+            });
+        popup.with_pending_state(|state| {
+            state.geometry = match room {
+                Some(room) => positioner.get_unconstrained_geometry(room),
+                None => positioner.get_geometry(),
+            };
+            state.positioner = positioner;
+        });
+    }
+}
+
+impl XdgDecorationHandler for Euphony {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        without_title_bar(&toplevel);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: Mode) {
+        without_title_bar(&toplevel);
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        without_title_bar(&toplevel);
+    }
+
+    fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
+}
+
+fn without_title_bar(toplevel: &ToplevelSurface) {
+    toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_pending_configure();
+    }
+}
+
+impl SeatHandler for Euphony {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor = image;
+        self.redraw_all();
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused.and_then(|surface| self.display.get_client(surface.id()).ok());
+        set_data_device_focus(&self.display, seat, client);
+    }
+}
+
+impl DmabufHandler for Euphony {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self
+            .hardware
+            .as_mut()
+            .expect("the dmabuf global only exists with hardware")
+            .dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        buffer: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        let usable = self
+            .hardware
+            .as_mut()
+            .is_some_and(|hardware| hardware.accepts(&buffer));
+        if !usable {
+            notifier.failed();
+        } else if let Err(error) = notifier.successful::<Self>() {
+            eprintln!("cannot accept a GPU buffer: {error}");
+        }
+    }
+}
+
+impl DataDeviceHandler for Euphony {
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
+    }
+}
+
+impl WaylandDndGrabHandler for Euphony {
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        _icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        kind: GrabType,
+    ) {
+        let start = seat
+            .get_pointer()
+            .filter(|_| matches!(kind, GrabType::Pointer))
+            .and_then(|pointer| Some((pointer.grab_start_data()?, pointer)));
+        let Some((start, pointer)) = start else {
+            source.cancel();
+            return;
+        };
+        let grab = DnDGrab::new_pointer(&self.display, start, source, seat);
+        pointer.set_grab(self, grab, serial, Focus::Keep);
+    }
+}
+
+impl SelectionHandler for Euphony {
+    type SelectionUserData = ();
+}
+
+impl ShmHandler for Euphony {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl BufferHandler for Euphony {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl DndGrabHandler for Euphony {}
+impl PointerConstraintsHandler for Euphony {}
+impl OutputHandler for Euphony {}
+
+smithay::delegate_dispatch2!(Euphony);
