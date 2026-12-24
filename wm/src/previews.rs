@@ -90,6 +90,7 @@ impl Euphony {
     pub fn rename_window(&mut self, window: &Window) {
         if listed(window).is_some() {
             self.list_window(window);
+            self.refresh_titles();
         }
     }
 
@@ -101,6 +102,10 @@ impl Euphony {
 
     pub fn title_of(&self, window: &Window) -> String {
         names(window).0
+    }
+
+    pub fn app_id_of(&self, window: &Window) -> String {
+        names(window).1
     }
 
     pub fn name_of(&self, window: &Window) -> Option<String> {

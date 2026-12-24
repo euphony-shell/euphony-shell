@@ -49,6 +49,10 @@ struct DragGrab {
 }
 
 impl Edges {
+    pub fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+
     pub fn from_client(edge: ResizeEdge) -> Self {
         let (x, y) = match edge {
             ResizeEdge::Top => (0, -1),

@@ -2,39 +2,64 @@ use std::sync::Mutex;
 
 use smithay::{
     backend::renderer::{
-        ImportAll, ImportMem, Renderer, Texture,
+        Color32F, ImportAll, ImportMem, Texture,
         element::{
-            AsRenderElements, Kind,
+            AsRenderElements, Id, Kind,
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             solid::SolidColorRenderElement,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
             texture::TextureRenderElement,
             utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
         },
+        gles::GlesTexProgram,
+        utils::CommitCounter,
     },
-    desktop::{Space, Window, layer_map_for_output},
+    desktop::{PopupManager, Space, Window, layer_map_for_output},
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     output::Output,
-    utils::{IsAlive, Logical, Point, Rectangle, Scale},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::{compositor::with_states, shell::wlr_layer::Layer},
 };
 
+use euphony_ui::{
+    controls::BUTTONS_WIDTH,
+    theme::{light, theme},
+};
+
 use crate::{
+    config::{LABEL_WIDTH, LINE_ACTIVE, LINE_IDLE, LINE_WIDTH, TITLE_HEIGHT},
+    corners::{Corners, Round, Rounded},
     desks::{Desks, Parked},
+    doors::{Doors, Ghost, grown},
+    looks::Looks,
     motion::Motions,
     panels::{ABOVE, BELOW},
     snap::Preview,
     sprites::{Gallery, Picture},
     stars::{Spot, Stars},
+    switcher::Parallax,
+    titles::{Title, Titles, title_place},
 };
 
+type MovingSurface<R> = RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>;
+
 smithay::backend::renderer::element::render_elements! {
-    pub Element<R> where R: ImportAll + ImportMem;
+    pub Element<R> where R: ImportAll + ImportMem + Corners;
     Surface=WaylandSurfaceRenderElement<R>,
-    Moving=RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>,
+    Moving=MovingSurface<R>,
+    Framed=Rounded<WaylandSurfaceRenderElement<R>>,
+    FramedMoving=Rounded<MovingSurface<R>>,
+    FramedStrip=Rounded<MemoryRenderBufferRenderElement<R>>,
+    FramedPicture=Rounded<TextureRenderElement<R::TextureId>>,
     Arrow=MemoryRenderBufferRenderElement<R>,
     Tint=SolidColorRenderElement,
     Effect=TextureRenderElement<R::TextureId>,
+}
+
+pub fn backdrop() -> [f32; 4] {
+    let [r, g, b] = light(theme().backdrop);
+    [r, g, b, 1.0]
 }
 
 pub struct Scene<'a> {
@@ -47,12 +72,17 @@ pub struct Scene<'a> {
     pub preview: Option<&'a Preview>,
     pub stars: &'a Stars,
     pub gallery: &'a Gallery,
+    pub looks: &'a Looks,
+    pub doors: &'a Doors,
+    pub titles: &'a Titles,
+    pub parallax: Option<&'a Parallax>,
+    pub shade: &'a Id,
 }
 
 impl Scene<'_> {
     pub fn elements<R>(&self, renderer: &mut R, output: &Output) -> Vec<Element<R>>
     where
-        R: Renderer + ImportAll + ImportMem,
+        R: Corners + ImportAll + ImportMem,
         R::TextureId: Texture + Clone + Send + 'static,
     {
         let Some(area) = self.space.output_geometry(output) else {
@@ -69,6 +99,7 @@ impl Scene<'_> {
             );
         }
         self.gallery.hang(renderer);
+        let corners = renderer.corners();
         let desk = self.desks.on(output);
         let layers = desk.map(|desk| desk.layers()).unwrap_or_default();
         let carried = desk.and_then(|desk| desk.carried());
@@ -83,9 +114,15 @@ impl Scene<'_> {
             renderer,
             elements,
             effects: 0,
+            gallery: self.gallery,
+            corners,
         };
         view.push_panels(output, ABOVE);
         self.push_stars(&mut view, output);
+        self.push_parallax(&mut view, output);
+        for ghost in self.doors.ghosts.iter().rev() {
+            view.push_ghost(ghost);
+        }
         let mut windows = self.space.elements().rev().peekable();
         if let Some(carried) = carried {
             self.push_mapped(&mut view, carried, 0.0);
@@ -109,7 +146,7 @@ impl Scene<'_> {
                 let place = Rectangle::new(area.loc + *offset, window.geometry().size);
                 let mut rect = place.to_f64();
                 rect.loc.y += layer.shift * height;
-                view.push(window, place, Some(rect), 1.0);
+                view.push_framed(self.titles.of(window), window, place, Some(rect), 1.0);
             }
         }
         view.push_panels(output, BELOW);
@@ -134,10 +171,11 @@ impl Scene<'_> {
 
     fn push_mapped<R>(&self, view: &mut View<'_, R>, window: &Window, shift: f64)
     where
-        R: Renderer + ImportAll + ImportMem,
+        R: Corners + ImportAll + ImportMem,
         R::TextureId: Texture + Clone + Send + 'static,
     {
-        if self.stars.flying(window) {
+        let carded = |parallax: &Parallax| parallax.holds(window);
+        if self.stars.flying(window) || self.parallax.is_some_and(carded) {
             return;
         }
         let Some(place) = self.space.element_geometry(window) else {
@@ -154,16 +192,62 @@ impl Scene<'_> {
             None => self
                 .space
                 .element_bbox(window)
-                .is_some_and(|bbox| bbox.overlaps(view.area)),
+                .is_some_and(|bbox| bbox.merge(title_place(place)).overlaps(view.area)),
         };
         if visible {
-            view.push(window, place, shown, 1.0);
+            let title = self.titles.of(window);
+            let presence = self.doors.presence(window);
+            let shown = match presence {
+                Some(presence) => {
+                    let above = title.map_or(0.0, |title| f64::from(title.alpha()));
+                    let content = shown.unwrap_or_else(|| place.to_f64());
+                    Some(grown(content, above, presence))
+                }
+                None => shown,
+            };
+            let alpha = presence.unwrap_or(1.0) as f32;
+            view.push_framed(title, window, place, shown, alpha);
+            self.looks.remember(&*view.renderer, window, place);
         }
+    }
+
+    fn push_parallax<R>(&self, view: &mut View<'_, R>, output: &Output)
+    where
+        R: Corners + ImportAll + ImportMem,
+        R::TextureId: Texture + Clone + Send + 'static,
+    {
+        let Some(parallax) = self.parallax.filter(|parallax| parallax.dim() > 0.0) else {
+            return;
+        };
+        let home = |window: &Window| {
+            let place = self.space.element_geometry(window)?;
+            Some(self.motions.rect(window).unwrap_or_else(|| place.to_f64()))
+        };
+        for card in parallax.cards(home) {
+            let here = parallax.output == *output || home(&card.window).is_some();
+            if here && card.rect.overlaps(view.area.to_f64()) && !self.stars.flying(&card.window) {
+                let corner = home(&card.window).unwrap_or(card.rect).loc.to_i32_round();
+                let place = Rectangle::new(corner, card.window.geometry().size);
+                let title = self.titles.of(&card.window);
+                view.push_framed(title, &card.window, place, Some(card.rect), card.alpha);
+            }
+        }
+        let shade = Rectangle::from_size(view.area.size.to_physical_precise_round(view.scale));
+        view.elements.push(
+            SolidColorRenderElement::new(
+                self.shade.clone(),
+                shade,
+                CommitCounter::default(),
+                Color32F::from([0.0, 0.0, 0.0, 1.0]) * parallax.dim(),
+                Kind::Unspecified,
+            )
+            .into(),
+        );
     }
 
     fn push_stars<R>(&self, view: &mut View<'_, R>, output: &Output)
     where
-        R: Renderer + ImportAll + ImportMem,
+        R: Corners + ImportAll + ImportMem,
         R::TextureId: Texture + Clone + Send + 'static,
     {
         for flight in self
@@ -173,10 +257,10 @@ impl Scene<'_> {
             .filter(|flight| flight.is_on(output))
         {
             if let Some(star) = flight.star() {
-                view.push_spot(self.gallery, Picture::Star, &star);
+                view.push_spot(Picture::Star, &star);
             }
             for spark in flight.trail() {
-                view.push_spot(self.gallery, Picture::Spark, &spark);
+                view.push_spot(Picture::Spark, &spark);
             }
         }
         for wave in self
@@ -187,7 +271,7 @@ impl Scene<'_> {
             .filter(|wave| wave.is_on(output))
         {
             for ring in wave.rings() {
-                view.push_spot(self.gallery, Picture::Bubble, &ring);
+                view.push_spot(Picture::Bubble, &ring);
             }
         }
         for flight in self
@@ -197,14 +281,15 @@ impl Scene<'_> {
             .filter(|flight| flight.is_on(output))
         {
             if let Some((rect, alpha)) = flight.body() {
-                view.push(&flight.window, flight.place, Some(rect), alpha);
+                let title = self.titles.of(&flight.window);
+                view.push_framed(title, &flight.window, flight.place, Some(rect), alpha);
             }
         }
     }
 
     fn push_preview<R>(&self, view: &mut View<'_, R>)
     where
-        R: Renderer + ImportAll + ImportMem,
+        R: Corners + ImportAll + ImportMem,
         R::TextureId: Texture + Clone + Send + 'static,
     {
         let Some(preview) = self.preview else {
@@ -233,7 +318,7 @@ impl Scene<'_> {
         scale: Scale<f64>,
         elements: &mut Vec<Element<R>>,
     ) where
-        R: Renderer + ImportAll + ImportMem,
+        R: Corners + ImportAll + ImportMem,
         R::TextureId: Texture + Clone + Send + 'static,
     {
         match self.cursor {
@@ -274,39 +359,40 @@ impl Scene<'_> {
     }
 }
 
-struct View<'a, R: Renderer + ImportAll + ImportMem> {
+struct View<'a, R: Corners + ImportAll + ImportMem> {
     area: Rectangle<i32, Logical>,
     scale: Scale<f64>,
     renderer: &'a mut R,
     elements: Vec<Element<R>>,
     effects: usize,
+    gallery: &'a Gallery,
+    corners: Option<GlesTexProgram>,
 }
 
 impl<R> View<'_, R>
 where
-    R: Renderer + ImportAll + ImportMem,
+    R: Corners + ImportAll + ImportMem,
     R::TextureId: Texture + Clone + Send + 'static,
 {
-    fn push_spot(&mut self, gallery: &Gallery, picture: Picture, spot: &Spot) {
+    fn push_spot(&mut self, picture: Picture, spot: &Spot) {
         let half = Point::from((spot.size / 2.0, spot.size / 2.0));
         let rect = Rectangle::new(spot.center - half, (spot.size, spot.size).into());
-        self.push_picture(gallery, picture, rect, spot.alpha);
+        self.push_picture(picture, rect, spot.alpha);
     }
 
-    fn push_picture(
-        &mut self,
-        gallery: &Gallery,
-        picture: Picture,
-        rect: Rectangle<f64, Logical>,
-        alpha: f32,
-    ) {
+    fn push_picture(&mut self, picture: Picture, rect: Rectangle<f64, Logical>, alpha: f32) {
         if !rect.overlaps(self.area.to_f64()) {
             return;
         }
         let corner = (rect.loc - self.area.loc.to_f64()).to_physical(self.scale);
         let size = rect.size.to_i32_round();
-        let shown = gallery.show(&*self.renderer, picture, self.effects, corner, size, alpha);
+        let Some(id) = self.gallery.effect_id(self.effects) else {
+            return;
+        };
         self.effects += 1;
+        let shown = self
+            .gallery
+            .show(&*self.renderer, picture, id, corner, size, alpha);
         self.elements.extend(shown.map(Element::Effect));
     }
 
@@ -328,42 +414,269 @@ where
         }
     }
 
-    fn push(
+    fn physical(&self, at: Point<f64, Logical>) -> Point<i32, Physical> {
+        (at - self.area.loc.to_f64())
+            .to_physical(self.scale)
+            .to_i32_round()
+    }
+
+    fn round(
+        &self,
+        title: Option<&Title>,
+        place: Rectangle<i32, Logical>,
+        content: Rectangle<f64, Logical>,
+    ) -> Option<Round> {
+        let shape = Shape::new(title?, place, content);
+        let corner = self.physical(shape.frame.loc);
+        let far = self.physical(shape.frame.loc + shape.frame.size.to_point());
+        Some(Round {
+            program: self.corners.clone()?,
+            clip: Rectangle::new(corner, (far - corner).to_size()).to_f64(),
+            radius: shape.radius * self.scale.x,
+            line: 0.0,
+        })
+    }
+
+    fn push_framed(
         &mut self,
+        title: Option<&Title>,
         window: &Window,
         place: Rectangle<i32, Logical>,
         shown: Option<Rectangle<f64, Logical>>,
         alpha: f32,
     ) {
+        let content = shown.unwrap_or_else(|| place.to_f64());
+        let round = self.round(title, place, content);
+        let surface = window.toplevel().map(|toplevel| toplevel.wl_surface());
+        for (popup, offset) in surface
+            .into_iter()
+            .flat_map(PopupManager::popups_for_surface)
+        {
+            let corner = offset - popup.geometry().loc;
+            self.push_tree(popup.wl_surface(), corner, place, shown, alpha, None);
+        }
+        if let Some(title) = title {
+            self.push_title(title, place, content, alpha, round.as_ref());
+        }
+        if let Some(surface) = surface {
+            let corner = Point::default() - window.geometry().loc;
+            self.push_tree(surface, corner, place, shown, alpha, round.as_ref());
+        }
+        self.push_line(title, alpha, round);
+    }
+
+    fn push_ghost(&mut self, ghost: &Ghost) {
+        let presence = ghost.presence();
+        let title = ghost.title.as_ref();
+        let above = title.map_or(0.0, |title| f64::from(title.alpha()));
+        let content = grown(ghost.place.to_f64(), above, presence);
+        if !content.overlaps(self.area.to_f64()) {
+            return;
+        }
+        let round = self.round(title, ghost.place, content);
+        let alpha = presence as f32;
+        if let Some(title) = title {
+            self.push_title(title, ghost.place, content, alpha, round.as_ref());
+        }
+        let corner = content.loc - self.area.loc.to_f64();
+        let stretch = stretch(ghost.place, content);
+        for look in &ghost.looks {
+            for piece in look.elements(&*self.renderer, corner, stretch, self.scale, alpha) {
+                self.elements.push(match &round {
+                    Some(round) => Element::FramedPicture(Rounded::new(piece, round)),
+                    None => Element::Effect(piece),
+                });
+            }
+        }
+        self.push_line(title, alpha, round);
+    }
+
+    fn push_line(&mut self, title: Option<&Title>, alpha: f32, round: Option<Round>) {
+        let (Some(title), Some(mut round)) = (title, round) else {
+            return;
+        };
+        let strength = if title.is_active() {
+            LINE_ACTIVE
+        } else {
+            LINE_IDLE
+        };
+        round.line = LINE_WIDTH * self.scale.x;
+        round.radius += round.line;
+        round.clip.loc -= Point::from((round.line, round.line));
+        round.clip.size += Size::from((round.line * 2.0, round.line * 2.0));
+        let alpha = alpha * title.alpha() * strength;
+        self.push_plain(Picture::Line, title.line.clone(), alpha, &round, round.clip);
+    }
+
+    fn push_plain(
+        &mut self,
+        picture: Picture,
+        id: Id,
+        alpha: f32,
+        round: &Round,
+        place: Rectangle<f64, Physical>,
+    ) {
+        let size = place.size.to_logical(self.scale).to_i32_round();
+        let shown = self
+            .gallery
+            .show(&*self.renderer, picture, id, place.loc, size, alpha);
+        self.elements
+            .extend(shown.map(|shown| Element::FramedPicture(Rounded::new(shown, round))));
+    }
+
+    fn push_title(
+        &mut self,
+        title: &Title,
+        place: Rectangle<i32, Logical>,
+        content: Rectangle<f64, Logical>,
+        alpha: f32,
+        round: Option<&Round>,
+    ) {
+        let alpha = alpha * title.alpha();
+        let Shape { bar, across, .. } = Shape::new(title, place, content);
+        let buttons = f64::from(BUTTONS_WIDTH).min(f64::from(place.size.w));
+        let label = (f64::from(place.size.w) - buttons).min(f64::from(LABEL_WIDTH));
+        let from = f64::from(BUTTONS_WIDTH) - buttons;
+        let right = bar.loc.x + bar.size.w - buttons * across;
+        let look = (bar, across, alpha, round);
+        self.push_strip(&title.buttons, (from, buttons), right, look);
+        if label > 0.0 {
+            self.push_strip(&title.label, (0.0, label), bar.loc.x, look);
+        }
+        let corner = self.physical(bar.loc);
+        let far = self.physical(bar.loc + bar.size.to_point());
+        let rect = Rectangle::new(corner, (far - corner).to_size());
+        let (picture, color) = if title.is_active() {
+            (Picture::TitleActive, theme().title_active)
+        } else {
+            (Picture::TitleIdle, theme().title_idle)
+        };
+        match round {
+            Some(round) => {
+                self.push_plain(picture, title.back.clone(), alpha, round, rect.to_f64());
+            }
+            None => {
+                let [r, g, b] = light(color);
+                let back = SolidColorRenderElement::new(
+                    title.back.clone(),
+                    rect,
+                    CommitCounter::default(),
+                    Color32F::from([r, g, b, 1.0]) * alpha,
+                    Kind::Unspecified,
+                );
+                self.elements.push(back.into());
+            }
+        }
+    }
+
+    fn push_strip(
+        &mut self,
+        strip: &MemoryRenderBuffer,
+        (from, width): (f64, f64),
+        x: f64,
+        (bar, across, alpha, round): StripLook,
+    ) {
+        let corner = Point::from((x, bar.loc.y)) - self.area.loc.to_f64();
+        let size = Size::<f64, Logical>::from((width * across, bar.size.h)).to_i32_round::<i32>();
+        if size.w < 1 || size.h < 1 {
+            return;
+        }
+        let height = f64::from(TITLE_HEIGHT);
+        let strip = MemoryRenderBufferRenderElement::from_buffer(
+            self.renderer,
+            corner
+                .to_physical(self.scale)
+                .to_i32_round::<i32>()
+                .to_f64(),
+            strip,
+            Some(alpha),
+            Some(Rectangle::new((from, 0.0).into(), (width, height).into())),
+            Some(size),
+            Kind::Unspecified,
+        );
+        match strip {
+            Ok(strip) => self.elements.push(match round {
+                Some(round) => Element::FramedStrip(Rounded::new(strip, round)),
+                None => strip.into(),
+            }),
+            Err(error) => eprintln!("cannot draw a title: {error}"),
+        }
+    }
+
+    fn push_tree(
+        &mut self,
+        surface: &WlSurface,
+        offset: Point<i32, Logical>,
+        place: Rectangle<i32, Logical>,
+        shown: Option<Rectangle<f64, Logical>>,
+        alpha: f32,
+        round: Option<&Round>,
+    ) {
         let scale = self.scale;
         let corner = (place.loc - self.area.loc).to_physical_precise_round(scale);
-        let shadow = window.geometry().loc.to_physical_precise_round(scale);
-        let surfaces = AsRenderElements::<R>::render_elements::<WaylandSurfaceRenderElement<R>>(
-            window,
+        let surfaces = render_elements_from_surface_tree::<R, WaylandSurfaceRenderElement<R>>(
             self.renderer,
-            corner - shadow,
+            surface,
+            corner + offset.to_physical_precise_round(scale),
             scale,
             alpha,
+            Kind::Unspecified,
         );
         let Some(rect) = shown else {
             self.elements
-                .extend(surfaces.into_iter().map(Element::from));
+                .extend(surfaces.into_iter().map(|surface| match round {
+                    Some(round) => Element::Framed(Rounded::new(surface, round)),
+                    None => surface.into(),
+                }));
             return;
         };
-        let stretch = Scale {
-            x: rect.size.w / f64::from(place.size.w.max(1)),
-            y: rect.size.h / f64::from(place.size.h.max(1)),
-        };
+        let stretch = stretch(place, rect);
         let shift = (rect.loc - place.loc.to_f64())
             .to_physical(scale)
             .to_i32_round();
         self.elements.extend(surfaces.into_iter().map(|surface| {
             let stretched = RescaleRenderElement::from_element(surface, corner, stretch);
-            Element::from(RelocateRenderElement::from_element(
-                stretched,
-                shift,
-                Relocate::Relative,
-            ))
+            let moved = RelocateRenderElement::from_element(stretched, shift, Relocate::Relative);
+            match round {
+                Some(round) => Element::FramedMoving(Rounded::new(moved, round)),
+                None => moved.into(),
+            }
         }));
+    }
+}
+
+type StripLook<'a> = (Rectangle<f64, Logical>, f64, f32, Option<&'a Round>);
+
+struct Shape {
+    bar: Rectangle<f64, Logical>,
+    frame: Rectangle<f64, Logical>,
+    across: f64,
+    radius: f64,
+}
+
+impl Shape {
+    fn new(
+        title: &Title,
+        place: Rectangle<i32, Logical>,
+        content: Rectangle<f64, Logical>,
+    ) -> Self {
+        let stretch = stretch(place, content);
+        let height = f64::from(TITLE_HEIGHT) * stretch.y;
+        let corner = content.loc - Point::from((0.0, height));
+        Self {
+            bar: Rectangle::new(corner, (content.size.w, height).into()),
+            frame: Rectangle::new(corner, (content.size.w, content.size.h + height).into()),
+            across: stretch.x,
+            radius: f64::from(theme().corners)
+                * f64::from(title.alpha())
+                * stretch.x.min(stretch.y).min(1.0),
+        }
+    }
+}
+
+fn stretch(place: Rectangle<i32, Logical>, shown: Rectangle<f64, Logical>) -> Scale<f64> {
+    Scale {
+        x: shown.size.w / f64::from(place.size.w.max(1)),
+        y: shown.size.h / f64::from(place.size.h.max(1)),
     }
 }

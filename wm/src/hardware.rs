@@ -42,8 +42,8 @@ use smithay::{
 };
 
 use crate::{
-    config::{BACKGROUND, POINTER_SPEED, SCREENS_LEFT_TO_RIGHT, SLOW_FRAME, STUCK_AFTER},
-    frame::{Element, Scene},
+    config::{POINTER_SPEED, SCREENS_LEFT_TO_RIGHT, SLOW_FRAME, STUCK_AFTER},
+    frame::{Element, Scene, backdrop},
     gpus::{self, Gpus, Painter},
     retry::{Retry, Verdict},
     sleep::SleepWatch,
@@ -610,6 +610,11 @@ impl Euphony {
             preview: self.preview.as_ref(),
             stars: &self.stars,
             gallery: &self.gallery,
+            looks: &self.looks,
+            doors: &self.doors,
+            titles: &self.titles,
+            parallax: self.parallax.as_ref(),
+            shade: &self.shade,
         };
         let output = screen.output.clone();
         let started = Instant::now();
@@ -902,7 +907,7 @@ fn paint(
     let frame =
         screen
             .drm
-            .render_frame(&mut painter, &elements, BACKGROUND, FrameFlags::DEFAULT)?;
+            .render_frame(&mut painter, &elements, backdrop(), FrameFlags::DEFAULT)?;
     if frame.needs_sync()
         && let PrimaryPlaneElement::Swapchain(element) = &frame.primary_element
     {

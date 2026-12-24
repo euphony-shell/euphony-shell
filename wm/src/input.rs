@@ -42,6 +42,7 @@ pub enum Shortcut {
     CarryToDesk(Goal),
     Cycle(i32),
     Launcher,
+    StopCycling,
 }
 
 pub fn shortcut(modifiers: &ModifiersState, key: Keysym, plain: Keysym) -> Option<Shortcut> {
@@ -146,6 +147,7 @@ impl Euphony {
             return;
         };
         let commanded = self.commanding_panel().is_some();
+        let cycling = self.cycling();
         let action = keyboard.input(
             self,
             code,
@@ -168,6 +170,10 @@ impl Euphony {
                     };
                 }
                 state.super_alone = is_super;
+                if cycling && plain == Keysym::Escape {
+                    state.held_shortcuts.push(code);
+                    return FilterResult::Intercept(Some(Shortcut::StopCycling));
+                }
                 let allowed = |action: &Shortcut| {
                     !commanded
                         || matches!(
@@ -211,6 +217,7 @@ impl Euphony {
             Shortcut::CarryToDesk(goal) => self.carry_to_desk(goal),
             Shortcut::Cycle(step) => self.cycle_windows(step),
             Shortcut::Launcher => self.open_launcher(),
+            Shortcut::StopCycling => self.cancel_cycling(),
             Shortcut::CloseWindow => {
                 if let Some(toplevel) = self.active_window().as_ref().and_then(Window::toplevel) {
                     toplevel.send_close();
@@ -235,6 +242,9 @@ impl Euphony {
             self.active_screen = entered;
         }
         let under = self.surface_under(location);
+        if !pointer.is_grabbed() {
+            self.point_at_titles(location, self.panel_under(location, ABOVE).is_some());
+        }
         if !pointer.is_grabbed() {
             let owner = |surface: &WlSurface| surface.client().map(|client| client.id());
             let next = under.as_ref().and_then(|(surface, _)| owner(surface));
@@ -261,21 +271,27 @@ impl Euphony {
         };
         self.super_alone = false;
         let at = pointer.current_location();
+        if self.cycling() {
+            if state == ButtonState::Pressed {
+                self.choose_card(at);
+            }
+            return;
+        }
+        if state == ButtonState::Released && button == LEFT_BUTTON {
+            self.release_frame(at);
+        }
         if state == ButtonState::Pressed
             && !pointer.is_grabbed()
             && self.panel_under(at, ABOVE).is_none()
         {
-            let window = self
-                .space
-                .element_under(at)
-                .map(|(window, _)| window.clone());
+            let (window, hit) = self.window_under(at).unzip();
             self.active_screen = self.output_under_pointer();
             self.focus(window.clone());
             let held = self
                 .seat
                 .get_keyboard()
                 .is_some_and(|keyboard| keyboard.modifier_state().logo);
-            if held && let Some(window) = window {
+            if held && let Some(window) = window.clone() {
                 let drag = match (button, self.space.element_geometry(&window)) {
                     (LEFT_BUTTON, _) => Some(Drag::Move),
                     (RIGHT_BUTTON, Some(rect)) => Some(Drag::Resize(Edges::nearest(rect, at))),
@@ -284,6 +300,10 @@ impl Euphony {
                 if let Some(drag) = drag {
                     self.drag(&window, drag, button);
                 }
+            } else if button == LEFT_BUTTON
+                && let (Some(window), Some(hit)) = (window, hit)
+            {
+                self.press_frame(&window, &hit, button, self.clock.now().into());
             }
         }
         pointer.button(

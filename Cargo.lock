@@ -294,6 +294,7 @@ dependencies = [
 name = "euphony-shell"
 version = "0.1.0"
 dependencies = [
+ "euphony-ui",
  "smithay",
 ]
 

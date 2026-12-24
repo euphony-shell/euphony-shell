@@ -1,12 +1,18 @@
-use std::error::Error;
+use std::{error::Error, sync::mpsc};
 
 use euphony_ui::{
     clock::{LocalTime, until_next_minute},
-    config::{COLLAPSED, DOTS_VISIBLE, LEAVE_DELAY, SURFACE_HEIGHT, SWELL_PUSH},
-    notch::{self, BUTTONS, Button, Look},
+    config::{
+        COLLAPSED, DESKS_VISIBLE, DIMMEST, DOTS_VISIBLE, LEAVE_DELAY, SURFACE_HEIGHT, SWELL_PUSH,
+    },
+    controls::{self, BUTTONS, Button},
+    knobs::{self, Dial, KNOBS, Knob},
+    notch::{self, Look},
     remote::{Mode, News, Remote, Status},
     spring::{FrameClock, Spring},
     text::Text,
+    theme::{self, Theme},
+    vitals::{self, Order, Vitals},
 };
 use smithay_client_toolkit::{
     compositor::{CompositorState, FrameCallbackData, Region},
@@ -14,6 +20,7 @@ use smithay_client_toolkit::{
     reexports::{
         calloop::{
             EventLoop, Interest, LoopHandle, Mode as Trigger, PostAction, RegistrationToken,
+            channel,
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
@@ -58,6 +65,13 @@ struct Bar {
     hover: [Spring; 3],
     swell: Spring,
     stars: Spring,
+    choosing: Spring,
+    controls: Spring,
+    desk: Spring,
+    desks: Spring,
+    known: Spring,
+    dials: [Spring; 4],
+    dye: Spring,
     is_open: bool,
     leaving: Option<RegistrationToken>,
     frame_pending: bool,
@@ -80,15 +94,30 @@ struct App {
     bars: Vec<Bar>,
     statuses: Vec<Status>,
     guided: bool,
+    themes: (Theme, Theme),
+    summary: String,
+    vitals: Vitals,
+    orders: mpsc::Sender<Order>,
+    dragging: Option<(usize, Knob)>,
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
+    let first_theme = theme::load();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<App> = events.handle();
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
     WaylandSource::new(connection, events).insert(event_loop.handle())?;
 
+    let (new_vitals, vitals) = channel::channel::<Vitals>();
+    event_loop
+        .handle()
+        .insert_source(vitals, |event, _, app: &mut App| {
+            if let channel::Event::Msg(vitals) = event {
+                app.learn_vitals(vitals);
+            }
+        })
+        .map_err(|error| error.to_string())?;
     let mut app = App {
         registry: RegistryState::new(&globals),
         seats: SeatState::new(&globals, &queue),
@@ -105,6 +134,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         bars: Vec::new(),
         statuses: Vec::new(),
         guided: false,
+        themes: (first_theme, first_theme),
+        summary: String::new(),
+        vitals: Vitals::default(),
+        orders: vitals::serve(move |vitals| {
+            let _ = new_vitals.send(vitals);
+        }),
+        dragging: None,
     };
     app.follow_the_shell(&event_loop.handle())?;
 
@@ -129,10 +165,23 @@ impl Bar {
     }
 
     fn settled(&self) -> bool {
-        [&self.open, &self.wide, &self.away, &self.swell, &self.stars]
-            .into_iter()
-            .chain(&self.hover)
-            .all(Spring::settled)
+        [
+            &self.open,
+            &self.wide,
+            &self.away,
+            &self.swell,
+            &self.stars,
+            &self.choosing,
+            &self.controls,
+            &self.desk,
+            &self.desks,
+            &self.known,
+            &self.dye,
+        ]
+        .into_iter()
+        .chain(&self.hover)
+        .chain(&self.dials)
+        .all(Spring::settled)
     }
 
     fn step(&mut self, elapsed: f32) {
@@ -142,9 +191,16 @@ impl Bar {
             &mut self.away,
             &mut self.swell,
             &mut self.stars,
+            &mut self.choosing,
+            &mut self.controls,
+            &mut self.desk,
+            &mut self.desks,
+            &mut self.known,
+            &mut self.dye,
         ]
         .into_iter()
         .chain(&mut self.hover)
+        .chain(&mut self.dials)
         {
             spring.step(elapsed);
         }
@@ -158,6 +214,14 @@ impl Bar {
         self.open.set_target(f32::from(self.is_open));
         self.wide.set_target(f32::from(mode == Mode::Filled));
         self.away.set_target(f32::from(mode == Mode::Covered));
+        self.choosing.set_target(f32::from(mode == Mode::Choosing));
+        if mode == Mode::Filled {
+            self.controls.set_target(f32::from(self.status.controls));
+        }
+        let last = DESKS_VISIBLE - 1;
+        self.desk.set_target(self.status.desk.min(last) as f32);
+        self.desks
+            .set_target(self.status.desks.min(DESKS_VISIBLE) as f32);
         let stars = self.status.stars.min(DOTS_VISIBLE);
         self.stars.set_target(stars as f32);
     }
@@ -169,8 +233,10 @@ impl Bar {
     }
 
     fn button_at(&self, (x, y): (f64, f64)) -> Option<Button> {
-        (self.status.mode == Mode::Filled)
-            .then(|| notch::button_at((x as f32, y as f32), self.width as f32))
+        (self.status.mode == Mode::Filled && self.status.controls)
+            .then(|| {
+                controls::button_at((x as f32, y as f32), (self.width as f32, COLLAPSED.height))
+            })
             .flatten()
     }
 }
@@ -192,6 +258,7 @@ impl App {
                     match news {
                         News::Status(status) => app.learn(status),
                         News::Bump(screen) => app.bump(&screen),
+                        News::Theme => app.change_theme(),
                     }
                 }
                 Ok(PostAction::Continue)
@@ -204,6 +271,17 @@ impl App {
         self.statuses.retain(|other| other.screen != status.screen);
         self.statuses.push(status);
         self.apply_statuses();
+    }
+
+    fn change_theme(&mut self) {
+        let share = self.bars.first().map_or(1.0, |bar| bar.dye.value);
+        let (from, to) = self.themes;
+        self.themes = (theme::blend(from, to, share), theme::load());
+        for bar in &mut self.bars {
+            bar.dye.jump(0.0);
+            bar.dye.set_target(1.0);
+        }
+        self.redraw_all();
     }
 
     fn bump(&mut self, screen: &str) {
@@ -226,7 +304,7 @@ impl App {
                 .find(|status| Some(&status.screen) == name.as_ref());
             if let Some(status) = status.filter(|status| **status != self.bars[index].status) {
                 let mut status = status.clone();
-                if status.mode != Mode::Filled {
+                if !matches!(status.mode, Mode::Filled | Mode::Choosing) {
                     status.title = std::mem::take(&mut self.bars[index].status.title);
                 }
                 self.bars[index].status = status;
@@ -278,6 +356,17 @@ impl App {
             hover: Default::default(),
             swell: Spring::default(),
             stars: Spring::default(),
+            choosing: Spring::default(),
+            controls: Spring::default(),
+            desk: Spring::default(),
+            desks: Spring::default(),
+            known: Spring::default(),
+            dials: Default::default(),
+            dye: {
+                let mut dye = Spring::default();
+                dye.jump(1.0);
+                dye
+            },
             is_open: false,
             leaving: None,
             frame_pending: false,
@@ -333,8 +422,16 @@ impl App {
             hover: [0, 1, 2].map(|button: usize| bar.hover[button].value),
             swell: bar.swell.value,
             stars: bar.stars.value,
+            choosing: bar.choosing.value,
+            controls: bar.controls.value,
+            desk: bar.desk.value,
+            desks: bar.desks.value,
+            vitals: (&self.summary, bar.known.value),
+            dials: dials(&self.vitals, &bar.dials),
             title: &bar.status.title,
         };
+        let (from, to) = self.themes;
+        theme::set(theme::blend(from, to, bar.dye.value));
         let drawn = frames.present(surface, |canvas| {
             notch::draw(canvas, &mut self.text, &self.now, &look);
         });
@@ -370,6 +467,9 @@ impl App {
         if bar.is_open != open {
             bar.is_open = open;
             bar.follow();
+            if open {
+                self.order(Order::Read);
+            }
             self.update_input_region(index);
             self.redraw(index);
         }
@@ -377,11 +477,22 @@ impl App {
 
     fn press(&mut self, index: usize, position: (f64, f64)) {
         let bar = &self.bars[index];
+        let spot = (position.0 as f32, position.1 as f32);
+        let knob = bar
+            .is_open
+            .then(|| knobs::knob_at(spot, bar.width as f32))
+            .flatten();
+        if let Some(knob) = knob {
+            self.turn(index, knob, spot.0);
+            return;
+        }
         let Some(button) = bar.button_at(position) else {
             let shape = notch::shape_at(f32::from(bar.is_open));
             let away = (position.0 - f64::from(bar.width) / 2.0).abs();
             if away <= f64::from(shape.width) / 2.0 {
                 self.set_open(index, !bar.is_open);
+            } else if bar.status.mode == Mode::Filled {
+                self.ask(&format!("drag {}", bar.status.window));
             }
             return;
         };
@@ -398,6 +509,69 @@ impl App {
         if let Err(error) = asked {
             eprintln!("failed to ask the shell to {request}: {error}");
         }
+    }
+
+    fn order(&self, order: Order) {
+        if self.orders.send(order).is_err() {
+            eprintln!("settings can no longer be changed");
+        }
+    }
+
+    fn learn_vitals(&mut self, vitals: Vitals) {
+        self.summary = vitals.summary();
+        let held = self.dragging.map(|(_, knob)| knob);
+        let shares = shares(&vitals);
+        for bar in &mut self.bars {
+            bar.known.set_target(1.0);
+            for (dial, (knob, share)) in bar.dials.iter_mut().zip(KNOBS.into_iter().zip(shares)) {
+                if held != Some(knob) {
+                    dial.set_target(share);
+                }
+            }
+        }
+        self.vitals = vitals;
+        self.redraw_all();
+    }
+
+    fn turn(&mut self, index: usize, knob: Knob, x: f32) {
+        let share = knob.share(x, self.bars[index].width as f32);
+        let percent = (share * 100.0).round() as u32;
+        let order = match knob {
+            Knob::Sound if self.vitals.volume.is_some() => {
+                self.vitals.volume = Some((percent, false));
+                Order::Volume(percent)
+            }
+            Knob::Brightness if self.vitals.brightness.is_some() => {
+                let percent = percent.max(DIMMEST);
+                self.vitals.brightness = Some(percent);
+                Order::Brightness(percent)
+            }
+            Knob::Wifi | Knob::Bluetooth => {
+                let state = match knob {
+                    Knob::Wifi => &mut self.vitals.wifi,
+                    _ => &mut self.vitals.bluetooth,
+                };
+                let Some(on) = state else {
+                    return;
+                };
+                *on = !*on;
+                if knob == Knob::Wifi {
+                    Order::Wifi(*on)
+                } else {
+                    Order::Bluetooth(*on)
+                }
+            }
+            _ => return,
+        };
+        let share = shares(&self.vitals)[knob as usize];
+        for bar in &mut self.bars {
+            bar.dials[knob as usize].set_target(share);
+        }
+        if knob.slides() {
+            self.dragging = Some((index, knob));
+        }
+        self.order(order);
+        self.redraw_all();
     }
 
     fn cancel_leaving(&mut self, index: usize) {
@@ -429,6 +603,35 @@ impl App {
             self.set_open(index, false);
         }
     }
+}
+
+fn shares(vitals: &Vitals) -> [f32; 4] {
+    let percent = |percent: u32| (percent as f32 / 100.0).min(1.0);
+    let sound = vitals.volume.filter(|(_, muted)| !muted);
+    let switch = |on: Option<bool>| f32::from(on == Some(true));
+    [
+        sound.map_or(0.0, |(volume, _)| percent(volume)),
+        vitals.brightness.map_or(0.0, percent),
+        switch(vitals.wifi),
+        switch(vitals.bluetooth),
+    ]
+}
+
+fn dials(vitals: &Vitals, springs: &[Spring; 4]) -> [Dial; 4] {
+    let sound = vitals
+        .volume
+        .map(|(percent, muted)| if muted { 0 } else { percent });
+    let states = [
+        sound,
+        vitals.brightness,
+        vitals.wifi.map(u32::from),
+        vitals.bluetooth.map(u32::from),
+    ];
+    std::array::from_fn(|index| Dial {
+        value: springs[index].value,
+        usable: states[index].is_some(),
+        percent: states[index].unwrap_or(0),
+    })
 }
 
 impl LayerShellHandler for App {
@@ -481,7 +684,13 @@ impl PointerHandler for App {
                     }
                     self.point(index, Some(event.position));
                 }
-                PointerEventKind::Motion { .. } => self.point(index, Some(event.position)),
+                PointerEventKind::Motion { .. } => match self.dragging {
+                    Some((held, knob)) => self.turn(held, knob, event.position.0 as f32),
+                    None => self.point(index, Some(event.position)),
+                },
+                PointerEventKind::Release {
+                    button: BTN_LEFT, ..
+                } => self.dragging = None,
                 PointerEventKind::Leave { .. } => {
                     self.point(index, None);
                     if self.bars[index].is_open {

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-pub const SURFACE_HEIGHT: u32 = 236;
+pub const SURFACE_HEIGHT: u32 = 332;
 
 pub struct Shape {
     pub width: f32,
@@ -18,7 +18,7 @@ pub const COLLAPSED: Shape = Shape {
 
 pub const EXPANDED: Shape = Shape {
     width: 560.0,
-    height: 216.0,
+    height: 312.0,
     radius: 30.0,
     ear: 14.0,
 };
@@ -28,17 +28,15 @@ pub const SPRING_DAMPING: f32 = 33.0;
 pub const MAX_FRAME_STEP: f32 = 1.0 / 30.0;
 pub const SWELL: (f32, f32) = (30.0, 10.0);
 pub const SWELL_PUSH: f32 = 42.0;
+pub const CHOOSING_WIDTH: f32 = 520.0;
+pub const DOT_STEP: f32 = 9.0;
+pub const DOTS_AWAY: f32 = 32.0;
+pub const DESKS_VISIBLE: usize = 5;
 pub const DOT_RADIUS: f32 = 2.5;
 pub const DOTS_VISIBLE: usize = 3;
 pub const LEAVE_DELAY: Duration = Duration::from_millis(350);
 
 pub type Rgba = [u8; 4];
-
-pub const BACKGROUND: Rgba = [12, 12, 16, 214];
-pub const FOREGROUND: Rgba = [245, 245, 250, 255];
-pub const MUTED: Rgba = [165, 165, 178, 255];
-pub const ACCENT: Rgba = [214, 160, 235, 255];
-pub const ON_ACCENT: Rgba = [24, 14, 30, 255];
 
 pub const USER_FONTS: [&str; 2] = [
     ".local/share/fonts/Inter/Inter_18pt-Medium.ttf",
@@ -47,6 +45,8 @@ pub const USER_FONTS: [&str; 2] = [
 pub const FALLBACK_FONT: &str = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf";
 
 pub const FAVORITES_FILE: &str = "euphony/favorites";
+pub const THEME_FILE: &str = "euphony/theme";
+pub const OWN_BUTTONS_FILE: &str = "euphony/own-buttons";
 pub const DEFAULT_FAVORITES: [&str; 12] = [
     "firefox",
     "com.system76.CosmicTerm",
@@ -62,8 +62,6 @@ pub const DEFAULT_FAVORITES: [&str; 12] = [
     "com.obsproject.Studio",
 ];
 
-pub const SPACE: Rgba = [8, 8, 14, 212];
-pub const PANEL: Rgba = [26, 26, 34, 245];
 pub const PLANETS: [Rgba; 6] = [
     [214, 160, 235, 255],
     [150, 180, 250, 255],
@@ -135,6 +133,13 @@ pub const CARDS_VISIBLE: f32 = 3.0;
 pub const SCROLL_STEP: f32 = 45.0;
 
 pub const TITLE_LEFT: f32 = 18.0;
-pub const BUTTON_RADIUS: f32 = 11.0;
-pub const BUTTON_EDGE: f32 = 24.0;
-pub const BUTTON_GAP: f32 = 32.0;
+pub const BUTTON_RADIUS: f32 = 6.5;
+pub const BUTTON_EDGE: f32 = 20.0;
+pub const BUTTON_GAP: f32 = 24.0;
+pub const BUTTON_SHADES: [f32; 3] = [0.62, 0.34, 0.0];
+pub const BUTTON_ASLEEP: f32 = 0.7;
+
+pub const KNOB_TOP: f32 = 214.0;
+pub const KNOB_WIDTH: f32 = 238.0;
+pub const KNOB_HEIGHT: f32 = 34.0;
+pub const DIMMEST: u32 = 5;

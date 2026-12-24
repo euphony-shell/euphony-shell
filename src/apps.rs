@@ -6,6 +6,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use crate::{config::OWN_BUTTONS_FILE, lists};
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct App {
     pub id: String,
@@ -37,6 +39,12 @@ impl App {
         let mut command = Command::new(program);
         if let Some(home) = std::env::home_dir() {
             command.current_dir(home);
+        }
+        let own = lists::read(OWN_BUTTONS_FILE).unwrap_or_default();
+        if own.iter().any(|id| self.matches(id))
+            && let Ok(profile) = std::env::var("DCONF_PROFILE")
+        {
+            command.env("DCONF_PROFILE", profile + "-own");
         }
         command
             .args(arguments)

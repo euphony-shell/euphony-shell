@@ -13,6 +13,7 @@ use crate::{
     desks::Goal,
     snap::{Side, set_snapped, snapped},
     state::{Euphony, centered},
+    titles::below_title,
 };
 
 type Rect = Rectangle<i32, Logical>;
@@ -34,6 +35,12 @@ pub fn is_fullscreen(toplevel: &ToplevelSurface) -> bool {
     toplevel.with_pending_state(|state| state.states.contains(State::Fullscreen))
 }
 
+pub fn unanswered_size(toplevel: &ToplevelSurface) -> Option<Size<i32, Logical>> {
+    let asked = toplevel.with_pending_state(|pending| pending.size);
+    let answered = toplevel.with_committed_state(|state| state.and_then(|state| state.size));
+    asked.filter(|_| asked != answered)
+}
+
 impl Euphony {
     pub fn work_area(&self, output: &Output) -> Option<Rect> {
         let whole = self.space.output_geometry(output)?;
@@ -50,13 +57,21 @@ impl Euphony {
         }
     }
 
+    pub fn settled_place(&self, window: &Window) -> Option<Rect> {
+        let mut place = self.space.element_geometry(window)?;
+        if let Some(asked) = unanswered_size(window.toplevel()?) {
+            place.size = asked;
+        }
+        Some(place)
+    }
+
     pub fn arranged_place(&self, window: &Window, output: &Output) -> Option<Rect> {
         let toplevel = window.toplevel()?;
         let room = self.room_for(toplevel, output)?;
         if is_filled(toplevel) {
             Some(room)
         } else {
-            snapped(window).map(|side| side.rect(room))
+            snapped(window).map(|side| below_title(side.rect(room), window))
         }
     }
 
@@ -88,7 +103,7 @@ impl Euphony {
         let Some(window) = self.window_of(toplevel.wl_surface()) else {
             return;
         };
-        let place = self.space.element_geometry(&window);
+        let place = self.settled_place(&window);
         let output = output
             .or_else(|| self.screen_of(&window))
             .or_else(|| self.active_output());
@@ -113,6 +128,7 @@ impl Euphony {
         let Some(area) = self.room_for(toplevel, &output) else {
             return;
         };
+        let area = below_title(area, &window);
         let goal = match (filled, was_filled) {
             (true, _) => Some(area),
             (false, true) => Some(restored(before(&window).take(), area)),
@@ -173,10 +189,15 @@ impl Euphony {
         let Some((from, to)) = self.screen_of(&window).and_then(|output| {
             let target = self.screen_beside(&output, step)?;
             let toplevel = window.toplevel()?;
-            Some((
-                self.room_for(toplevel, &output)?,
-                self.room_for(toplevel, &target)?,
-            ))
+            let room = |output| {
+                let room = self.room_for(toplevel, output)?;
+                Some(if snapped(&window).is_some() {
+                    room
+                } else {
+                    below_title(room, &window)
+                })
+            };
+            Some((room(&output)?, room(&target)?))
         }) else {
             return;
         };
@@ -193,7 +214,7 @@ impl Euphony {
         } else if let Some(side) = snapped(&window) {
             let before = before(&window);
             before.set(before.get().map(carried));
-            side.rect(to)
+            below_title(side.rect(to), &window)
         } else {
             carried(place)
         };
@@ -263,20 +284,25 @@ impl Euphony {
         let (Some(place), Some(area)) = (self.space.element_geometry(window), area) else {
             return;
         };
+        set_snapped(window, None);
+        toplevel.with_pending_state(|pending| {
+            pending.states.unset(State::Maximized);
+            pending.states.unset(State::Fullscreen);
+        });
+        let area = below_title(area, window);
         let size = restored(before(window).take(), area).size;
         let share = |at: f64, start: i32, length: i32, new: i32| {
             at - (at - f64::from(start)) / f64::from(length.max(1)) * f64::from(new)
         };
         let corner = Point::from((
             share(pointer.x, place.loc.x, place.size.w, size.w),
-            share(pointer.y, place.loc.y, place.size.h, size.h),
+            if pointer.y < f64::from(place.loc.y) {
+                f64::from(place.loc.y)
+            } else {
+                share(pointer.y, place.loc.y, place.size.h, size.h)
+            },
         ));
-        set_snapped(window, None);
-        toplevel.with_pending_state(|pending| {
-            pending.states.unset(State::Maximized);
-            pending.states.unset(State::Fullscreen);
-            pending.size = Some(size);
-        });
+        toplevel.with_pending_state(|pending| pending.size = Some(size));
         toplevel.send_pending_configure();
         self.glide_to(window, Rect::new(corner.to_i32_round(), size));
     }

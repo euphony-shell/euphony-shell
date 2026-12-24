@@ -7,12 +7,13 @@ use std::{
 
 use euphony_ui::{
     apps,
-    config::{DRIFT_FRAME, SCROLL_STEP, SPACE},
+    config::{DRIFT_FRAME, SCROLL_STEP},
     favorites, icons,
     orbit::{Action, Direction, OpenWindow, Orbit},
     remote::Remote,
     spring::FrameClock,
     text::Text,
+    theme::{self, theme},
 };
 use smithay_client_toolkit::{
     compositor::{CompositorState, FrameCallbackData},
@@ -87,6 +88,7 @@ struct Window {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
+    theme::set(theme::load());
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<Window> = events.handle();
@@ -189,7 +191,7 @@ impl Window {
         let Some(frames) = &mut self.frames else {
             return;
         };
-        let [r, g, b, a] = SPACE;
+        let [r, g, b, a] = theme().space;
         let background = [r, g, b, (f32::from(a) * self.orbit.veil()).round() as u8];
         let drawn = frames.present(&self.content.surface, |canvas| {
             self.orbit.draw(canvas, &mut self.text);

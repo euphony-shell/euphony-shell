@@ -1,17 +1,24 @@
 use std::{
     error::Error,
-    fs::File,
+    ffi::OsString,
+    fs::{File, Permissions},
     io::Write,
-    os::unix::net::UnixStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
 
 use euphony_shell::{
-    config::{BACKGROUND, TERMINAL},
-    frame::Element,
+    config::TERMINAL,
+    frame::{Element, backdrop},
     input::{LEFT_BUTTON, RIGHT_BUTTON},
     state::Euphony,
+    titles::is_titled,
+};
+use euphony_ui::{
+    config::{OWN_BUTTONS_FILE, THEME_FILE},
+    lists,
 };
 use smithay::{
     backend::{
@@ -27,6 +34,8 @@ use smithay::{
     desktop::Window,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
+    reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as Decoration,
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
     utils::{Logical, Point, Rectangle, Size},
 };
 
@@ -79,6 +88,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let command = arguments.collect::<Vec<_>>().join(" ");
 
+    if command.is_empty() && std::env::var_os("OFFSCREEN_CONFIG").is_none() {
+        let folder = std::env::temp_dir().join(format!("offscreen-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("euphony"))?;
+        let tools = pretend_tools(&folder)?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([&gpu, &picture])
+            .env("XDG_CONFIG_HOME", &folder)
+            .env("PATH", tools)
+            .env("OFFSCREEN_CONFIG", "1")
+            .status()?;
+        std::fs::remove_dir_all(folder)?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
     let mut studio = Studio::open(&gpu)?;
     if !command.is_empty() {
         studio.state.launch(&command);
@@ -108,6 +130,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     check_windows(&mut studio)?;
     check_snapping(&mut studio)?;
     check_desks(&mut studio, &picture)?;
+    check_titles(&mut studio, &picture)?;
+    check_own_buttons(&mut studio)?;
+    check_doors(&mut studio, &picture)?;
     check_launcher(&mut studio, &picture)?;
     check_bar(&mut studio, &picture)?;
 
@@ -190,7 +215,7 @@ fn check_windows(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
 
     studio.tap(&[LOGO, M]);
     let (steps, _) = studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    studio.expect(&window, Rectangle::from_size(SIZE.into()))?;
     assert!(steps > 5, "maximizing jumped in {steps} steps");
     println!("ok: Super+M fills the screen in {steps} steps");
 
@@ -204,10 +229,10 @@ fn check_windows(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
     studio.follow(&window)?;
     studio.tap(&[LOGO, F11]);
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    studio.expect(&window, Rectangle::from_size(SIZE.into()))?;
     studio.tap(&[LOGO, F11]);
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    studio.expect(&window, Rectangle::from_size(SIZE.into()))?;
     studio.tap(&[LOGO, M]);
     studio.follow(&window)?;
     let back = studio.rect(&window);
@@ -223,7 +248,7 @@ fn check_windows(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
 
     let grip = moved.loc.to_f64() + Point::from((20.0, 20.0));
     studio.drag(RIGHT_BUTTON, grip, (-90.0, -60.0).into())?;
-    let grown = studio.rect(&window);
+    let grown = studio.changed(&window, moved.size)?;
     let far = |rect: Rectangle<i32, Logical>| rect.loc + rect.size;
     assert!(grown.size.w > moved.size.w && grown.size.h > moved.size.h);
     assert_eq!(far(grown), far(moved));
@@ -241,7 +266,7 @@ fn check_windows(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
     assert_eq!(studio.state.active_window(), Some(window.clone()));
     studio.tap(&[LOGO, SHIFT, ALT, LEFT]);
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), grown);
+    studio.expect(&window, grown)?;
     studio.state.remove_output(&other);
     println!("ok: throwing a window to the next screen and back, and visiting it");
 
@@ -277,13 +302,13 @@ fn check_snapping(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
     assert!(corner.loc == left.loc && corner.size.h < SIZE.1 / 2);
     studio.tap(&[&push[..], &[DOWN]].concat());
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), left);
+    studio.expect(&window, left)?;
     studio.tap(&[&push[..], &[RIGHT]].concat());
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), Rectangle::from_size(SIZE.into()));
+    studio.expect(&window, Rectangle::from_size(SIZE.into()))?;
     studio.tap(&[LOGO, M]);
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), free);
+    studio.expect(&window, free)?;
     println!("ok: pushing to halves, corners, the whole screen, and back");
 
     let grip = free.loc.to_f64() + Point::from((60.0, 40.0));
@@ -331,7 +356,7 @@ fn check_desks(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
         (visible(studio), desk(studio)),
         (vec![first.clone()], (0, 3))
     );
-    assert_eq!(studio.rect(&first), place);
+    studio.expect(&first, place)?;
     assert_eq!(studio.state.active_window(), Some(first.clone()));
     println!("ok: Super+1 returns to the first desk with its window in place");
 
@@ -346,7 +371,7 @@ fn check_desks(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     studio.tap(&[LOGO, SHIFT, TWO]);
     studio.slide()?;
     assert_eq!(visible(studio).len(), 2);
-    assert_eq!(studio.rect(&first), place);
+    studio.expect(&first, place)?;
     studio.tap(&[LOGO, CTRL, UP]);
     studio.slide()?;
     assert_eq!(desk(studio), (1, 2), "the empty first desk goes away");
@@ -475,24 +500,27 @@ fn check_bar(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
         move |state| room(state).size.h < SIZE.1
     })?;
     let room = room(&studio.state);
+    let grip = free.loc.to_f64() + Point::from((60.0, 60.0));
+    studio.drag(LEFT_BUTTON, grip, (150.0, 60.0).into())?;
+    let free = studio.rect(&window);
     studio.pause(Duration::from_millis(500))?;
     studio.save(&format!("{picture}.notch.ppm"))?;
 
     studio.tap(&[LOGO, M]);
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), room);
+    studio.expect(&window, room)?;
     studio.pause(Duration::from_millis(700))?;
     studio.save(&format!("{picture}.bar.ppm"))?;
     println!("ok: a maximized window stops below the bar");
 
     studio.tap(&[LOGO, F11]);
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), screen);
+    studio.expect(&window, screen)?;
     studio.pause(Duration::from_millis(700))?;
     studio.save(&format!("{picture}.covered.ppm"))?;
     studio.tap(&[LOGO, F11]);
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), room);
+    studio.expect(&window, room)?;
     println!("ok: fullscreen covers the bar and gives it back");
 
     let click = |studio: &mut Studio, x: f64| {
@@ -509,24 +537,28 @@ fn check_bar(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     click(studio, 960.0);
     studio.pause(Duration::from_millis(700))?;
     studio.save(&format!("{picture}.calendar.ppm"))?;
-    click(studio, 1864.0);
+    check_knobs(studio, picture)?;
+    check_theme(studio, picture)?;
+    click(studio, 1876.0);
     studio.pause(Duration::from_millis(200))?;
     studio.follow(&window)?;
-    assert_eq!(studio.rect(&window), free);
+    studio.expect(&window, free)?;
     println!("ok: the button in the bar restores the window");
 
+    check_bar_drag(studio, &window)?;
     check_stars(studio, picture, &window)?;
+    check_parallax(studio, picture, &window)?;
 
-    studio.tap(&[LOGO, SHIFT, LEFT]);
+    studio.tap(&[LOGO, M]);
     studio.follow(&window)?;
-    assert!(studio.rect(&window).loc.y >= room.loc.y);
+    studio.expect(&window, room)?;
     studio.tap(&[LOGO, T]);
     studio.wait_for("a second window opens", |state| {
         state.space.elements().count() == 2
     })?;
     studio.state.focus(Some(window.clone()));
     studio.pause(Duration::from_millis(500))?;
-    click(studio, 1896.0);
+    click(studio, 1900.0);
     studio.wait_for("the button in the bar closes its window", |state| {
         state.space.elements().count() == 1
     })?;
@@ -567,6 +599,27 @@ fn check_stars(studio: &mut Studio, picture: &str, window: &Window) -> Result<()
     studio.save(&format!("{picture}.star-gone.ppm"))?;
     println!("ok: the wave fades and nothing keeps drawing, slowest step {worst:?}");
 
+    let before = studio.photos;
+    studio.tap(&[LOGO]);
+    studio.wait_for("the launcher opens beside a minimized window", |state| {
+        state.commanding_panel().is_some()
+    })?;
+    studio.pause(Duration::from_millis(1500))?;
+    for _ in 0..30 {
+        if studio.photos > before {
+            break;
+        }
+        studio.tap(&[TAB]);
+        studio.pause(Duration::from_millis(60))?;
+    }
+    assert!(studio.photos > before, "a minimized window has no preview");
+    studio.pause(Duration::from_millis(900))?;
+    studio.save(&format!("{picture}.hidden-preview.ppm"))?;
+    studio.tap(&[LOGO]);
+    studio.wait_for("a minimized window has a preview too", |state| {
+        state.commanding_panel().is_none()
+    })?;
+
     let time = InputTime::now();
     studio.state.move_pointer((960.0, 16.0).into(), time);
     studio
@@ -583,11 +636,13 @@ fn check_stars(studio: &mut Studio, picture: &str, window: &Window) -> Result<()
             .is_some_and(|flight| flight.progress() < 0.4)
     })?;
     let before = progress(studio).unwrap();
+    let since = Instant::now();
     studio.state.minimize(window);
     studio.step()?;
     let turned = progress(studio).unwrap();
+    let allowed = 0.1 + since.elapsed().as_secs_f64() / 0.5;
     assert!(
-        (turned - before).abs() < 0.1,
+        (turned - before).abs() < allowed,
         "jumped from {before} to {turned}"
     );
     studio.pause(Duration::from_millis(100))?;
@@ -597,9 +652,410 @@ fn check_stars(studio: &mut Studio, picture: &str, window: &Window) -> Result<()
     studio.pause(Duration::from_millis(1500))?;
     studio.tap(&[LOGO, TAB]);
     studio.pause(Duration::from_millis(1500))?;
-    assert_eq!(studio.rect(window), place);
+    studio.expect(window, place)?;
     assert_eq!(studio.state.active_window().as_ref(), Some(window));
     println!("ok: Super+Tab restores a minimized window in place");
+    Ok(())
+}
+
+fn check_titles(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let window = studio.state.space.elements().next().unwrap().clone();
+    let free = studio.rect(&window);
+    let press = |studio: &mut Studio, at: Point<f64, Logical>, state: ButtonState| {
+        studio.state.move_pointer(at, InputTime::now());
+        studio
+            .state
+            .press_button(LEFT_BUTTON, state, InputTime::now());
+    };
+    let click = |studio: &mut Studio, at: Point<f64, Logical>| {
+        press(studio, at, ButtonState::Pressed);
+        press(studio, at, ButtonState::Released);
+    };
+    let on_title = |rect: Rectangle<i32, Logical>, from_right: i32| {
+        Point::<f64, Logical>::from((
+            f64::from(rect.loc.x + rect.size.w - from_right),
+            f64::from(rect.loc.y - 16),
+        ))
+    };
+
+    studio.pause(Duration::from_millis(500))?;
+    studio
+        .state
+        .move_pointer(on_title(free, 20), InputTime::now());
+    studio.pause(Duration::from_millis(500))?;
+    studio.save(&format!("{picture}.title.ppm"))?;
+
+    let grip = on_title(free, free.size.w - 60);
+    press(studio, grip, ButtonState::Pressed);
+    for step in 1..=10 {
+        let by = f64::from(step) * 12.0;
+        studio
+            .state
+            .move_pointer(grip + Point::from((by, by)), InputTime::now());
+        studio.step()?;
+    }
+    press(
+        studio,
+        grip + Point::from((120.0, 120.0)),
+        ButtonState::Released,
+    );
+    assert_eq!(studio.rect(&window).loc, free.loc + Point::from((120, 120)));
+    println!("ok: dragging the title moves the window");
+    studio.pause(Duration::from_millis(500))?;
+
+    let title = on_title(studio.rect(&window), 300);
+    click(studio, title);
+    click(studio, title);
+    studio.follow(&window)?;
+    studio.expect(&window, Rectangle::from_size(SIZE.into()))?;
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    println!("ok: a double click on the title fills the screen");
+
+    studio.tap(&[LOGO, SHIFT, LEFT]);
+    studio.follow(&window)?;
+    assert!(studio.rect(&window).loc.y >= 32);
+    studio.tap(&[LOGO, T]);
+    studio.wait_for("another window opens beside it", |state| {
+        state.space.elements().count() == 2
+    })?;
+    let other = studio.state.active_window().unwrap();
+    studio.tap(&[LOGO, SHIFT, RIGHT]);
+    studio.follow(&other)?;
+    studio.pause(Duration::from_millis(400))?;
+    studio.save(&format!("{picture}.halves.ppm"))?;
+
+    let edge = studio.rect(&window);
+    let grip = Point::from((
+        f64::from(edge.loc.x + edge.size.w) + 3.0,
+        f64::from(edge.loc.y) + 200.0,
+    ));
+    press(studio, grip, ButtonState::Pressed);
+    studio.step()?;
+    press(
+        studio,
+        grip - Point::from((200.0, 0.0)),
+        ButtonState::Released,
+    );
+    studio.pause(Duration::from_millis(300))?;
+    assert_eq!(studio.rect(&window).loc, edge.loc);
+    assert!(studio.rect(&window).size.w < edge.size.w - 150);
+    println!("ok: dragging the edge of a window resizes it");
+
+    let target = on_title(studio.rect(&other), 20);
+    click(studio, target);
+    studio.wait_for("the close button in the title works", |state| {
+        state.space.elements().count() == 1
+    })?;
+    let rect = studio.rect(&window);
+    let grip = (rect.loc + rect.size.to_point()).to_f64() + Point::from((-60.0, 3.0));
+    press(studio, grip, ButtonState::Pressed);
+    studio.step()?;
+    press(
+        studio,
+        grip - Point::from((0.0, 400.0)),
+        ButtonState::Released,
+    );
+    studio.pause(Duration::from_millis(300))?;
+    let target = on_title(studio.rect(&window), 68);
+    click(studio, target);
+    studio.wait_for("the minimize button in the title works", |state| {
+        state.stars.moving()
+    })?;
+    studio.pause(Duration::from_millis(1800))?;
+    studio.state.reveal(&window);
+    studio.pause(Duration::from_millis(1500))?;
+    studio
+        .state
+        .move_pointer((600.0, 400.0).into(), InputTime::now());
+    Ok(())
+}
+
+fn check_parallax(
+    studio: &mut Studio,
+    picture: &str,
+    first: &Window,
+) -> Result<(), Box<dyn Error>> {
+    for count in 2..=4 {
+        studio.tap(&[LOGO, T]);
+        studio.wait_for("one more window for the switcher", move |state| {
+            state.space.elements().count() == count
+        })?;
+        studio.pause(Duration::from_millis(500))?;
+    }
+    let newest = studio.state.active_window().unwrap();
+    let place = studio.rect(&newest);
+    studio.key(ALT, KeyState::Pressed);
+    studio.tap(&[TAB]);
+    assert_eq!(studio.state.active_window(), Some(newest.clone()));
+    studio.pause(Duration::from_millis(230))?;
+    studio.save(&format!("{picture}.parallax-opening.ppm"))?;
+    studio.pause(Duration::from_millis(900))?;
+    studio.save(&format!("{picture}.parallax.ppm"))?;
+    assert!(!studio.state.parallax.as_ref().unwrap().moving());
+    studio.tap(&[TAB]);
+    studio.pause(Duration::from_millis(110))?;
+    studio.save(&format!("{picture}.parallax-turning.ppm"))?;
+    studio.tap(&[TAB]);
+    studio.pause(Duration::from_millis(700))?;
+    studio.key(ALT, KeyState::Released);
+    assert_eq!(studio.state.active_window().as_ref(), Some(first));
+    studio.pause(Duration::from_millis(900))?;
+    assert!(studio.state.parallax.is_none() && !studio.state.animating());
+    studio.expect(&newest, place)?;
+    println!("ok: holding Alt and tapping Tab walks around the orbit");
+
+    studio.tap(&[ALT, TAB]);
+    assert_eq!(studio.state.active_window(), Some(newest.clone()));
+    studio.pause(Duration::from_millis(500))?;
+    assert!(studio.state.parallax.is_none());
+    println!("ok: a quick Alt+Tab goes straight to the last window");
+
+    studio.key(ALT, KeyState::Pressed);
+    studio.tap(&[TAB]);
+    studio.pause(Duration::from_millis(400))?;
+    studio.tap(&[ESCAPE]);
+    studio.key(ALT, KeyState::Released);
+    studio.pause(Duration::from_millis(700))?;
+    assert_eq!(studio.state.active_window(), Some(newest));
+    println!("ok: Escape leaves everything as it was");
+    for count in (1..=3).rev() {
+        let extra = studio
+            .state
+            .space
+            .elements()
+            .find(|window| *window != first)
+            .cloned();
+        studio.state.focus(extra);
+        studio.tap(&[LOGO, Q]);
+        studio.wait_for("an extra window closes", move |state| {
+            state.space.elements().count() == count
+        })?;
+    }
+    studio.state.focus(Some(first.clone()));
+    Ok(())
+}
+
+fn check_own_buttons(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let first = studio.state.space.elements().next().unwrap().clone();
+    lists::write(OWN_BUTTONS_FILE, &["foot".into()])?;
+    studio.tap(&[LOGO, T]);
+    studio.wait_for("an application with its own buttons opens", |state| {
+        state.space.elements().count() == 2
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    let window = studio.state.active_window().unwrap();
+    assert!(!is_titled(&window) && is_titled(&first));
+    let mode = window
+        .toplevel()
+        .unwrap()
+        .with_committed_state(|state| state.and_then(|state| state.decoration_mode));
+    assert_eq!(mode, Some(Decoration::ClientSide));
+    let square = |window: &Window| {
+        let toplevel = window.toplevel().unwrap();
+        toplevel.with_committed_state(|state| {
+            state.is_some_and(|state| state.states.contains(State::TiledTop))
+        })
+    };
+    assert!(square(&first) && !square(&window));
+    println!("ok: it draws its own title while the others keep ours");
+    lists::write(OWN_BUTTONS_FILE, &[])?;
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("it closes again", |state| {
+        state.space.elements().count() == 1
+    })?;
+    studio.state.focus(Some(first));
+    Ok(())
+}
+
+fn check_doors(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let first = studio.state.space.elements().next().unwrap().clone();
+    studio.pause(Duration::from_millis(600))?;
+    studio.save(&format!("{picture}.round.ppm"))?;
+    let backdrop = studio.pixel((4, 1060))?;
+    let place = studio.rect(&first);
+    let top = place.loc.y - 32;
+    let far = place.loc + place.size.to_point();
+    for corner in [
+        (place.loc.x, top),
+        (far.x - 1, top),
+        (place.loc.x, far.y - 1),
+        (far.x - 1, far.y - 1),
+    ] {
+        assert_eq!(studio.pixel(corner)?, backdrop, "{corner:?} is not round");
+    }
+    assert_ne!(studio.pixel((place.loc.x + 40, top))?, backdrop);
+    assert_ne!(studio.pixel((place.loc.x + 40, far.y - 1))?, backdrop);
+    assert_ne!(studio.pixel((place.loc.x - 1, top + 100))?, backdrop);
+    println!("ok: windows have round corners and a thin line");
+
+    studio.tap(&[LOGO, T]);
+    studio.wait_for("a window grows into view", |state| {
+        state.space.elements().count() == 2 && state.doors.moving()
+    })?;
+    studio.pause(Duration::from_millis(70))?;
+    studio.save(&format!("{picture}.door-open.ppm"))?;
+    studio.pause(Duration::from_millis(900))?;
+    assert!(!studio.state.animating());
+    studio.save(&format!("{picture}.round.ppm"))?;
+
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("a closed window fades instead of vanishing", |state| {
+        state.space.elements().count() == 1 && !state.doors.ghosts.is_empty()
+    })?;
+    assert!(studio.state.doors.ghosts[0].title.is_some());
+    studio.pause(Duration::from_millis(60))?;
+    studio.save(&format!("{picture}.door-close.ppm"))?;
+    studio.pause(Duration::from_millis(900))?;
+    assert!(!studio.state.animating() && studio.state.doors.ghosts.is_empty());
+    println!("ok: and then nothing keeps drawing");
+    Ok(())
+}
+
+fn pretend_tools(folder: &Path) -> Result<OsString, Box<dyn Error>> {
+    let tools = folder.join("tools");
+    std::fs::create_dir_all(&tools)?;
+    let calls = folder.join("calls");
+    for (name, answer) in [
+        ("wpctl", "Volume: 0.40"),
+        ("nmcli", "enabled"),
+        ("bluetoothctl", "Powered: yes"),
+        ("busctl", ""),
+    ] {
+        let path = tools.join(name);
+        let calls = calls.display();
+        let script = format!("#!/bin/sh\necho \"{name} $*\" >> {calls}\necho \"{answer}\"\n");
+        std::fs::write(&path, script)?;
+        std::fs::set_permissions(&path, Permissions::from_mode(0o755))?;
+    }
+    let mut search = tools.into_os_string();
+    search.push(":");
+    search.push(std::env::var_os("PATH").unwrap_or_default());
+    Ok(search)
+}
+
+fn check_knobs(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let folder = std::env::var("XDG_CONFIG_HOME")?;
+    let calls = || std::fs::read_to_string(format!("{folder}/calls")).unwrap_or_default();
+    let time = InputTime::now();
+    studio.state.move_pointer((730.0, 231.0).into(), time);
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Pressed, time);
+    for x in [780.0, 840.0, 890.5] {
+        studio
+            .state
+            .move_pointer((x, 231.0).into(), InputTime::now());
+        studio.pause(Duration::from_millis(30))?;
+    }
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Released, time);
+    studio.pause(Duration::from_millis(500))?;
+    let last = calls();
+    let last = last
+        .lines()
+        .rfind(|call| call.contains("set-volume"))
+        .unwrap_or_default();
+    assert_eq!(last, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 75%");
+    println!("ok: dragging the sound slider changes the volume");
+
+    for (x, y) in [(1110.0, 231.0), (830.0, 275.0)] {
+        studio.state.move_pointer((x, y).into(), InputTime::now());
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            studio
+                .state
+                .press_button(LEFT_BUTTON, state, InputTime::now());
+        }
+        studio.pause(Duration::from_millis(60))?;
+    }
+    studio.save(&format!("{picture}.knobs.ppm"))?;
+    studio.pause(Duration::from_millis(500))?;
+    let calls = calls();
+    assert!(calls.contains("SetBrightness ssu backlight"), "{calls}");
+    assert!(calls.contains("nmcli radio wifi off"), "{calls}");
+    println!("ok: brightness and Wi-Fi answer to a click");
+    Ok(())
+}
+
+fn check_theme(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let before = studio.pixel((700, 100))?;
+    let theme = ["accent = #ffb347", "base = #0a2a3a", "opacity = 100"];
+    lists::write(THEME_FILE, &theme.map(String::from))?;
+    studio.wait_for("saving the theme starts a change of colors", |state| {
+        state.themes.moving()
+    })?;
+    let begun = Instant::now();
+    let mut blues = vec![before[2]];
+    while begun.elapsed() < Duration::from_millis(1500) {
+        studio.step()?;
+        let blue = studio.pixel((700, 100))?[2];
+        if blues.last() != Some(&blue) {
+            blues.push(blue);
+        }
+    }
+    let after = studio.pixel((700, 100))?;
+    assert!(blues.is_sorted() && blues.len() > 5, "{blues:?}");
+    assert_eq!(after, [10, 42, 58, 255]);
+    assert!(!studio.state.animating());
+    studio.save(&format!("{picture}.theme.ppm"))?;
+    println!("ok: colors glide to the new theme everywhere");
+    std::fs::remove_file(lists::locate(THEME_FILE).unwrap())?;
+    studio.pause(Duration::from_millis(1200))?;
+    let restored = studio.pixel((700, 100))?;
+    assert!(
+        restored
+            .iter()
+            .zip(before)
+            .all(|(now, old)| now.abs_diff(old) < 3)
+    );
+    println!("ok: deleting the file brings the original colors back");
+    Ok(())
+}
+
+fn check_bar_drag(studio: &mut Studio, window: &Window) -> Result<(), Box<dyn Error>> {
+    let free = studio.rect(window);
+    let press = |studio: &mut Studio, at: (f64, f64), state: ButtonState| {
+        studio.state.move_pointer(at.into(), InputTime::now());
+        studio
+            .state
+            .press_button(LEFT_BUTTON, state, InputTime::now());
+    };
+    studio.tap(&[LOGO, M]);
+    studio.follow(window)?;
+    studio.pause(Duration::from_millis(500))?;
+    press(studio, (400.0, 16.0), ButtonState::Pressed);
+    studio.pause(Duration::from_millis(60))?;
+    for step in 1..=20 {
+        let by = f64::from(step) * 15.0;
+        studio
+            .state
+            .move_pointer((400.0 + by, 16.0 + by).into(), InputTime::now());
+        studio.pause(Duration::from_millis(8))?;
+    }
+    press(studio, (700.0, 316.0), ButtonState::Released);
+    studio.pause(Duration::from_millis(700))?;
+    let torn = studio.rect(window);
+    assert_eq!(torn.size, free.size);
+    let title = Rectangle::new(torn.loc - Point::from((0, 32)), (torn.size.w, 32).into());
+    assert!(title.contains((700, 316)), "{torn:?} left the pointer");
+    println!("ok: dragging the bar tears a maximized window off");
+
+    studio.tap(&[LOGO, M]);
+    studio.follow(window)?;
+    studio.pause(Duration::from_millis(500))?;
+    for state in [
+        ButtonState::Pressed,
+        ButtonState::Released,
+        ButtonState::Pressed,
+        ButtonState::Released,
+    ] {
+        press(studio, (400.0, 16.0), state);
+        studio.pause(Duration::from_millis(40))?;
+    }
+    studio.pause(Duration::from_millis(600))?;
+    assert_eq!(studio.rect(window), torn);
+    println!("ok: a double click on the bar restores the window");
     Ok(())
 }
 
@@ -657,7 +1113,7 @@ impl Studio {
             .elements(&mut self.renderer, &self.output);
         let mut frame = self.renderer.bind(&mut self.target)?;
         self.tracker
-            .render_output(&mut self.renderer, &mut frame, 0, &elements, BACKGROUND)?;
+            .render_output(&mut self.renderer, &mut frame, 0, &elements, backdrop())?;
         self.state.send_frames(&self.output);
         self.state.after_events();
         Ok(())
@@ -665,6 +1121,32 @@ impl Studio {
 
     fn rect(&self, window: &Window) -> Rectangle<i32, Logical> {
         self.state.space.element_geometry(window).unwrap()
+    }
+
+    fn expect(
+        &mut self,
+        window: &Window,
+        place: Rectangle<i32, Logical>,
+    ) -> Result<(), Box<dyn Error>> {
+        let begun = Instant::now();
+        while self.rect(window) != place && begun.elapsed() < PATIENCE {
+            self.step()?;
+        }
+        assert_eq!(self.rect(window), place);
+        Ok(())
+    }
+
+    fn changed(
+        &mut self,
+        window: &Window,
+        from: Size<i32, Logical>,
+    ) -> Result<Rectangle<i32, Logical>, Box<dyn Error>> {
+        let begun = Instant::now();
+        while self.rect(window).size == from && begun.elapsed() < PATIENCE {
+            self.step()?;
+        }
+        self.run(30)?;
+        Ok(self.rect(window))
     }
 
     fn shown(&self, window: &Window) -> Rectangle<f64, Logical> {
@@ -776,6 +1258,16 @@ impl Studio {
             self.state
                 .press_key((key + 8).into(), KeyState::Released, InputTime::now());
         }
+    }
+
+    fn pixel(&mut self, at: (i32, i32)) -> Result<[u8; 4], Box<dyn Error>> {
+        let frame = self.renderer.bind(&mut self.target)?;
+        let place = Rectangle::new(at.into(), (1, 1).into());
+        let mapping = self
+            .renderer
+            .copy_framebuffer(&frame, place, Fourcc::Abgr8888)?;
+        let pixels = self.renderer.map_texture(&mapping)?;
+        Ok(pixels.as_chunks::<4>().0[0])
     }
 
     fn save(&mut self, path: &str) -> Result<(), Box<dyn Error>> {

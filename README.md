@@ -17,13 +17,18 @@ The window manager can currently:
 - drive several screens, each on its own graphics card and frame schedule
 - run native Wayland applications, with keyboard, mouse and touchpad
 - survive switching terminals, unplugging a monitor, and suspend
+- give every window the same title bar and buttons, merged into Horizon when maximized
+- take every color, the transparency and the corner size from `~/.config/euphony/theme`, applied as soon as it is saved
+- round window corners, and fade windows in and out
+- change sound, brightness, Wi-Fi and Bluetooth from the clock in Horizon
+- switch windows in Parallax, where live windows circle the screen
 - minimize a window into a star that flies into the notch
 - return windows to their monitor when it is plugged back in
 - move, resize, maximize and fullscreen windows, with motion that can turn around midway
 - show layer-shell panels such as Orbit, with previews of open windows
 - snap windows to halves and quarters, and keep separate workspaces on every screen
 
-X11 applications, notifications and quick settings are not there yet.
+X11 applications and notifications are not there yet.
 
 ## Building
 
@@ -50,7 +55,7 @@ It runs from a text terminal, as a normal user. The default terminal application
 | `Super` + right drag | Resize a window |
 | `Super+Arrow` | Focus the next window, then the next screen or workspace |
 | `Super+Shift+Arrow` | Snap a window to halves and quarters, then send it further |
-| `Super+Tab`, `Alt+Tab` | Switch windows, add `Shift` to go backwards |
+| `Super+Tab`, `Alt+Tab` | Switch windows in Parallax, add `Shift` to go backwards |
 | `Super+1` to `9`, `Super+0` | Go to a workspace, or to the last one |
 | `Super+Ctrl+Up/Down` | Go to the previous or next workspace |
 | the same with `Shift` | Take the window along |

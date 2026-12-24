@@ -259,6 +259,7 @@ impl Euphony {
             offset: place.loc - area.loc,
         });
         self.motions.forget(window);
+        self.doors.forget(window);
         self.homes.retain(|home| &home.window != window);
         window.set_activated(false);
         if let Some(toplevel) = window.toplevel() {

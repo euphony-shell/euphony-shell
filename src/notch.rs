@@ -5,27 +5,20 @@ use crate::{
     canvas::Canvas,
     clock::LocalTime,
     config::{
-        ACCENT, BACKGROUND, BUTTON_EDGE, BUTTON_GAP, BUTTON_RADIUS, COLLAPSED, DOT_RADIUS,
-        DOTS_VISIBLE, EXPANDED, FOREGROUND, MUTED, ON_ACCENT, Rgba, SWELL, Shape, TITLE_LEFT,
+        CHOOSING_WIDTH, COLLAPSED, DOT_RADIUS, DOT_STEP, DOTS_AWAY, DOTS_VISIBLE, EXPANDED, Rgba,
+        SWELL, Shape, TITLE_LEFT,
     },
+    controls::{self, Lights},
+    knobs::{self, Dial},
     text::{Align, Style, Text},
+    theme::theme,
 };
 
 const CELL_WIDTH: f32 = 31.0;
 const CELL_HEIGHT: f32 = 23.0;
 const CALENDAR_RIGHT: f32 = 26.0;
 const CONTENT_LEFT: f32 = 32.0;
-const GLYPH: f32 = 4.5;
 const HIDING: f32 = 12.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Button {
-    Minimize,
-    Resize,
-    Close,
-}
-
-pub const BUTTONS: [Button; 3] = [Button::Minimize, Button::Resize, Button::Close];
 
 pub struct Look<'a> {
     pub width: f32,
@@ -36,6 +29,12 @@ pub struct Look<'a> {
     pub swell: f32,
     pub stars: f32,
     pub title: &'a str,
+    pub choosing: f32,
+    pub controls: f32,
+    pub desk: f32,
+    pub desks: f32,
+    pub vitals: (&'a str, f32),
+    pub dials: [Dial; 4],
 }
 
 pub fn shape_at(progress: f32) -> Shape {
@@ -48,27 +47,11 @@ pub fn shape_at(progress: f32) -> Shape {
     }
 }
 
-fn button_center(button: Button, width: f32) -> (f32, f32) {
-    let from_right = match button {
-        Button::Close => BUTTON_EDGE,
-        Button::Resize => BUTTON_EDGE + BUTTON_GAP,
-        Button::Minimize => BUTTON_EDGE + BUTTON_GAP * 2.0,
-    };
-    (width - from_right, COLLAPSED.height / 2.0)
-}
-
-pub fn button_at((x, y): (f32, f32), width: f32) -> Option<Button> {
-    BUTTONS.into_iter().find(|&button| {
-        let center = button_center(button, width);
-        (center.0 - x).abs() <= BUTTON_GAP / 2.0 && (0.0..COLLAPSED.height).contains(&y)
-    })
-}
-
 pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) {
     let top = -look.away * (COLLAPSED.height + HIDING);
     let center = look.width / 2.0;
     let mut panel = shape_at(look.open);
-    panel.width += SWELL.0 * look.swell;
+    panel.width += SWELL.0 * look.swell + (CHOOSING_WIDTH - COLLAPSED.width) * look.choosing;
     panel.height += SWELL.1 * look.swell;
     let narrow = COLLAPSED.width + SWELL.0 * look.swell * (1.0 - look.wide);
     let bar = Shape {
@@ -78,7 +61,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         ear: COLLAPSED.ear * (1.0 - look.wide).max(0.0),
     };
     if let Some(path) = outline(&bar, &panel, center, top) {
-        canvas.fill(&path, BACKGROUND, 1.0);
+        canvas.fill(&path, theme().panel, 1.0);
     }
 
     let shown = ((look.wide - 0.6) / 0.4).clamp(0.0, 1.0);
@@ -87,23 +70,36 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     }
     let (left, right) = (center - panel.width / 2.0, center + panel.width / 2.0);
     canvas.clip([left, 0.0, right, top + panel.height]);
-    let collapsed = (1.0 - look.open * 3.0).clamp(0.0, 1.0);
+    let choosing = look.choosing.clamp(0.0, 1.0);
+    if choosing > 0.0 {
+        let style = style(14.0, Weight::SEMIBOLD, theme().text, Align::Center);
+        let position = (center, top + COLLAPSED.height / 2.0);
+        text.draw(canvas, look.title, position, style, choosing);
+    }
+    let collapsed = (1.0 - look.open * 3.0).clamp(0.0, 1.0) * (1.0 - choosing);
     if collapsed > 0.0 {
-        let style = style(14.0, Weight::SEMIBOLD, FOREGROUND, Align::Center);
+        let style = style(14.0, Weight::SEMIBOLD, theme().text, Align::Center);
         let position = (center, top + panel.height / 2.0);
         text.draw(canvas, &now.time_label(), position, style, collapsed);
+        draw_desks(canvas, look, (center - DOTS_AWAY, position.1), collapsed);
         for dot in 0..DOTS_VISIBLE {
             let shown = (look.stars - dot as f32).clamp(0.0, 1.0);
             if shown > 0.0 {
-                let place = (center + 32.0 + dot as f32 * 9.0, position.1);
-                canvas.circle(place, DOT_RADIUS * shown, ACCENT, collapsed * shown);
+                let place = (center + DOTS_AWAY + dot as f32 * DOT_STEP, position.1);
+                canvas.circle(place, DOT_RADIUS * shown, theme().accent, collapsed * shown);
             }
         }
     }
     let expanded = ((look.open - 0.45) / 0.5).clamp(0.0, 1.0);
     if expanded > 0.0 {
         let half = EXPANDED.width / 2.0;
-        draw_clock(canvas, text, now, center - half + CONTENT_LEFT, expanded);
+        let left = center - half + CONTENT_LEFT;
+        draw_clock(canvas, text, now, left, expanded);
+        let (summary, known) = look.vitals;
+        let vitals = style(12.0, Weight::MEDIUM, theme().muted, Align::Start);
+        let known = expanded * known.clamp(0.0, 1.0);
+        text.draw(canvas, summary, (left, 184.0), vitals, known);
+        knobs::draw(canvas, text, &look.dials, look.width, known);
         let calendar = center + half - CALENDAR_RIGHT - CELL_WIDTH * 7.0;
         draw_calendar(canvas, text, now, calendar, expanded);
     }
@@ -111,48 +107,48 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
 
 fn draw_bar(canvas: &mut Canvas, text: &mut Text, look: &Look, limit: f32, top: f32, opacity: f32) {
     canvas.clip([TITLE_LEFT, 0.0, limit - TITLE_LEFT, COLLAPSED.height]);
-    let title = style(13.0, Weight::MEDIUM, FOREGROUND, Align::Start);
-    let position = (TITLE_LEFT, top + COLLAPSED.height / 2.0);
-    text.draw(canvas, look.title, position, title, opacity);
+    let middle = top + COLLAPSED.height / 2.0;
+    controls::draw_title(
+        canvas,
+        text,
+        look.title,
+        (TITLE_LEFT, middle),
+        theme().text,
+        opacity,
+    );
     canvas.clip([0.0, 0.0, look.width, COLLAPSED.height]);
-    for (button, hover) in BUTTONS.into_iter().zip(look.hover) {
-        let (x, y) = button_center(button, look.width);
-        let y = y + top;
-        let glow = hover.clamp(0.0, 1.0);
-        if glow > 0.0 {
-            canvas.circle((x, y), BUTTON_RADIUS, FOREGROUND, 0.16 * glow * opacity);
-        }
-        let strength = (0.7 + 0.3 * glow) * opacity;
-        let mut path = PathBuilder::new();
-        match button {
-            Button::Minimize => {
-                path.move_to(x - GLYPH, y);
-                path.line_to(x + GLYPH, y);
-            }
-            Button::Close => {
-                path.move_to(x - GLYPH, y - GLYPH);
-                path.line_to(x + GLYPH, y + GLYPH);
-                path.move_to(x + GLYPH, y - GLYPH);
-                path.line_to(x - GLYPH, y + GLYPH);
-            }
-            Button::Resize => {
-                path.move_to(x - GLYPH, y - GLYPH);
-                path.line_to(x + GLYPH, y - GLYPH);
-                path.line_to(x + GLYPH, y + GLYPH);
-                path.line_to(x - GLYPH, y + GLYPH);
-                path.close();
-            }
-        }
-        if let Some(path) = path.finish() {
-            canvas.stroke(&path, 1.5, FOREGROUND, strength);
-        }
+    let lights = Lights {
+        hover: look.hover,
+        awake: 1.0,
+    };
+    let shown = opacity * look.controls.clamp(0.0, 1.0);
+    controls::draw_buttons(canvas, look.width, middle, &lights, shown);
+}
+
+fn draw_desks(canvas: &mut Canvas, look: &Look, (right, y): (f32, f32), opacity: f32) {
+    let shown = (look.desks - 1.0).clamp(0.0, 1.0) * opacity;
+    if shown <= 0.0 {
+        return;
     }
+    let first = right - (look.desks - 1.0) * DOT_STEP;
+    for dot in 0..look.desks.ceil() as usize {
+        let there = (look.desks - dot as f32).clamp(0.0, 1.0);
+        let place = (first + dot as f32 * DOT_STEP, y);
+        canvas.circle(
+            place,
+            DOT_RADIUS * there,
+            theme().muted,
+            0.4 * there * shown,
+        );
+    }
+    let place = (first + look.desk * DOT_STEP, y);
+    canvas.circle(place, DOT_RADIUS, theme().text, shown);
 }
 
 fn draw_clock(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, left: f32, opacity: f32) {
-    let accent = style(14.0, Weight::SEMIBOLD, ACCENT, Align::Start);
-    let time = style(68.0, Weight::SEMIBOLD, FOREGROUND, Align::Start);
-    let muted = style(15.0, Weight::MEDIUM, MUTED, Align::Start);
+    let accent = style(14.0, Weight::SEMIBOLD, theme().accent, Align::Start);
+    let time = style(68.0, Weight::SEMIBOLD, theme().text, Align::Start);
+    let muted = style(15.0, Weight::MEDIUM, theme().muted, Align::Start);
     let date = format!("{} {} {}", now.day, now.month_name(), now.year);
     text.draw(canvas, now.weekday_name(), (left, 62.0), accent, opacity);
     text.draw(
@@ -167,11 +163,11 @@ fn draw_clock(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, left: f32, 
 
 fn draw_calendar(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, left: f32, opacity: f32) {
     let column = |index: u32| left + CELL_WIDTH * (index as f32 + 0.5);
-    let title = style(14.0, Weight::SEMIBOLD, FOREGROUND, Align::Center);
+    let title = style(14.0, Weight::SEMIBOLD, theme().text, Align::Center);
     let middle = left + CELL_WIDTH * 3.5;
     text.draw(canvas, now.month_name(), (middle, 24.0), title, opacity);
 
-    let header = style(11.0, Weight::SEMIBOLD, MUTED, Align::Center);
+    let header = style(11.0, Weight::SEMIBOLD, theme().muted, Align::Center);
     for (index, label) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
         text.draw(canvas, label, (column(index as u32), 48.0), header, opacity);
     }
@@ -181,12 +177,12 @@ fn draw_calendar(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, left: f3
         let slot = first + day - 1;
         let position = (column(slot % 7), 70.0 + (slot / 7) as f32 * CELL_HEIGHT);
         let color = if day == now.day {
-            canvas.circle(position, 11.0, ACCENT, opacity);
-            ON_ACCENT
+            canvas.circle(position, 11.0, theme().accent, opacity);
+            theme().on_accent
         } else if slot % 7 >= 5 {
-            MUTED
+            theme().muted
         } else {
-            FOREGROUND
+            theme().text
         };
         let day_style = style(12.0, Weight::MEDIUM, color, Align::Center);
         text.draw(canvas, &day.to_string(), position, day_style, opacity);
@@ -293,17 +289,5 @@ mod tests {
             assert!((edge - last).abs() < 8.0);
             last = edge;
         }
-    }
-
-    #[test]
-    fn buttons_sit_at_the_right_end() {
-        assert_eq!(
-            button_at((WIDTH - BUTTON_EDGE, 16.0), WIDTH),
-            Some(Button::Close)
-        );
-        let resize = WIDTH - BUTTON_EDGE - BUTTON_GAP;
-        assert_eq!(button_at((resize, 16.0), WIDTH), Some(Button::Resize));
-        assert_eq!(button_at((WIDTH / 2.0, 16.0), WIDTH), None);
-        assert_eq!(button_at((WIDTH - BUTTON_EDGE, 90.0), WIDTH), None);
     }
 }

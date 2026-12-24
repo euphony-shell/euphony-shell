@@ -7,8 +7,11 @@ use std::{
 };
 
 use smithay::{
-    backend::{input::InputTime, renderer::element::memory::MemoryRenderBuffer},
-    desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
+    backend::{
+        input::InputTime,
+        renderer::element::{Id, memory::MemoryRenderBuffer},
+    },
+    desktop::{PopupManager, Space, Window, layer_map_for_output},
     input::{
         Seat, SeatState,
         keyboard::{Keycode, XkbConfig},
@@ -47,17 +50,23 @@ use crate::{
     config::{KEY_OPTIONS, KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
     cursor,
     desks::Desks,
+    doors::Doors,
     drag::Resizing,
     frame::Scene,
     hardware::Hardware,
+    looks::Looks,
     motion::Motions,
     panels::{ABOVE, BELOW},
     previews::{Photo, trusted},
     remote::{Remote, Watchers},
+    settings::Settings,
     snap::Preview,
     sprites::Gallery,
     stars::Stars,
-    switcher::Recent,
+    switcher::{Parallax, Recent},
+    themes::{self, Themes},
+    titles::{Hit, Titles, below_title},
+    windows::unanswered_size,
 };
 
 pub struct Home {
@@ -83,8 +92,15 @@ pub struct Euphony {
     pub desks: Desks,
     pub active_screen: Option<Output>,
     pub recent: Recent,
+    pub parallax: Option<Parallax>,
+    pub shade: Id,
     pub stars: Stars,
     pub gallery: Gallery,
+    pub themes: Themes,
+    pub looks: Looks,
+    pub doors: Doors,
+    pub titles: Titles,
+    pub settings: Option<Settings>,
     pub focused: Option<Window>,
     pub launching: Option<Instant>,
     pub super_alone: bool,
@@ -148,6 +164,10 @@ impl Euphony {
 
         let socket = listen(&handle, display)?;
         let remote = Remote::listen(&handle, &socket)?;
+        let themes = Themes::new();
+        if let Err(error) = themes::watch(&handle) {
+            eprintln!("theme changes need a restart: {error}");
+        }
         Ok(Self {
             handle,
             signal: event_loop.get_signal(),
@@ -163,8 +183,17 @@ impl Euphony {
             desks: Desks::default(),
             active_screen: None,
             recent: Recent::default(),
+            parallax: None,
+            shade: Id::new(),
             stars: Stars::default(),
+            themes,
             gallery: Gallery::default(),
+            looks: Looks::default(),
+            doors: Doors::default(),
+            titles: Titles::default(),
+            settings: Settings::prepare()
+                .inspect_err(|error| eprintln!("applications keep their own buttons: {error}"))
+                .ok(),
             focused: None,
             launching: None,
             super_alone: false,
@@ -223,6 +252,11 @@ impl Euphony {
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "Euphony")
             .env_remove("DISPLAY")
+            .envs(
+                self.settings
+                    .iter()
+                    .map(|settings| ("DCONF_PROFILE", &settings.profile)),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status();
@@ -246,6 +280,10 @@ impl Euphony {
         self.desks.advance(now);
         self.advance_preview();
         self.advance_stars();
+        self.advance_parallax();
+        self.doors.advance(now);
+        self.advance_theme();
+        self.titles.advance(now);
     }
 
     pub fn animating(&self) -> bool {
@@ -253,6 +291,10 @@ impl Euphony {
             || self.desks.sliding()
             || self.preview_moving()
             || self.stars.moving()
+            || self.titles.moving()
+            || self.doors.moving()
+            || self.themes.moving()
+            || self.parallax.as_ref().is_some_and(Parallax::moving)
     }
 
     pub fn active_window(&self) -> Option<Window> {
@@ -270,6 +312,11 @@ impl Euphony {
             preview: self.preview.as_ref(),
             stars: &self.stars,
             gallery: &self.gallery,
+            looks: &self.looks,
+            doors: &self.doors,
+            titles: &self.titles,
+            parallax: self.parallax.as_ref(),
+            shade: &self.shade,
         }
     }
 
@@ -278,13 +325,11 @@ impl Euphony {
         at: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         self.panel_under(at, ABOVE)
-            .or_else(|| {
-                let (window, corner) = self.space.element_under(at)?;
-                let (surface, offset) =
-                    window.surface_under(at - corner.to_f64(), WindowSurfaceType::ALL)?;
-                Some((surface, (offset + corner).to_f64()))
+            .or_else(|| match self.window_under(at) {
+                Some((_, Hit::Content(surface, corner))) => Some((surface, corner)),
+                Some(_) => None,
+                None => self.panel_under(at, BELOW),
             })
-            .or_else(|| self.panel_under(at, BELOW))
     }
 
     pub fn window_of(&self, surface: &WlSurface) -> Option<Window> {
@@ -312,6 +357,7 @@ impl Euphony {
             toplevel.send_pending_configure();
         }
         self.focused = window;
+        self.refresh_titles();
         self.refresh_keyboard();
         self.redraw_all();
     }
@@ -341,10 +387,13 @@ impl Euphony {
             .active_output()
             .and_then(|output| self.work_area(&output))
             .unwrap_or_default();
+        self.choose_buttons(&window);
+        let area = below_title(area, &window);
         self.space
             .map_element(window.clone(), centered(area, window.geometry()), true);
         self.fit_window(&window);
         self.list_window(&window);
+        self.open_door(&window);
         self.focus(Some(window));
     }
 
@@ -367,12 +416,14 @@ impl Euphony {
         let (Some(room), Some(toplevel)) = (self.work_area(&output), window.toplevel()) else {
             return;
         };
+        let room = below_title(room, window);
         let goal = self.arranged_place(window, &output);
         let size = window.geometry().size;
+        let settled = unanswered_size(toplevel).is_none();
         toplevel.with_pending_state(|state| {
             if let Some(goal) = goal {
                 state.size = Some(goal.size);
-            } else if size.w > room.size.w || size.h > room.size.h {
+            } else if settled && (size.w > room.size.w || size.h > room.size.h) {
                 state.size = Some((size.w.min(room.size.w), size.h.min(room.size.h)).into());
             }
         });
@@ -501,6 +552,15 @@ impl Euphony {
         let now = self.clock.now();
         for window in self.space.elements_for_output(output) {
             if self.screen_of(window).as_ref() == Some(output) {
+                window.send_frame(output, now, None, |_, _| Some(output.clone()));
+            }
+        }
+        let shown = self
+            .parallax
+            .as_ref()
+            .filter(|parallax| parallax.output == *output);
+        for window in shown.into_iter().flat_map(Parallax::windows) {
+            if self.space.element_location(window).is_none() {
                 window.send_frame(output, now, None, |_, _| Some(output.clone()));
             }
         }

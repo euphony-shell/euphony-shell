@@ -3,11 +3,12 @@ use std::f32::consts::PI;
 use crate::{
     canvas::Canvas,
     config::{
-        CARD_HOLD, CARD_PACE, CARD_SHRINK, CARD_STEP, CARD_TUG, CARDS_VISIBLE, FOREGROUND,
-        MAX_FRAME_STEP, PANEL, PREVIEW_PADDING, PREVIEW_RADIUS,
+        CARD_HOLD, CARD_PACE, CARD_SHRINK, CARD_STEP, CARD_TUG, CARDS_VISIBLE, MAX_FRAME_STEP,
+        PREVIEW_PADDING, PREVIEW_RADIUS,
     },
     image::Image,
     spring::{Spring, fade},
+    theme::theme,
 };
 
 const DOT_SPACING: f32 = 11.0;
@@ -233,7 +234,7 @@ impl Stack {
                 let hidden = next[1] + corner + padding + 1.0;
                 canvas.clip([whole[0], whole[1], whole[2], whole[3].min(hidden)]);
             }
-            canvas.panel(*frame, corner + padding, PANEL, *strength);
+            canvas.panel(*frame, corner + padding, theme().raised, *strength);
             canvas.image(image, content, corner, *strength);
             canvas.clip(whole);
         }
@@ -249,7 +250,7 @@ impl Stack {
                     top + height + DOT_OFFSET,
                 );
                 let strength = (1.0 - distance * 0.7) * growth.min(1.0) * opacity;
-                canvas.circle(center, DOT_RADIUS, FOREGROUND, strength);
+                canvas.circle(center, DOT_RADIUS, theme().text, strength);
             }
         }
     }

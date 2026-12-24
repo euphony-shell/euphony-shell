@@ -17,8 +17,10 @@ use smithay::{
 };
 
 use crate::{
-    snap::snapped,
+    input::LEFT_BUTTON,
     state::Euphony,
+    switcher::Parallax,
+    titles::{Hit, has_own_buttons},
     windows::{is_filled, is_fullscreen},
 };
 
@@ -41,6 +43,7 @@ enum Request<'a> {
     Maximize(&'a str),
     Minimize(&'a str),
     Restore(&'a str),
+    Drag(&'a str),
     Watch,
 }
 
@@ -52,6 +55,7 @@ impl<'a> Request<'a> {
             Some(("maximize", window)) => Some(Self::Maximize(window)),
             Some(("minimize", window)) => Some(Self::Minimize(window)),
             Some(("restore", screen)) => Some(Self::Restore(screen)),
+            Some(("drag", window)) => Some(Self::Drag(window)),
             None if text == "watch" => Some(Self::Watch),
             _ => None,
         }
@@ -165,6 +169,16 @@ impl Euphony {
                     self.minimize(&window);
                 }
             }
+            Request::Drag(name) => {
+                let held = self
+                    .seat
+                    .get_pointer()
+                    .is_some_and(|pointer| pointer.is_grabbed());
+                if let Some(window) = self.window_named(name).filter(|_| held) {
+                    self.focus(Some(window.clone()));
+                    self.press_frame(&window, &Hit::Title, LEFT_BUTTON, self.clock.now().into());
+                }
+            }
             Request::Restore(screen) => {
                 if let Some(window) = self.stars.latest_on(screen) {
                     self.restore(&window);
@@ -210,13 +224,24 @@ impl Euphony {
             .collect();
         let shows = |test: fn(&Window) -> bool| windows.iter().find(|window| test(window)).copied();
         let covering = shows(|window| window.toplevel().is_some_and(is_fullscreen));
-        let filling =
-            shows(|window| window.toplevel().is_some_and(is_filled) || snapped(window).is_some());
+        let filling = shows(|window| window.toplevel().is_some_and(is_filled));
+        let choosing = self
+            .parallax
+            .as_ref()
+            .filter(|parallax| parallax.output == *output)
+            .and_then(Parallax::chosen);
+        if let Some(window) = choosing {
+            return self.line_about(output, "choosing", Some(window));
+        }
         let (mode, window) = match (covering, filling) {
             (Some(window), _) => ("covered", Some(window)),
             (None, Some(window)) => ("filled", Some(window)),
             (None, None) => ("free", None),
         };
+        self.line_about(output, mode, window)
+    }
+
+    fn line_about(&self, output: &Output, mode: &str, window: Option<&Window>) -> String {
         let name = window
             .and_then(|window| self.name_of(window))
             .unwrap_or_default();
@@ -226,9 +251,15 @@ impl Euphony {
             .chars()
             .map(|letter| if letter.is_control() { ' ' } else { letter })
             .collect();
+        let controls = if window.is_some_and(has_own_buttons) {
+            "own"
+        } else {
+            "ours"
+        };
         let screen = output.name();
         let stars = self.stars.count_on(&screen);
-        format!("screen\t{screen}\t{mode}\t{stars}\t{name}\t{title}\n")
+        let (desk, desks) = self.desks.position(output);
+        format!("screen\t{screen}\t{mode}\t{stars}\t{desk}\t{desks}\t{controls}\t{name}\t{title}\n")
     }
 }
 
@@ -240,6 +271,7 @@ mod tests {
     fn only_known_requests_are_understood() {
         assert_eq!(Request::parse("focus abc"), Some(Request::Focus("abc")));
         assert_eq!(Request::parse("close abc"), Some(Request::Close("abc")));
+        assert_eq!(Request::parse("drag abc"), Some(Request::Drag("abc")));
         assert_eq!(Request::parse("watch"), Some(Request::Watch));
         assert_eq!(Request::parse("watch closely"), None);
         assert_eq!(Request::parse("focus"), None);

@@ -7,6 +7,9 @@ edition = "2024"
 measure = []
 sabotage = []
 
+[dependencies.euphony-ui]
+path = ".."
+
 [dependencies.smithay]
 git = "https://github.com/Smithay/smithay"
 rev = "907cdaa774f9"

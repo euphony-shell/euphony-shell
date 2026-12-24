@@ -1,5 +1,6 @@
 use std::{cell::Cell, time::Duration};
 
+use euphony_ui::theme::{light, theme};
 use smithay::{
     backend::renderer::element::solid::SolidColorBuffer,
     desktop::Window,
@@ -8,10 +9,11 @@ use smithay::{
 };
 
 use crate::{
-    config::{SNAP_GAP, SNAP_REACH, SNAP_TINT, SNAP_TOP_REACH},
+    config::{SNAP_GAP, SNAP_REACH, SNAP_STRENGTH, SNAP_TOP_REACH},
     desks::Goal,
     motion::{Glide, Slide},
     state::Euphony,
+    titles::{below_title, has_own_buttons},
     windows::{before, is_filled, is_fullscreen},
 };
 
@@ -57,22 +59,28 @@ pub fn set_snapped(window: &Window, side: Option<Side>) {
         .get_or_insert(Snapped::default)
         .0
         .set(side);
-    if let Some(toplevel) = window.toplevel() {
-        toplevel.with_pending_state(|pending| {
-            for state in [
-                State::TiledLeft,
-                State::TiledRight,
-                State::TiledTop,
-                State::TiledBottom,
-            ] {
-                if side.is_some() {
-                    pending.states.set(state);
-                } else {
-                    pending.states.unset(state);
-                }
+    square_edges(window);
+}
+
+pub fn square_edges(window: &Window) {
+    let square = snapped(window).is_some() || !has_own_buttons(window);
+    let Some(toplevel) = window.toplevel() else {
+        return;
+    };
+    toplevel.with_pending_state(|pending| {
+        for state in [
+            State::TiledLeft,
+            State::TiledRight,
+            State::TiledTop,
+            State::TiledBottom,
+        ] {
+            if square {
+                pending.states.set(state);
+            } else {
+                pending.states.unset(state);
             }
-        });
-    }
+        }
+    });
 }
 
 impl Side {
@@ -167,8 +175,10 @@ impl Preview {
         self.glide.advance(self.goal, now);
         let target = f64::from(self.zone.is_some());
         self.fade.advance(target, now);
+        let [r, g, b] = light(theme().accent).map(|channel| channel * SNAP_STRENGTH);
+        let tint = [r, g, b, SNAP_STRENGTH];
         self.tint
-            .update(self.glide.rect().size.to_i32_round(), SNAP_TINT);
+            .update(self.glide.rect().size.to_i32_round(), tint);
         self.zone.is_some() || !self.fade.rests_at(0.0)
     }
 
@@ -208,15 +218,15 @@ impl Euphony {
             return;
         };
         if !is_filled(toplevel) && snapped(window).is_none() {
-            before(window).set(self.space.element_geometry(window));
+            before(window).set(self.settled_place(window));
         }
-        let goal = side.rect(area);
         set_snapped(window, Some(side));
         toplevel.with_pending_state(|pending| {
             pending.states.unset(State::Maximized);
             pending.states.unset(State::Fullscreen);
-            pending.size = Some(goal.size);
         });
+        let goal = below_title(side.rect(area), window);
+        toplevel.with_pending_state(|pending| pending.size = Some(goal.size));
         toplevel.send_pending_configure();
         self.glide_to(window, goal);
     }

@@ -52,6 +52,7 @@ use smithay::{
 use crate::{
     drag::{Drag, Edges},
     state::{Euphony, owns, visitor},
+    titles::has_own_buttons,
 };
 
 impl CompositorHandler for Euphony {
@@ -87,6 +88,12 @@ impl CompositorHandler for Euphony {
         };
         window.on_commit();
         if let Some(index) = self.arriving.iter().position(|other| other == &window) {
+            let greeted = window
+                .toplevel()
+                .is_some_and(ToplevelSurface::is_initial_configure_sent);
+            if !greeted {
+                self.choose_buttons(&window);
+            }
             if greet_toplevel(&window) && !window.geometry().is_empty() {
                 self.arriving.remove(index);
                 self.place(window);
@@ -143,8 +150,10 @@ impl XdgShellHandler for Euphony {
         self.arriving.retain(|window| !owns(window, surface));
         self.homes.retain(|home| !owns(&home.window, surface));
         if let Some(window) = self.window_of(surface) {
+            self.close_door(&window);
             self.motions.forget(&window);
-            self.recent.forget(&window);
+            self.titles.forget(&window);
+            self.drop_card(&window);
             self.stars.forget(&window);
             self.unlist_window(&window);
             self.focused.take_if(|focused| *focused == window);
@@ -299,22 +308,34 @@ impl Euphony {
 
 impl XdgDecorationHandler for Euphony {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        without_title_bar(&toplevel);
+        self.decorate_window(&toplevel);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: Mode) {
-        without_title_bar(&toplevel);
+        self.decorate_window(&toplevel);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        without_title_bar(&toplevel);
+        self.decorate_window(&toplevel);
     }
 
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 }
 
-fn without_title_bar(toplevel: &ToplevelSurface) {
-    toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
+impl Euphony {
+    fn decorate_window(&self, toplevel: &ToplevelSurface) {
+        let window = self.window_of(toplevel.wl_surface());
+        decorate(toplevel, window.as_ref().is_some_and(has_own_buttons));
+    }
+}
+
+pub fn decorate(toplevel: &ToplevelSurface, own_buttons: bool) {
+    let mode = if own_buttons {
+        Mode::ClientSide
+    } else {
+        Mode::ServerSide
+    };
+    toplevel.with_pending_state(|state| state.decoration_mode = Some(mode));
     if toplevel.is_initial_configure_sent() {
         toplevel.send_pending_configure();
     }

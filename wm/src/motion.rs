@@ -65,6 +65,10 @@ impl Slide {
         self.spring.value
     }
 
+    pub fn at(&self) -> Duration {
+        self.at
+    }
+
     pub fn wake(&mut self, now: Duration) {
         if self.spring.speed == 0.0 {
             self.at = now;

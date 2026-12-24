@@ -6,15 +6,16 @@ use crate::{
     apps::{App, search},
     canvas::Canvas,
     config::{
-        ACCENT, CLOSE_SECONDS, FOREGROUND, ICON_FADE, ICON_SHARE, IDLE_RADIUS, IDLE_STRENGTH,
-        MAX_FRAME_STEP, MAX_RESULTS, MUTED, ON_ACCENT, OPEN_SECONDS, PANEL, PLANETS, PREVIEW_GAP,
-        RESULT_HEIGHT, RESULT_ICON, RINGS, RUNNING_RADIUS, SEARCH_HEIGHT, SEARCH_MARGIN,
-        SEARCH_WIDTH, STARS, SWIRL, TRACK_GAP, TRACK_OPACITY, VEIL_SECONDS,
+        CLOSE_SECONDS, ICON_FADE, ICON_SHARE, IDLE_RADIUS, IDLE_STRENGTH, MAX_FRAME_STEP,
+        MAX_RESULTS, OPEN_SECONDS, PLANETS, PREVIEW_GAP, RESULT_HEIGHT, RESULT_ICON, RINGS,
+        RUNNING_RADIUS, SEARCH_HEIGHT, SEARCH_MARGIN, SEARCH_WIDTH, STARS, SWIRL, TRACK_GAP,
+        TRACK_OPACITY, VEIL_SECONDS,
     },
     image::Image,
     spring::{Ramp, Spring, fade, glide},
     stack::Stack,
     text::{Align, Style, Text},
+    theme::theme,
 };
 
 const LABEL_LIMIT: usize = 16;
@@ -585,7 +586,7 @@ impl Orbit {
             let glow = self.glow.value.clamp(0.0, 1.0) * (1.0 - shade);
             let (x, y) = self.position(index);
             let [dx, dy, radius] = [0, 1, 2].map(|axis: usize| self.focus[axis].value);
-            canvas.ring((x + dx, y + dy), radius, 2.5, ACCENT, reveal * glow);
+            canvas.ring((x + dx, y + dy), radius, 2.5, theme().accent, reveal * glow);
         }
         for (index, node) in self.nodes.iter().enumerate() {
             let stack = self.stacks.iter().find(|stack| stack.app == node.app.id);
@@ -610,7 +611,7 @@ impl Orbit {
             let position = (noise(star, 1) * self.size.0, noise(star, 2) * self.size.1);
             let radius = 0.6 + noise(star, 3) * 1.1;
             let opacity = (0.15 + noise(star, 4) * 0.4) * brightness;
-            canvas.circle(position, radius, FOREGROUND, opacity);
+            canvas.circle(position, radius, theme().text, opacity);
         }
         let center = (self.size.0 / 2.0, self.size.1 / 2.0);
         for (index, ring) in RINGS.iter().enumerate() {
@@ -626,10 +627,10 @@ impl Orbit {
                     center.0 + angle.cos() * across,
                     center.1 + angle.sin() * down,
                 );
-                canvas.circle(position, 0.8, FOREGROUND, TRACK_OPACITY * brightness);
+                canvas.circle(position, 0.8, theme().text, TRACK_OPACITY * brightness);
             }
         }
-        let root = style(64.0, Weight::SEMIBOLD, FOREGROUND, Align::Center);
+        let root = style(64.0, Weight::SEMIBOLD, theme().text, Align::Center);
         text.draw(canvas, "/", center, root, brightness);
     }
 
@@ -650,9 +651,13 @@ impl Orbit {
         self.draw_icon(canvas, text, &node.app, ((x, y), node.radius()), shown);
         if node.running {
             let below = (x, y + node.radius() + 34.0);
-            canvas.circle(below, 2.5, ACCENT, visible);
+            canvas.circle(below, 2.5, theme().accent, visible);
         }
-        let color = if node.running { FOREGROUND } else { MUTED };
+        let color = if node.running {
+            theme().text
+        } else {
+            theme().muted
+        };
         let label = floating(13.0, Weight::MEDIUM, color);
         let below = (x, y + node.radius() + 18.0);
         text.draw(canvas, &shorten(&node.app.name), below, label, visible);
@@ -686,21 +691,21 @@ impl Orbit {
         }
         let color = PLANETS[hash(&app.id) as usize % PLANETS.len()];
         canvas.circle(center, radius, color, opacity);
-        let initials = floating(radius * 0.72, Weight::SEMIBOLD, ON_ACCENT);
+        let initials = floating(radius * 0.72, Weight::SEMIBOLD, theme().on_accent);
         text.draw(canvas, &initials_of(&app.name), center, initials, opacity);
     }
 
     fn draw_search(&self, canvas: &mut Canvas, text: &mut Text, search: &Search, opacity: f32) {
         let bounds = self.search_bounds(search);
         let [x, y, width, _] = bounds;
-        canvas.rounded(bounds, 16.0, PANEL, opacity);
+        canvas.rounded(bounds, 16.0, theme().raised, opacity);
         let (label, color) = if search.query.is_empty() {
-            ("Search apps", MUTED)
+            ("Search apps", theme().muted)
         } else {
-            (search.query.as_str(), FOREGROUND)
+            (search.query.as_str(), theme().text)
         };
         let query = style(16.0, Weight::MEDIUM, color, Align::Start);
-        let slash = style(18.0, Weight::SEMIBOLD, ACCENT, Align::Start);
+        let slash = style(18.0, Weight::SEMIBOLD, theme().accent, Align::Start);
         let middle = y + SEARCH_HEIGHT / 2.0;
         canvas.clip([x + 12.0, y, x + width - 12.0, y + bounds[3]]);
         text.draw(canvas, "/", (x + 18.0, middle), slash, opacity);
@@ -710,10 +715,10 @@ impl Orbit {
             let top = y + SEARCH_HEIGHT + row as f32 * RESULT_HEIGHT;
             let color = if row == search.selected {
                 let highlight = [x + 8.0, top, width - 16.0, RESULT_HEIGHT];
-                canvas.rounded(highlight, 10.0, ACCENT, opacity);
-                ON_ACCENT
+                canvas.rounded(highlight, 10.0, theme().accent, opacity);
+                theme().on_accent
             } else {
-                FOREGROUND
+                theme().text
             };
             let name = style(14.0, Weight::MEDIUM, color, Align::Start);
             let app = &self.apps[index];
