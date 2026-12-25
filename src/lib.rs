@@ -22,4 +22,5 @@ pub mod spring;
 pub mod stack;
 pub mod text;
 pub mod theme;
+pub mod updates;
 pub mod vitals;

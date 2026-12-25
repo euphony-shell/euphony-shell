@@ -12,6 +12,7 @@ pub mod gpus;
 pub mod guard;
 pub mod handlers;
 pub mod hardware;
+pub mod health;
 pub mod hold;
 pub mod idle;
 pub mod input;

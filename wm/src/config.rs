@@ -83,6 +83,9 @@ pub const CRASH_MEMORY: Duration = Duration::from_secs(60);
 pub const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
 pub const PANEL_PATIENCE: Duration = Duration::from_secs(1);
 
+pub const HEALTHY_AFTER: Duration = Duration::from_secs(5 * 60);
+pub const HEALTH_MARK: &str = "EUPHONY_HEALTH_MARK";
+
 pub const LOCK_AFTER: Duration = Duration::from_secs(10 * 60);
 pub const LOCK_STATE: &str = "EUPHONY_LOCK_STATE";
 pub const LOCKER: &str = "swaylock";

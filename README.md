@@ -62,17 +62,26 @@ Delete that file to remove it again.
 
 ## Versions and recovery
 
-`wm/euphony save` keeps the current build in `~/.local/share/euphony`, and the login screen uses that copy from then on. A version that runs for five minutes is marked as healthy. After three crashes within a minute, the last healthy version comes back by itself. A crash behind the lock screen always ends in the login screen.
+`wm/euphony save` keeps the current build in `~/.local/share/euphony`, and the login screen uses that copy from then on. A version that still responds after five minutes marks itself as healthy. After three crashes within a minute, the last healthy version comes back by itself. A crash behind the lock screen always ends in the login screen.
 
 | Command | Action |
 |---|---|
 | `euphony status` | Show what is running, the saved versions and the last events |
 | `euphony restart` | Start the window manager again, which closes every application |
+| `euphony updates` | Estimate how risky the waiting system updates are. It installs nothing |
 | `euphony back` | Change to the last healthy version before this one |
 | `euphony use VERSION` | Change to any saved version |
 | `euphony login` | End the session and return to the login screen |
 
 Link `~/.local/share/euphony/euphony` into a folder on your `PATH` to use it by name. `wm/rescue-test.sh` checks all of this in a temporary folder.
+
+`phone.sh` limits an SSH key to `status`, `restart`, `back` and `login`. Put this in front of the key in `~/.ssh/authorized_keys`:
+
+```
+command="~/.local/share/euphony/phone.sh",restrict
+```
+
+Write `phone.sh status` there instead for a key that may only look.
 
 | Keys | Action |
 |---|---|

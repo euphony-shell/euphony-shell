@@ -21,7 +21,10 @@ use smithay::{
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
-        rustix::io::{FdFlags, fcntl_setfd},
+        rustix::{
+            io::{FdFlags, fcntl_setfd},
+            process::{Signal, pidfd_send_signal},
+        },
         wayland_protocols::xdg::shell::server::xdg_toplevel::{ResizeEdge, State},
         wayland_server::{Client, protocol::wl_surface::WlSurface},
     },
@@ -41,7 +44,7 @@ use smithay::{
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
     xwayland::{
-        X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
+        X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler,
         xwm::{Reorder, ResizeEdge as X11Edge, WmWindowProperty, WmWindowType, XwmId},
     },
 };
@@ -64,6 +67,7 @@ const DISPLAYS: u32 = 33;
 pub struct X11 {
     door: Option<Door>,
     session: Option<RegistrationToken>,
+    server: Option<Client>,
     started: Option<Instant>,
     failures: u32,
     resting: Option<RegistrationToken>,
@@ -132,6 +136,7 @@ impl X11 {
         let x11 = Self {
             door,
             session: None,
+            server: None,
             started: None,
             failures: 0,
             resting: None,
@@ -226,7 +231,7 @@ impl Euphony {
         self.x11.resting = self
             .handle
             .insert_source(timer, |_, _, state| {
-                if state.x11_is_wanted() {
+                if state.x11_is_wanted() || !state.end_unused_server() {
                     TimeoutAction::ToDuration(X11_REST)
                 } else {
                     state.x11.resting = None;
@@ -235,6 +240,22 @@ impl Euphony {
                 }
             })
             .ok();
+    }
+
+    fn end_unused_server(&self) -> bool {
+        if !self.x11.is_running() {
+            return true;
+        }
+        let signal = |signal| {
+            let data = self.x11.server.as_ref()?.get_data::<XWaylandClientData>()?;
+            pidfd_send_signal(data.pidfd()?, signal).ok()
+        };
+        if signal(Signal::STOP).is_none() {
+            return true;
+        }
+        let unused = !self.x11_is_wanted();
+        signal(if unused { Signal::KILL } else { Signal::CONT });
+        unused
     }
 
     fn stop_x11(&mut self) {
@@ -284,6 +305,7 @@ impl Euphony {
         fcntl_setfd(&door.listener, FdFlags::CLOEXEC)?;
         let (server, client) = spawned?;
         self.x11.started = Some(Instant::now());
+        let own = client.clone();
         let token = self
             .handle
             .insert_source(server, move |event, _, state| {
@@ -299,6 +321,7 @@ impl Euphony {
             })
             .map_err(|error| error.to_string())?;
         self.x11.session = Some(token);
+        self.x11.server = Some(own);
         self.rest_x11_soon();
         Ok(())
     }
@@ -314,6 +337,7 @@ impl Euphony {
 
     fn end_x11(&mut self) {
         self.x11.wm = None;
+        self.x11.server = None;
         self.x11.main_screen = None;
         self.x11.menus.clear();
         if let Some(resting) = self.x11.resting.take() {

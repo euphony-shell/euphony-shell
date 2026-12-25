@@ -93,16 +93,20 @@ status() {
 }
 
 save() {
-    local source=$here/.. wm id count=0 good=0 version running
+    local source=$here/.. wm id count=0 good=0 version running script
     running=$(cat "$run/version" 2> /dev/null)
     wm=$source/target/release/euphony-shell
     [ "$source/target/measure/release/euphony-shell" -ot "$wm" ] ||
         wm=$source/target/measure/release/euphony-shell
     [ -x "$wm" ] && [ -x "$source/target/release/euphony-ui" ] ||
         fail "Build it first, then run wm/euphony save from the source folder."
-    bash -n "$here/session.sh" && bash -n "$here/euphony" || fail "The scripts are damaged, nothing was saved."
+    for script in session.sh euphony phone.sh; do
+        bash -n "$here/$script" || fail "The scripts are damaged, nothing was saved."
+    done
     mkdir -p "$versions" || exit 1
-    place_script session.sh && place_script euphony || fail "The scripts could not be saved."
+    for script in session.sh euphony phone.sh; do
+        place_script "$script" || fail "The scripts could not be saved."
+    done
     if cmp -s "$wm" "$store/current/euphony-shell" &&
         cmp -s "$source/target/release/euphony-ui" "$store/current/euphony-ui"; then
         echo "This build is already saved as $(current)."
@@ -185,9 +189,16 @@ login() {
     echo "The login screen returns."
 }
 
+updates() {
+    local ui=$store/current/euphony-ui
+    [ -x "$ui" ] || ui=$here/../target/release/euphony-ui
+    [ -x "$ui" ] || fail "Euphony is not built yet."
+    exec "$ui" updates
+}
+
 case $1 in
-    status | save | restart | back | login) "$1" ;;
+    updates | status | save | restart | back | login) "$1" ;;
     use) use "$2" ;;
     fall-back) fall_back "$2" ;;
-    *) fail "Usage: euphony status | restart | back | login | use VERSION | save" ;;
+    *) fail "Usage: euphony status | updates | restart | back | login | use VERSION | save" ;;
 esac

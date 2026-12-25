@@ -15,7 +15,7 @@ use std::{
 };
 
 use euphony_shell::{
-    config::{LOCK_STATE, TERMINAL},
+    config::{HEALTH_MARK, LOCK_STATE, TERMINAL},
     focus::KeyFocus,
     frame::{Element, backdrop},
     guard::Ward,
@@ -145,6 +145,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         "games" => {
             check_games(&mut studio)?;
+            check_visits(&mut studio)?;
             return check_frameless(&mut studio);
         }
         "tools" => return check_tools(&mut studio, &picture),
@@ -153,6 +154,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             check_lock(&mut studio, &picture)?;
             assert_eq!(told_lock(), "open");
             println!("ok: the session always knows if the screen is locked");
+            check_health(&mut studio)?;
             return check_x11(&mut studio, &picture);
         }
         other => return Err(format!("unknown part: {other}").into()),
@@ -471,6 +473,7 @@ fn run_parts(gpu: &str, picture: &str) -> Result<(), Box<dyn Error>> {
             .env("PATH", pretend_tools(&folder)?)
             .env("XDG_CONFIG_HOME", &folder)
             .env(LOCK_STATE, folder.join("lock-state"))
+            .env(HEALTH_MARK, folder.join("healthy"))
             .env("OFFSCREEN_PART", part)
             .spawn()?;
         running.push((part, folder, child));
@@ -1113,6 +1116,18 @@ fn check_guard(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
         .state
         .move_pointer((600.0, 400.0).into(), InputTime::now());
     studio.run(20)
+}
+
+fn check_health(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let mark = PathBuf::from(std::env::var_os(HEALTH_MARK).ok_or("no health mark")?);
+    let after = Duration::from_millis(300);
+    studio.state.prove_health(after);
+    std::thread::sleep(after * 2);
+    assert!(!mark.exists(), "a frozen WM was marked as healthy");
+    studio.pause(after)?;
+    assert!(mark.exists(), "a working WM was not marked as healthy");
+    println!("ok: only a WM that responds is marked as healthy");
+    Ok(())
 }
 
 fn told_lock() -> String {
@@ -1925,6 +1940,26 @@ fn check_games(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
             state.space.elements().count() == 1
         })?;
     }
+    Ok(())
+}
+
+fn check_visits(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let folder = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").ok_or("no folder")?);
+    let (script, report) = (folder.join("visits.py"), folder.join("visits"));
+    std::fs::write(&script, include_str!("pretend_visits.py"))?;
+    let (script, shown) = (script.display(), report.display());
+    studio.state.launch(&format!("python3 {script} {shown}"));
+    let ended = || std::fs::read_to_string(&report).unwrap_or_default();
+    let begun = Instant::now();
+    while ended().is_empty() {
+        studio.step()?;
+        assert!(
+            begun.elapsed() < WATCH * 2,
+            "the short X11 visits never end"
+        );
+    }
+    assert_eq!(ended(), "0", "a short X11 visit was cut off");
+    println!("ok: X11 applications that open one after another are never cut off");
     Ok(())
 }
 

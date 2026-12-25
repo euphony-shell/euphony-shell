@@ -11,7 +11,6 @@ fi
 crash_limit=3
 crash_window=60
 start_time=10
-healthy_after=${EUPHONY_HEALTHY_AFTER:-300}
 run=${XDG_RUNTIME_DIR:-/run/user/$UID}/euphony-session
 log=$store/euphony-shell.log
 names="WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DCONF_PROFILE"
@@ -34,7 +33,6 @@ forget_session() {
 } 2>> "$log"
 
 finish() {
-    [ -z "$timer" ] || kill "$timer" 2> /dev/null
     rm -f "$run"/{session,wm,version,request,lock}
     forget_session
 }
@@ -81,11 +79,8 @@ while true; do
     echo "$version" > "$run/version"
     echo "=== $(date '+%F %T') $version" >> "$log"
     forget_session
-    timer=
-    if [ -d "$store/versions/$version" ]; then
-        (read -rt "$healthy_after" <> <(:); touch "$store/versions/$version/healthy") &
-        timer=$!
-    fi
+    export EUPHONY_HEALTH_MARK=
+    [ ! -d "$store/versions/$version" ] || EUPHONY_HEALTH_MARK=$store/versions/$version/healthy
     [ -z "$returned" ] || announce "$returned" &
     returned=
     begun=$SECONDS
@@ -93,7 +88,6 @@ while true; do
         --why="The power key wakes the laptop" --mode=block \
         sh -c 'echo $$ > "$0"; exec "$1"' "$run/wm" "$wm" 2>> "$log"
     code=$?
-    [ -z "$timer" ] || kill "$timer" 2> /dev/null
     echo "exit $code" >> "$log"
     request=$(cat "$run/request" 2> /dev/null)
     lock=$(cat "$run/lock" 2> /dev/null || echo silent)

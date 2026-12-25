@@ -3,7 +3,7 @@ here=$(dirname "$(realpath "$0")")
 place=$(mktemp -d)
 trap 'rm -rf "$place"' EXIT
 mkdir -p "$place"/{fake,run,home,source/wm,source/target/release}
-cp "$here/session.sh" "$here/euphony" "$place/source/wm/"
+cp "$here"/{session.sh,euphony,phone.sh,freeze-test.sh} "$place/source/wm/"
 unset EUPHONY_WM
 export HOME=$place/home XDG_DATA_HOME=$place/home/share XDG_RUNTIME_DIR=$place/run
 export PATH=$place/fake:$PATH CALLS=$place/calls
@@ -49,14 +49,14 @@ until_true() {
     return 1
 }
 
-stay='echo open > "$EUPHONY_LOCK_STATE"; read -rt 40 <> <(:)'
+stay='echo open > "$EUPHONY_LOCK_STATE"; (read -rt 2 <> <(:); [ "$(cut -d" " -f3 "/proc/$$/stat")" = T ] || : > "$EUPHONY_HEALTH_MARK") & read -rt 40 <> <(:)'
 locked='echo locked > "$EUPHONY_LOCK_STATE"; sleep 0.2; exit 134'
 
 good=$(build good "$stay")
 check "a build is saved and chosen" '[ -x "$store/versions/$good/euphony-shell" ]'
 check "saving the same build again changes nothing" '"$euphony" save | grep -q "already saved"'
 
-EUPHONY_HEALTHY_AFTER=1 "$session" inside &
+"$session" inside &
 job=$!
 check "a version that keeps running becomes healthy" 'until_true "[ -e $store/versions/$good/healthy ]"'
 check "status names it" '"$euphony" status | grep -q "running: $good"'
@@ -115,6 +115,40 @@ check "the running version is never removed" '[ -e "$store/versions/$shut" ]'
 newest=$(build newest 'exit 0')
 check "old builds are removed, healthy ones stay" \
     '[ -e "$store/versions/$good" ] && [ ! -e "$store/versions/$bad" ] && [ -e "$store/versions/$newest" ]'
+
+frozen() {
+    [ "$(cut -d' ' -f3 "/proc/$(cat "$place/run/euphony-session/wm")/stat" 2> /dev/null)" = T ]
+}
+
+running() {
+    [ "$(cat "$place/run/euphony-session/version")" = "$1" ] && ! frozen
+}
+
+"$euphony" use "$newest" > /dev/null
+"$euphony" use "$good" > /dev/null
+touch "$store/versions/$good/healthy"
+"$session" inside &
+job=$!
+until_true 'running "$good"'
+sleep 0.5
+stuck=$("$place/source/wm/freeze-test.sh" 1 60)
+"$euphony" use "$stuck" > /dev/null
+check "a version can freeze on purpose" 'until_true frozen'
+check "a frozen version still looks alive" '"$euphony" status | grep -q "running: $stuck"'
+SSH_ORIGINAL_COMMAND=back "$store/phone.sh" > /dev/null
+check "the phone brings the healthy version back" 'until_true "running $good"'
+sleep 0.5
+stuck=$("$place/source/wm/freeze-test.sh" 1 2)
+"$euphony" use "$stuck" > /dev/null
+until_true frozen
+sleep 5
+check "without the phone it comes back by itself" 'until_true "running $good"'
+check "a frozen version never becomes healthy" '! ls "$store"/versions/*-freezes/healthy > /dev/null 2>&1'
+sleep 0.5
+"$euphony" login > /dev/null
+until_true '! kill -0 $job 2> /dev/null'
+"$euphony" use "$newest" > /dev/null
+
 echo 'if then' >> "$place/source/wm/session.sh"
 check "a damaged script is never saved" '! "$euphony" save 2> /dev/null && bash -n "$store/session.sh"'
 check "a damaged source folder does not stop the login" \

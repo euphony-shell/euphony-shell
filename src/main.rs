@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .nth(2)
                 .ok_or("usage: euphony-ui momento SCREEN")?,
         ),
+        Some("updates") => euphony_ui::updates::run(),
         Some(other) => Err(format!("unknown command: {other}").into()),
     }
 }
