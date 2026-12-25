@@ -15,7 +15,7 @@ use std::{
 };
 
 use euphony_shell::{
-    config::TERMINAL,
+    config::{LOCK_STATE, TERMINAL},
     focus::KeyFocus,
     frame::{Element, backdrop},
     guard::Ward,
@@ -143,11 +143,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             check_launcher(&mut studio, &picture)?;
             return check_bar(&mut studio, &picture);
         }
-        "games" => return check_games(&mut studio),
+        "games" => {
+            check_games(&mut studio)?;
+            return check_frameless(&mut studio);
+        }
         "tools" => return check_tools(&mut studio, &picture),
         "crashes" => {
             check_guard(&mut studio)?;
             check_lock(&mut studio, &picture)?;
+            assert_eq!(told_lock(), "open");
+            println!("ok: the session always knows if the screen is locked");
             return check_x11(&mut studio, &picture);
         }
         other => return Err(format!("unknown part: {other}").into()),
@@ -465,6 +470,7 @@ fn run_parts(gpu: &str, picture: &str) -> Result<(), Box<dyn Error>> {
             .env("EUPHONY_TEST_HELPER", pretend_helper(&folder)?)
             .env("PATH", pretend_tools(&folder)?)
             .env("XDG_CONFIG_HOME", &folder)
+            .env(LOCK_STATE, folder.join("lock-state"))
             .env("OFFSCREEN_PART", part)
             .spawn()?;
         running.push((part, folder, child));
@@ -1109,6 +1115,13 @@ fn check_guard(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
     studio.run(20)
 }
 
+fn told_lock() -> String {
+    std::env::var(LOCK_STATE)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
 fn check_lock(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     let window = studio.state.space.elements().next().unwrap().clone();
     let keyboard = studio.state.seat.get_keyboard().unwrap();
@@ -1132,6 +1145,7 @@ fn check_lock(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> 
         assert!(begun.elapsed() < PATIENCE, "the screen never locked");
         if studio.state.lock.is_on() {
             assert_ne!(keyboard.current_focus(), KeyFocus::of(&window));
+            assert_eq!(told_lock(), "locked");
         }
     }
     assert!(studio.state.lock.hides_everything());
@@ -1911,6 +1925,76 @@ fn check_games(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
             state.space.elements().count() == 1
         })?;
     }
+    Ok(())
+}
+
+fn check_frameless(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let desk = studio.state.space.elements().next().unwrap().clone();
+    let other = screen("beside");
+    let global = other.create_global::<Euphony>(&studio.state.display);
+    other.change_current_state(None, None, None, Some((SIZE.0, 0).into()));
+    studio.state.space.map_output(&other, (SIZE.0, 0));
+    let folder = std::env::var("XDG_CONFIG_HOME")?;
+    let script = format!("{folder}/frameless.py");
+    std::fs::write(&script, include_str!("pretend_frameless.py"))?;
+    let here = Rectangle::from_size(SIZE.into());
+    let there = Rectangle::new((SIZE.0, 0).into(), SIZE.into());
+
+    studio.state.launch(&format!("python3 {script} game"));
+    studio.wait_for("a frameless game opens", |state| {
+        state.space.elements().count() == 2
+    })?;
+    studio.pause(Duration::from_millis(600))?;
+    let game = studio.state.active_window().unwrap();
+    assert_eq!(studio.rect(&game), here);
+    for (key, goal) in [(RIGHT, there), (LEFT, here)] {
+        studio.tap(&[LOGO, SHIFT, key]);
+        studio.pause(Duration::from_millis(900))?;
+        assert!(studio.state.space.elements().any(|window| window == &game));
+        assert_eq!(studio.rect(&game), goal);
+    }
+    println!("ok: tiling moves it whole to the next screen");
+    for key in [F11, F11, M, M] {
+        studio.tap(&[LOGO, key]);
+        studio.pause(Duration::from_millis(500))?;
+        assert_eq!(studio.rect(&game), here, "{key}");
+    }
+    println!("ok: a frameless game fills the screen and never shrinks");
+
+    studio.state.launch(&format!("python3 {script} note"));
+    studio.wait_for("an X11 notification shows", |state| {
+        state.x11.menus.len() == 1
+    })?;
+    studio.pause(Duration::from_millis(400))?;
+    let note = studio.state.x11.menus[0].last_configure();
+    assert_eq!(note, Rectangle::new((2200, 700).into(), (283, 90).into()));
+    assert_eq!(studio.state.active_window(), Some(game));
+    assert_eq!(studio.state.space.elements().count(), 2);
+    println!("ok: an X11 notification stays where it asked and takes no focus");
+    studio.wait_for("the notification leaves", |state| {
+        state.x11.menus.is_empty()
+    })?;
+
+    studio.state.launch(&format!("python3 {script} late"));
+    studio.wait_for("a window that changed its mind opens", |state| {
+        state.space.elements().count() == 3
+    })?;
+    studio.pause(Duration::from_millis(500))?;
+    let late = studio.state.active_window().unwrap();
+    assert_eq!(studio.rect(&late), here);
+    println!("ok: a window that comes back gets the size it asked for");
+
+    for _ in 0..2 {
+        studio.tap(&[LOGO, Q]);
+        studio.pause(Duration::from_millis(500))?;
+    }
+    studio.wait_for("both frameless windows close", |state| {
+        state.space.elements().count() == 1
+    })?;
+    studio.state.remove_output(&other);
+    studio.state.display.remove_global::<Euphony>(global);
+    studio.state.settle_desks();
+    studio.state.focus(Some(desk));
     Ok(())
 }
 

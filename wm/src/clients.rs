@@ -18,6 +18,7 @@ type Area = Size<i32, Logical>;
 struct Wish {
     maximized: Cell<bool>,
     fullscreen: Cell<bool>,
+    always_whole: Cell<bool>,
     size: Cell<Option<Area>>,
 }
 
@@ -81,6 +82,17 @@ pub fn is_fullscreen(window: &Window) -> bool {
 
 pub fn is_filled(window: &Window) -> bool {
     has_state(window, State::Maximized) || is_fullscreen(window)
+}
+
+pub fn is_always_whole(window: &Window) -> bool {
+    window.is_x11() && is_fullscreen(window) && wish(window).always_whole.get()
+}
+
+pub fn keep_whole(window: &Window, on: bool) {
+    let frameless = window
+        .x11_surface()
+        .is_some_and(|surface| surface.is_decorated());
+    wish(window).always_whole.set(on && frameless);
 }
 
 pub fn ask_size(window: &Window, size: Area) {

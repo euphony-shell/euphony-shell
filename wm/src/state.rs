@@ -23,7 +23,7 @@ use smithay::{
             EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
             generic::Generic,
         },
-        wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities,
+        wayland_protocols::xdg::shell::server::xdg_toplevel::{State, WmCapabilities},
         wayland_server::{
             Client, Display, DisplayHandle,
             backend::{ClientData, ClientId, DisconnectReason},
@@ -52,7 +52,7 @@ use smithay::{
 };
 
 use crate::{
-    clients::{ask_size, surface_of, tell, unanswered_size},
+    clients::{ask_size, change_state, keep_whole, surface_of, tell, unanswered_size},
     config::{KEY_OPTIONS, KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
     cursor,
     desks::Desks,
@@ -442,6 +442,10 @@ impl Euphony {
             .and_then(|output| self.work_area(&output))
             .unwrap_or_default();
         self.choose_buttons(&window);
+        if self.wants_whole_screen(&window) {
+            keep_whole(&window, true);
+            change_state(&window, State::Fullscreen, true);
+        }
         let area = below_title(area, &window);
         self.space
             .map_element(window.clone(), centered(area, window.geometry()), true);

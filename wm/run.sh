@@ -2,7 +2,7 @@
 cd "$(dirname "$0")/.." || exit 1
 minutes=$1
 wm=$(realpath -m "${EUPHONY_WM:-target/release/euphony-shell}")
-log=$PWD/target/euphony-shell.log
+log=${XDG_DATA_HOME:-$HOME/.local/share}/euphony/euphony-shell.log
 
 [[ -z $minutes || $minutes =~ ^[1-9][0-9]*$ ]] || { echo "Usage: wm/run.sh [MINUTES]"; exit 1; }
 [ -x "$wm" ] || { echo "Build it first: cargo build --release"; exit 1; }
@@ -12,6 +12,7 @@ if pgrep -u "$USER" -x cosmic-session > /dev/null; then
 fi
 [ "$(tty)" = /dev/tty3 ] || { echo "Run this from Ctrl+Alt+F3."; exit 1; }
 
+mkdir -p "$(dirname "$log")"
 export EUPHONY_WM=$wm
 limit=()
 if [ -n "$minutes" ]; then

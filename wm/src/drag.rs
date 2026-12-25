@@ -14,7 +14,7 @@ use smithay::{
 };
 
 use crate::{
-    clients::{ask_size, asked_size, change_state, is_filled, size_limits, tell},
+    clients::{ask_size, asked_size, change_state, is_always_whole, is_filled, size_limits, tell},
     config::{DRAG_THRESHOLD, SMALLEST_WINDOW},
     snap::{set_snapped, snapped},
     state::Euphony,
@@ -109,7 +109,7 @@ impl Euphony {
         else {
             return;
         };
-        if matches!(drag, Drag::Resize(_)) && is_filled(window) {
+        if is_always_whole(window) || (matches!(drag, Drag::Resize(_)) && is_filled(window)) {
             return;
         }
         self.homes.retain(|home| &home.window != window);

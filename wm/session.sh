@@ -1,12 +1,23 @@
 #!/bin/bash
 here=$(dirname "$(realpath "$0")")
+store=$(realpath -m "${XDG_DATA_HOME:-$HOME/.local/share}/euphony")
+if [ -z "$EUPHONY_WM" ] && [ "$here" != "$store" ] && [ -x "$store/session.sh" ]; then
+    exec "$store/session.sh" "$@"
+fi
 if [ "$1" != inside ]; then
     exec "${SHELL:-/bin/sh}" -l -c 'exec "$0" inside' "$here/session.sh"
 fi
-cd "$here/.." || exit 1
-wm=$(realpath -m "${EUPHONY_WM:-target/measure/release/euphony-shell}")
-log=$PWD/target/euphony-shell.log
+
+crash_limit=3
+crash_window=60
+start_time=10
+healthy_after=${EUPHONY_HEALTHY_AFTER:-300}
+run=${XDG_RUNTIME_DIR:-/run/user/$UID}/euphony-session
+log=$store/euphony-shell.log
 names="WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DCONF_PROFILE"
+plain_path=$PATH
+mkdir -p "$store" "$run" || exit 1
+cd "$HOME" || exit 1
 
 for _ in {1..20}; do
     pgrep -u "$USER" -x cosmic-session > /dev/null || break
@@ -22,14 +33,96 @@ forget_session() {
     systemctl --user stop xdg-desktop-portal.service xdg-desktop-portal-gtk.service
 } 2>> "$log"
 
+finish() {
+    [ -z "$timer" ] || kill "$timer" 2> /dev/null
+    rm -f "$run"/{session,wm,version,request,lock}
+    forget_session
+}
+
+choose() {
+    if [ -n "$EUPHONY_WM" ]; then
+        version=development
+        wm=$(realpath -m "$EUPHONY_WM")
+        tools=$(realpath -m "$here/../target/release")
+    elif [ -x "$store/current/euphony-shell" ]; then
+        tools=$(realpath "$store/current")
+        version=$(basename "$tools")
+        wm=$tools/euphony-shell
+    else
+        version=unsaved
+        tools=$(realpath -m "$here/../target/release")
+        wm=$tools/euphony-shell
+    fi
+}
+
+record() {
+    echo "$(date '+%F %T') $*" | tee -a "$store/history" >> "$log"
+}
+
+announce() {
+    gdbus wait --session --timeout 20 org.freedesktop.Notifications &&
+        gdbus call --session --dest org.freedesktop.Notifications \
+            --object-path /org/freedesktop/Notifications \
+            --method org.freedesktop.Notifications.Notify \
+            Euphony 0 "" "Euphony went back to an older version" \
+            "The newer one kept crashing. This is $1." "[]" "{}" 15000
+} > /dev/null 2>&1
+
 [ "$(stat -c %s "$log" 2> /dev/null || echo 0)" -lt 5000000 ] || mv "$log" "$log.old"
-echo "=== $(date '+%F %T')" >> "$log"
-trap forget_session EXIT
+trap finish EXIT
 trap 'exit 1' TERM HUP INT
-forget_session
-export PATH=$PWD/target/release:$PATH
-systemd-inhibit --what=handle-power-key --who="Euphony Shell" --why="The power key wakes the laptop" --mode=block \
-    "$wm" 2>> "$log"
-code=$?
-echo "exit $code" >> "$log"
-exit $code
+echo $$ > "$run/session"
+export EUPHONY_LOCK_STATE=$run/lock
+crashes=()
+returned=
+while true; do
+    choose
+    rm -f "$run"/{wm,request,lock}
+    echo "$version" > "$run/version"
+    echo "=== $(date '+%F %T') $version" >> "$log"
+    forget_session
+    timer=
+    if [ -d "$store/versions/$version" ]; then
+        (read -rt "$healthy_after" <> <(:); touch "$store/versions/$version/healthy") &
+        timer=$!
+    fi
+    [ -z "$returned" ] || announce "$returned" &
+    returned=
+    begun=$SECONDS
+    PATH=$tools:$plain_path systemd-inhibit --what=handle-power-key --who="Euphony Shell" \
+        --why="The power key wakes the laptop" --mode=block \
+        sh -c 'echo $$ > "$0"; exec "$1"' "$run/wm" "$wm" 2>> "$log"
+    code=$?
+    [ -z "$timer" ] || kill "$timer" 2> /dev/null
+    echo "exit $code" >> "$log"
+    request=$(cat "$run/request" 2> /dev/null)
+    lock=$(cat "$run/lock" 2> /dev/null || echo silent)
+    [ "$lock" != silent ] || [ $((SECONDS - begun)) -ge "$start_time" ] || lock=open
+
+    [ "$request" != login ] || exit 0
+    if [ "$request" != restart ]; then
+        [ "$code" != 0 ] || exit 0
+        [ -z "$EUPHONY_WM" ] || exit "$code"
+        record "$version crashed with exit code $code"
+    fi
+    if [ "$lock" != open ]; then
+        record "the screen was locked, so the login screen returns"
+        exit "$code"
+    fi
+    if [ "$request" = restart ]; then
+        crashes=()
+        continue
+    fi
+
+    now=$(date +%s)
+    recent=("$now")
+    for crash in "${crashes[@]}"; do
+        [ $((now - crash)) -ge "$crash_window" ] || recent+=("$crash")
+    done
+    crashes=("${recent[@]}")
+    if [ "${#crashes[@]}" -ge "$crash_limit" ]; then
+        returned=$("$here/euphony" fall-back "$version") || exit "$code"
+        crashes=()
+    fi
+    sleep 1
+done

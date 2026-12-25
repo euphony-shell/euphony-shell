@@ -4,6 +4,7 @@ use euphony_shell::{
     config::{LOCK_AFTER, SHARE_SESSION, TERMINAL},
     guard::Ward,
     hardware,
+    lock::tell_session,
     state::Euphony,
 };
 
@@ -26,6 +27,7 @@ fn main() -> ExitCode {
 
 fn run(command: &str) -> Result<bool, Box<dyn Error>> {
     let (mut event_loop, mut state) = hardware::start()?;
+    tell_session(false);
     state.start(Ward::Components);
     state.lock_when_idle(LOCK_AFTER);
     state.launch(SHARE_SESSION);

@@ -1,6 +1,6 @@
 #!/bin/bash
 rounds=${1:-10}
-log=$(dirname "$0")/../target/euphony-shell.log
+log=${XDG_DATA_HOME:-$HOME/.local/share}/euphony/euphony-shell.log
 asleep=25
 awake=15
 

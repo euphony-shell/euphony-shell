@@ -9,7 +9,8 @@ use smithay::{
 
 use crate::{
     clients::{
-        answer, ask_size, change_state, has_state, is_filled, is_fullscreen, tell, unanswered_size,
+        answer, ask_size, change_state, has_state, is_always_whole, is_filled, is_fullscreen, tell,
+        unanswered_size,
     },
     config::RESTORED_SHARE,
     desks::Goal,
@@ -116,7 +117,10 @@ impl Euphony {
     }
 
     pub fn toggle_fill(&mut self, state: State) {
-        if let Some(window) = self.active_window() {
+        if let Some(window) = self
+            .active_window()
+            .filter(|window| !is_always_whole(window))
+        {
             self.fill(&window, state, !has_state(&window, state), None);
         }
     }

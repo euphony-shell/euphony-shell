@@ -37,8 +37,6 @@ The window manager can currently:
 - show layer-shell panels such as Orbit, with previews of open windows
 - snap windows to halves and quarters, and keep separate workspaces on every screen
 
-A login entry is not there yet.
-
 ## Building
 
 You need a recent stable Rust toolchain. On Ubuntu 24.04 or Pop!_OS 24.04:
@@ -61,6 +59,20 @@ sed "s|@SESSION@|$PWD/wm/session.sh|" wm/euphony.desktop | sudo tee /usr/share/w
 ```
 
 Delete that file to remove it again.
+
+## Versions and recovery
+
+`wm/euphony save` keeps the current build in `~/.local/share/euphony`, and the login screen uses that copy from then on. A version that runs for five minutes is marked as healthy. After three crashes within a minute, the last healthy version comes back by itself. A crash behind the lock screen always ends in the login screen.
+
+| Command | Action |
+|---|---|
+| `euphony status` | Show what is running, the saved versions and the last events |
+| `euphony restart` | Start the window manager again, which closes every application |
+| `euphony back` | Change to the last healthy version before this one |
+| `euphony use VERSION` | Change to any saved version |
+| `euphony login` | End the session and return to the login screen |
+
+Link `~/.local/share/euphony/euphony` into a folder on your `PATH` to use it by name. `wm/rescue-test.sh` checks all of this in a temporary folder.
 
 | Keys | Action |
 |---|---|
@@ -94,5 +106,11 @@ cargo run -p euphony-shell --example offscreen /dev/dri/renderD128 picture.ppm
 
 ## Mirrors
 
-- [GitHub](https://github.com/melodimistis/euphony-shell)
-- [Codeberg](https://codeberg.org/melodimistis/euphony-shell)
+- [GitHub](https://github.com/euphony-shell/euphony-shell)
+- [Codeberg](https://codeberg.org/euphony-shell/euphony-shell)
+
+## License
+
+Copyright (C) 2026 melodimistis
+
+Euphony Shell is free software. You can redistribute it and modify it under the terms of the [GNU General Public License](LICENSE), either version 3 or, at your option, any later version.

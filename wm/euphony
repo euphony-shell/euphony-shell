@@ -1,0 +1,193 @@
+#!/bin/bash
+here=$(dirname "$(realpath "$0")")
+store=$(realpath -m "${XDG_DATA_HOME:-$HOME/.local/share}/euphony")
+versions=$store/versions
+run=${XDG_RUNTIME_DIR:-/run/user/$UID}/euphony-session
+kept=5
+shopt -s nullglob
+
+fail() {
+    echo "$*" >&2
+    exit 1
+}
+
+list() {
+    local folders=("$versions"/*/)
+    for ((index = ${#folders[@]} - 1; index >= 0; index--)); do
+        basename "${folders[index]}"
+    done
+}
+
+current() {
+    [ -L "$store/current" ] && basename "$(readlink "$store/current")"
+}
+
+point_to() {
+    ln -sfn "versions/$1" "$store/current.new" && mv -T "$store/current.new" "$store/current"
+}
+
+record() {
+    echo "$(date '+%F %T') $*" >> "$store/history"
+}
+
+place_script() {
+    install -m 755 "$here/$1" "$store/$1.new" && mv "$store/$1.new" "$store/$1"
+}
+
+process() {
+    local pid
+    pid=$(cat "$run/$1" 2> /dev/null) || return 1
+    [ "$(cat "/proc/$pid/comm" 2> /dev/null)" = "$2" ] && echo "$pid"
+}
+
+wait_for_end() {
+    timeout 5 tail --pid="$1" -s 0.1 -f /dev/null
+}
+
+stop_wm() {
+    local pid
+    pid=$(process wm euphony-shell) || return 1
+    echo "$1" > "$run/request"
+    kill "$pid"
+    wait_for_end "$pid" || kill -9 "$pid"
+}
+
+desktop_session() {
+    local id
+    for id in $(loginctl list-sessions --no-legend | awk -v user="$(id -un)" '$3 == user { print $1 }'); do
+        [ "$(loginctl show-session "$id" -p Seat --value)" = seat0 ] || continue
+        [ "$(loginctl show-session "$id" -p Type --value)" = wayland ] || continue
+        echo "$id"
+        return
+    done
+    return 1
+}
+
+describe() {
+    local text=$1
+    [ "$1" != "$(current)" ] || text="$text  current"
+    [ ! -e "$versions/$1/healthy" ] || text="$text  healthy"
+    [ ! -e "$versions/$1/broken" ] || text="$text  broken"
+    echo "$text"
+}
+
+status() {
+    local pid version
+    if pid=$(process wm euphony-shell); then
+        echo "Euphony is running: $(cat "$run/version"), for$(ps -o etime= -p "$pid" | sed 's/^ */ /')"
+    elif pgrep -u "$(id -un)" -x euphony-shell > /dev/null; then
+        echo "Euphony is running, but it was started without version control."
+    elif pgrep -u "$(id -un)" -x cosmic-session > /dev/null; then
+        echo "COSMIC is running."
+    else
+        echo "No desktop is running."
+    fi
+    echo "Versions:"
+    for version in $(list); do
+        echo "  $(describe "$version")"
+    done
+    if [ -s "$store/history" ]; then
+        echo "Last events:"
+        tail -n 5 "$store/history" | sed 's/^/  /'
+    fi
+}
+
+save() {
+    local source=$here/.. wm id count=0 good=0 version running
+    running=$(cat "$run/version" 2> /dev/null)
+    wm=$source/target/release/euphony-shell
+    [ "$source/target/measure/release/euphony-shell" -ot "$wm" ] ||
+        wm=$source/target/measure/release/euphony-shell
+    [ -x "$wm" ] && [ -x "$source/target/release/euphony-ui" ] ||
+        fail "Build it first, then run wm/euphony save from the source folder."
+    bash -n "$here/session.sh" && bash -n "$here/euphony" || fail "The scripts are damaged, nothing was saved."
+    mkdir -p "$versions" || exit 1
+    place_script session.sh && place_script euphony || fail "The scripts could not be saved."
+    if cmp -s "$wm" "$store/current/euphony-shell" &&
+        cmp -s "$source/target/release/euphony-ui" "$store/current/euphony-ui"; then
+        echo "This build is already saved as $(current)."
+        return
+    fi
+    id=$(date +%F_%H-%M-%S)
+    rm -rf "$store/arriving"
+    mkdir "$store/arriving" &&
+        cp "$wm" "$store/arriving/euphony-shell" &&
+        cp "$source/target/release/euphony-ui" "$store/arriving/euphony-ui" &&
+        sync "$store/arriving"/* &&
+        mv -T "$store/arriving" "$versions/$id" &&
+        point_to "$id" || fail "The build could not be saved."
+    record "$id saved"
+    for version in $(list); do
+        count=$((count + 1))
+        if [ -e "$versions/$version/healthy" ]; then
+            good=$((good + 1))
+            [ "$good" -gt 2 ] || continue
+        fi
+        [ "$version" != "$running" ] || continue
+        [ "$count" -le "$kept" ] || rm -r "${versions:?}/$version"
+    done
+    echo "Saved as $id. It is used after euphony restart or the next login."
+}
+
+fall_back() {
+    local version
+    touch "$versions/$1/broken" 2> /dev/null
+    rm -f "$versions/$1/healthy"
+    for version in $(list); do
+        if [ "$version" != "$1" ] && [ -e "$versions/$version/healthy" ]; then
+            point_to "$version" || return 1
+            record "$1 kept crashing, back to $version"
+            echo "$version"
+            return
+        fi
+    done
+    record "$1 kept crashing and no healthy version is left"
+    return 1
+}
+
+restart() {
+    stop_wm restart || fail "Euphony is not running. Choose it in the login screen."
+    echo "Euphony starts again as $(current)."
+}
+
+back() {
+    local version now
+    now=$(current)
+    for version in $(list); do
+        if [[ $version < $now ]] && [ -e "$versions/$version/healthy" ]; then
+            use "$version"
+            return
+        fi
+    done
+    fail "There is no older healthy version."
+}
+
+use() {
+    [ -n "$1" ] && [ -x "$versions/$1/euphony-shell" ] || fail "There is no version named '$1'."
+    point_to "$1" || fail "The version could not be changed."
+    rm -f "$versions/$1/broken"
+    record "changed to $1"
+    if process wm euphony-shell > /dev/null; then
+        restart
+    else
+        echo "$1 is used from the next login."
+    fi
+}
+
+login() {
+    local pid id
+    if pid=$(process session session.sh); then
+        stop_wm login
+        wait_for_end "$pid" && echo "The login screen returns." && return
+    fi
+    id=$(desktop_session) || fail "No desktop is running, the login screen is already there."
+    loginctl terminate-session "$id" || fail "The session could not be closed."
+    echo "The login screen returns."
+}
+
+case $1 in
+    status | save | restart | back | login) "$1" ;;
+    use) use "$2" ;;
+    fall-back) fall_back "$2" ;;
+    *) fail "Usage: euphony status | restart | back | login | use VERSION | save" ;;
+esac

@@ -30,7 +30,7 @@ use euphony_ui::{
 };
 
 use crate::{
-    config::{LOCK_FONT, LOCK_PATIENCE},
+    config::{LOCK_FONT, LOCK_PATIENCE, LOCK_STATE},
     frame::backdrop,
     guard::Ward,
     motion::Slide,
@@ -38,6 +38,16 @@ use crate::{
 };
 
 const FRAMES_UNTIL_SEEN: u8 = 2;
+
+pub fn tell_session(locked: bool) {
+    let Some(path) = std::env::var_os(LOCK_STATE) else {
+        return;
+    };
+    let word = if locked { "locked" } else { "open" };
+    if let Err(error) = std::fs::write(path, word) {
+        eprintln!("cannot tell the session about the lock: {error}");
+    }
+}
 
 pub struct Lock {
     state: SessionLockManagerState,
@@ -135,6 +145,7 @@ impl SessionLockHandler for Euphony {
         self.lock.pending = Some(confirmation);
         self.lock.covered.clear();
         self.lock.on = true;
+        tell_session(true);
         self.lock.veil.wake(self.clock.now().into());
         self.let_go_of_everything();
         let timer = Timer::from_duration(LOCK_PATIENCE);
@@ -150,6 +161,7 @@ impl SessionLockHandler for Euphony {
 
     fn unlock(&mut self) {
         self.lock.on = false;
+        tell_session(false);
         self.lock.owner = None;
         self.lock.pending = None;
         self.lock.surfaces.clear();
@@ -197,6 +209,7 @@ impl Euphony {
         self.lock.covered.clear();
         if !self.lock.on {
             self.lock.on = true;
+            tell_session(true);
             self.let_go_of_everything();
         }
         self.lock.veil.jump(1.0);

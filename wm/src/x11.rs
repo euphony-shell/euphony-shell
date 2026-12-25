@@ -8,6 +8,7 @@ use std::{
     },
     path::PathBuf,
     process::Stdio,
+    sync::Mutex,
     time::Instant,
 };
 
@@ -41,12 +42,14 @@ use smithay::{
     },
     xwayland::{
         X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
-        xwm::{Reorder, ResizeEdge as X11Edge, WmWindowProperty, XwmId},
+        xwm::{Reorder, ResizeEdge as X11Edge, WmWindowProperty, WmWindowType, XwmId},
     },
 };
 
 use crate::{
-    clients::{ask_size, asked_size, is_filled, x11_of},
+    clients::{
+        ask_size, asked_size, is_always_whole, is_filled, is_fullscreen, keep_whole, x11_of,
+    },
     clip::{self, Clip},
     config::{X11_FAILURES, X11_REST, X11_SHORT_LIFE, X11_START},
     cursor,
@@ -184,6 +187,24 @@ impl X11 {
                 under_from_surface_tree(&surface, at, corner, WindowSurfaceType::ALL)?;
             Some((surface, corner.to_f64()))
         })
+    }
+}
+
+#[derive(Default)]
+struct EarlyWish(Mutex<Option<Rectangle<i32, Logical>>>);
+
+fn early_wish(surface: &X11Surface) -> &Mutex<Option<Rectangle<i32, Logical>>> {
+    let wish = surface
+        .user_data()
+        .get_or_insert_threadsafe(EarlyWish::default);
+    &wish.0
+}
+
+fn is_note(surface: &X11Surface) -> bool {
+    match surface.window_type() {
+        Some(WmWindowType::Notification) => true,
+        Some(WmWindowType::Utility) => surface.is_decorated(),
+        _ => false,
     }
 }
 
@@ -379,10 +400,34 @@ impl Euphony {
         }
     }
 
+    fn asks_whole_screen(&self, surface: &X11Surface, size: Size<i32, Logical>) -> bool {
+        surface.is_decorated()
+            && self
+                .space
+                .outputs()
+                .filter_map(|output| self.space.output_geometry(output))
+                .any(|screen| screen.size == size)
+    }
+
+    pub fn wants_whole_screen(&self, window: &Window) -> bool {
+        window
+            .x11_surface()
+            .is_some_and(|surface| self.asks_whole_screen(surface, surface.last_configure().size))
+    }
+
     fn fill_x11(&mut self, surface: &X11Surface, state: State, on: bool) {
         if let Some(window) = self.x11_window(surface) {
+            if state == State::Fullscreen {
+                keep_whole(&window, on);
+            }
             self.fill(&window, state, on, None);
         }
+    }
+
+    fn show_x11_menu(&mut self, surface: X11Surface) {
+        self.x11.menus.retain(|menu| menu != &surface);
+        self.x11.menus.push(surface);
+        self.redraw_all();
     }
 
     fn drag_x11(&mut self, surface: &X11Surface, drag: Drag) {
@@ -423,15 +468,20 @@ impl XwmHandler for Euphony {
             eprintln!("cannot open an X11 window: {error}");
             return;
         }
-        if self.x11_window(&surface).is_none() {
+        if let Some(wanted) = early_wish(&surface).lock().unwrap().take()
+            && let Err(error) = surface.configure(wanted)
+        {
+            eprintln!("cannot size an X11 window: {error}");
+        }
+        if is_note(&surface) {
+            self.show_x11_menu(surface);
+        } else if self.x11_window(&surface).is_none() {
             self.arriving.push(Window::new_x11_window(surface));
         }
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, surface: X11Surface) {
-        self.x11.menus.retain(|menu| menu != &surface);
-        self.x11.menus.push(surface);
-        self.redraw_all();
+        self.show_x11_menu(surface);
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
@@ -463,15 +513,25 @@ impl XwmHandler for Euphony {
         height: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        let mut wanted = surface.last_configure();
+        let mut early = early_wish(&surface).lock().unwrap();
+        let mut wanted = early.unwrap_or_else(|| surface.last_configure());
         wanted.size.w = width.map_or(wanted.size.w, |width| width as i32);
         wanted.size.h = height.map_or(wanted.size.h, |height| height as i32);
+        if surface.is_override_redirect() {
+            wanted.loc.x = x.unwrap_or(wanted.loc.x);
+            wanted.loc.y = y.unwrap_or(wanted.loc.y);
+            *early = Some(wanted);
+            return;
+        }
+        drop(early);
         let placed = self
             .x11_window(&surface)
             .filter(|window| self.space.element_location(window).is_some());
         match placed {
             Some(window) => {
-                if !is_filled(&window) && snapped(&window).is_none() {
+                if !is_fullscreen(&window) && self.asks_whole_screen(&surface, wanted.size) {
+                    self.fill_x11(&surface, State::Fullscreen, true);
+                } else if !is_filled(&window) && snapped(&window).is_none() {
                     let shadow = window.bbox().size - window.geometry().size;
                     ask_size(&window, wanted.size - shadow);
                 }
@@ -484,6 +544,9 @@ impl XwmHandler for Euphony {
         }
         if let Err(error) = surface.configure(wanted) {
             eprintln!("cannot answer an X11 window: {error}");
+        }
+        if self.x11.menus.contains(&surface) {
+            self.redraw_all();
         }
     }
 
@@ -504,6 +567,14 @@ impl XwmHandler for Euphony {
             && let Some(window) = self.x11_window(&surface)
         {
             self.rename_window(&window);
+        }
+        if matches!(property, WmWindowProperty::MotifHints)
+            && !surface.is_decorated()
+            && let Some(window) = self.x11_window(&surface)
+            && is_always_whole(&window)
+        {
+            self.choose_buttons(&window);
+            self.fill_x11(&surface, State::Fullscreen, false);
         }
     }
 
