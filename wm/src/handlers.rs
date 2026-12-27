@@ -91,20 +91,8 @@ impl CompositorHandler for Euphony {
             return;
         };
         window.on_commit();
-        if let Some(index) = self.arriving.iter().position(|other| other == &window) {
-            let ready = match window.toplevel() {
-                Some(toplevel) => {
-                    if !toplevel.is_initial_configure_sent() {
-                        self.choose_buttons(&window);
-                    }
-                    greet_toplevel(toplevel) && !window.geometry().is_empty()
-                }
-                None => has_picture(&window),
-            };
-            if ready {
-                self.arriving.remove(index);
-                self.place(window);
-            }
+        if self.arriving.contains(&window) {
+            self.welcome(window);
             return;
         }
         if self.space.element_location(&window).is_none() {
@@ -115,6 +103,24 @@ impl CompositorHandler for Euphony {
         }
         let outputs: Vec<Output> = self.space.outputs_for_element(&window);
         self.redraw(&outputs);
+    }
+}
+
+impl Euphony {
+    pub fn welcome(&mut self, window: Window) {
+        let ready = match window.toplevel() {
+            Some(toplevel) => {
+                if !toplevel.is_initial_configure_sent() {
+                    self.choose_buttons(&window);
+                }
+                greet_toplevel(toplevel) && !window.geometry().is_empty()
+            }
+            None => has_picture(&window),
+        };
+        if ready {
+            self.arriving.retain(|other| other != &window);
+            self.place(window);
+        }
     }
 }
 
@@ -377,8 +383,10 @@ impl SeatHandler for Euphony {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        self.cursor = image;
-        self.redraw_all();
+        if !self.lock.is_on() {
+            self.cursor = image;
+            self.redraw_all();
+        }
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyFocus>) {

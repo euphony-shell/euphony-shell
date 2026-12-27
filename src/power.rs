@@ -35,26 +35,26 @@ impl Power {
         }
     }
 
-    pub fn frame(self, width: f32) -> [f32; 4] {
+    pub fn frame(self, center: f32) -> [f32; 4] {
         let count = POWERS.len() as f32;
         let across = (EXPANDED.width - EDGE * 2.0 - GAP * (count - 1.0)) / count;
-        let left = (width - EXPANDED.width) / 2.0 + EDGE;
+        let left = center - EXPANDED.width / 2.0 + EDGE;
         let x = left + self as usize as f32 * (across + GAP);
         [x, POWER_TOP, across, POWER_HEIGHT]
     }
 }
 
-pub fn power_at((x, y): (f32, f32), width: f32) -> Option<Power> {
+pub fn power_at((x, y): (f32, f32), center: f32) -> Option<Power> {
     POWERS.into_iter().find(|power| {
-        let [left, top, across, down] = power.frame(width);
+        let [left, top, across, down] = power.frame(center);
         (left..left + across).contains(&x) && (top..top + down).contains(&y)
     })
 }
 
-pub fn draw(canvas: &mut Canvas, text: &mut Text, heat: [f32; 4], width: f32, opacity: f32) {
+pub fn draw(canvas: &mut Canvas, text: &mut Text, heat: [f32; 4], center: f32, opacity: f32) {
     for (power, heat) in POWERS.into_iter().zip(heat) {
         let heat = heat.clamp(0.0, 1.0);
-        let frame = power.frame(width);
+        let frame = power.frame(center);
         let [x, y, across, down] = frame;
         canvas.panel(frame, down / 2.0, theme().text, 0.09 * opacity);
         canvas.panel(frame, down / 2.0, WRONG, heat * opacity);
@@ -84,16 +84,16 @@ mod tests {
 
     #[test]
     fn every_button_fits_below_the_knobs_and_can_be_hit() {
-        let width = 1920.0;
-        let right = (width + EXPANDED.width) / 2.0;
+        let center = 960.0;
+        let right = center + EXPANDED.width / 2.0;
         for power in POWERS {
-            let [x, y, across, down] = power.frame(width);
+            let [x, y, across, down] = power.frame(center);
             assert!(x + across <= right && y + down < EXPANDED.height);
             let middle = (x + across / 2.0, y + down / 2.0);
-            assert_eq!(power_at(middle, width), Some(power));
-            assert_eq!(knob_at(middle, width), None);
+            assert_eq!(power_at(middle, center), Some(power));
+            assert_eq!(knob_at(middle, center), None);
         }
-        assert_eq!(power_at((width / 2.0, 10.0), width), None);
+        assert_eq!(power_at((center, 10.0), center), None);
         assert!(EXPANDED.height < SURFACE_HEIGHT as f32);
     }
 }

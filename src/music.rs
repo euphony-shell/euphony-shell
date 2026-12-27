@@ -1,0 +1,510 @@
+use std::{
+    collections::HashMap,
+    future::poll_fn,
+    path::PathBuf,
+    pin::Pin,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, OwnedVariant, connection::Builder,
+    export::futures_core::Stream, message::Type,
+};
+
+use crate::{
+    config::{ART_PIXELS, PLAYER_PATIENCE},
+    image::Image,
+    paths,
+    wallpaper::{self, QUICK},
+};
+
+const PLAYERS: &str = "org.mpris.MediaPlayer2";
+const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
+const PATH: &str = "/org/mpris/MediaPlayer2";
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const REPEATER: &str = "org.mpris.MediaPlayer2.playerctld";
+
+type Properties = HashMap<String, OwnedVariant>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wish {
+    Previous,
+    Toggle,
+    Next,
+    Look,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Song {
+    pub title: String,
+    pub artist: String,
+    pub art: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub struct Track {
+    pub song: Song,
+    pub art: Option<Image>,
+    pub playing: bool,
+    pub goes_back: bool,
+    pub goes_on: bool,
+    pub length: Option<Duration>,
+    pub place: Option<(Duration, Instant)>,
+}
+
+enum Heard {
+    Ready,
+    Wish(Wish),
+    Owner(String, String),
+    Changed(String, Properties),
+    Moved,
+    Lost,
+}
+
+#[derive(Default)]
+struct Player {
+    name: String,
+    owner: String,
+    song: Song,
+    playing: bool,
+    stopped: bool,
+    goes_back: bool,
+    goes_on: bool,
+    length: Option<Duration>,
+}
+
+struct Desk {
+    connection: Connection,
+    players: Vec<Player>,
+    art: (Option<PathBuf>, Option<Image>),
+}
+
+impl Track {
+    pub fn passed(&self) -> Option<Duration> {
+        let (place, since) = self.place?;
+        let moved = if self.playing {
+            since.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        let passed = place + moved;
+        Some(self.length.map_or(passed, |length| passed.min(length)))
+    }
+}
+
+impl Wish {
+    fn method(self) -> Option<&'static str> {
+        match self {
+            Self::Previous => Some("Previous"),
+            Self::Toggle => Some("PlayPause"),
+            Self::Next => Some("Next"),
+            Self::Look => None,
+        }
+    }
+}
+
+impl Player {
+    fn learn(&mut self, properties: Properties) {
+        for (name, value) in properties {
+            match name.as_str() {
+                "PlaybackStatus" => {
+                    let status = String::try_from(value).unwrap_or_default();
+                    self.playing = status == "Playing";
+                    self.stopped = status == "Stopped";
+                }
+                "CanGoNext" => self.goes_on = bool::try_from(value).unwrap_or(false),
+                "CanGoPrevious" => self.goes_back = bool::try_from(value).unwrap_or(false),
+                "Metadata" => {
+                    if let Ok(metadata) = Properties::try_from(value) {
+                        (self.song, self.length) = read_song(metadata);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_worth_showing(&self) -> bool {
+        !self.stopped && !self.song.title.is_empty()
+    }
+}
+
+fn read_song(mut metadata: Properties) -> (Song, Option<Duration>) {
+    let mut words = |name: &str| {
+        metadata
+            .remove(name)
+            .and_then(|value| String::try_from(value).ok())
+            .map(|words| words.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    };
+    let title = words("xesam:title");
+    let art = words("mpris:artUrl");
+    let art = art
+        .strip_prefix("file://")
+        .filter(|path| path.starts_with('/'))
+        .map(paths::decode);
+    let artists = metadata
+        .remove("xesam:artist")
+        .and_then(|value| Vec::<String>::try_from(value).ok())
+        .unwrap_or_default();
+    let length = metadata.remove("mpris:length").and_then(|value| {
+        let signed = i64::try_from(&*value).ok();
+        signed
+            .and_then(|length| u64::try_from(length).ok())
+            .or_else(|| u64::try_from(&*value).ok())
+    });
+    let song = Song {
+        title,
+        artist: artists.join(", "),
+        art,
+    };
+    let length = length.filter(|length| *length > 0);
+    (song, length.map(Duration::from_micros))
+}
+
+pub fn serve(report: impl Fn(Option<Track>) + Send + 'static) -> mpsc::Sender<Wish> {
+    let (wishes, wished) = mpsc::channel();
+    let (tell, heard) = mpsc::channel();
+    let teller = tell.clone();
+    thread::spawn(move || {
+        for wish in wished {
+            if teller.send(Heard::Wish(wish)).is_err() {
+                return;
+            }
+        }
+    });
+    thread::spawn(move || {
+        let desk = match zbus::block_on(Desk::open(&tell)) {
+            Ok(desk) => desk,
+            Err(error) => {
+                eprintln!("music cannot be followed: {error}");
+                return;
+            }
+        };
+        desk.follow(&heard, report);
+    });
+    wishes
+}
+
+pub(crate) struct Messages(MessageStream);
+
+impl Messages {
+    pub(crate) async fn next(&mut self) -> Option<Message> {
+        loop {
+            let message = poll_fn(|context| Pin::new(&mut self.0).poll_next(context)).await?;
+            match message {
+                Ok(message) if message.message_type() == Type::Signal => return Some(message),
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(crate) async fn hear(
+    connection: &Connection,
+    rules: &[MatchRule<'_>],
+) -> zbus::Result<Messages> {
+    let messages = Messages(MessageStream::from(connection.clone()));
+    for rule in rules {
+        let rule = rule.to_string();
+        connection
+            .call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &rule)
+            .await?;
+    }
+    Ok(messages)
+}
+
+async fn listen(connection: Connection, rules: Vec<MatchRule<'static>>, tell: mpsc::Sender<Heard>) {
+    let mut messages = match hear(&connection, &rules).await {
+        Ok(messages) => messages,
+        Err(error) => {
+            eprintln!("music cannot be followed: {error}");
+            return;
+        }
+    };
+    if tell.send(Heard::Ready).is_err() {
+        return;
+    }
+    while let Some(message) = messages.next().await {
+        let heard = understand(&message);
+        if heard.is_some_and(|heard| tell.send(heard).is_err()) {
+            return;
+        }
+    }
+    let _ = tell.send(Heard::Lost);
+}
+
+fn understand(message: &Message) -> Option<Heard> {
+    let header = message.header();
+    let sender = header.sender()?.to_string();
+    let body = message.body();
+    match header.member()?.as_str() {
+        "NameOwnerChanged" if sender == BUS => {
+            let (name, _, owner): (String, String, String) = body.deserialize().ok()?;
+            is_player(&name).then_some(Heard::Owner(name, owner))
+        }
+        "PropertiesChanged" => {
+            let (interface, changed, _): (String, Properties, Vec<String>) =
+                body.deserialize().ok()?;
+            (interface == PLAYER).then_some(Heard::Changed(sender, changed))
+        }
+        "Seeked" => Some(Heard::Moved),
+        _ => None,
+    }
+}
+
+fn is_player(name: &str) -> bool {
+    let ours = name.strip_prefix(PLAYERS);
+    ours.is_some_and(|rest| rest.starts_with('.')) && name != REPEATER
+}
+
+impl Desk {
+    async fn open(tell: &mpsc::Sender<Heard>) -> zbus::Result<Self> {
+        let connection = Builder::session()
+            .method_timeout(PLAYER_PATIENCE)
+            .build()
+            .await?;
+        let owners = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(BUS)
+            .member("NameOwnerChanged")
+            .arg0ns(PLAYERS)
+            .build()?;
+        let changes = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .path(PATH)
+            .build()?;
+        let rules = vec![owners.to_owned(), changes.to_owned()];
+        let (heard, tell) = (connection.clone(), tell.clone());
+        thread::spawn(move || zbus::block_on(listen(heard, rules, tell)));
+        Ok(Self {
+            connection,
+            players: Vec::new(),
+            art: (None, None),
+        })
+    }
+
+    fn follow(mut self, inbox: &mpsc::Receiver<Heard>, report: impl Fn(Option<Track>)) {
+        while let Ok(first) = inbox.recv() {
+            for heard in [first].into_iter().chain(inbox.try_iter()) {
+                match heard {
+                    Heard::Ready => self.meet_everyone(),
+                    Heard::Owner(name, owner) => self.meet(name, owner),
+                    Heard::Changed(owner, changed) => self.learn(&owner, changed),
+                    Heard::Wish(wish) => self.carry_out(wish),
+                    Heard::Moved => {}
+                    Heard::Lost => {
+                        report(None);
+                        return;
+                    }
+                }
+            }
+            report(self.track());
+        }
+    }
+
+    fn meet_everyone(&mut self) {
+        let answer = zbus::block_on(self.connection.call_method(
+            Some(BUS),
+            BUS_PATH,
+            Some(BUS),
+            "ListNames",
+            &(),
+        ));
+        let names = answer.and_then(|answer| answer.body().deserialize::<Vec<String>>());
+        for name in names.unwrap_or_default() {
+            if is_player(&name) {
+                let owner = zbus::block_on(self.connection.call_method(
+                    Some(BUS),
+                    BUS_PATH,
+                    Some(BUS),
+                    "GetNameOwner",
+                    &name,
+                ));
+                if let Ok(owner) = owner.and_then(|owner| owner.body().deserialize::<String>()) {
+                    self.meet(name, owner);
+                }
+            }
+        }
+    }
+
+    fn meet(&mut self, name: String, owner: String) {
+        self.players.retain(|player| player.name != name);
+        if owner.is_empty() {
+            return;
+        }
+        let known = zbus::block_on(self.connection.call_method(
+            Some(owner.as_str()),
+            PATH,
+            Some(PROPERTIES),
+            "GetAll",
+            &PLAYER,
+        ));
+        let mut player = Player {
+            name,
+            owner,
+            ..Player::default()
+        };
+        if let Ok(known) = known.and_then(|known| known.body().deserialize::<Properties>()) {
+            player.learn(known);
+        }
+        if player.playing {
+            self.players.push(player);
+        } else {
+            self.players.insert(0, player);
+        }
+    }
+
+    fn learn(&mut self, owner: &str, changed: Properties) {
+        let Some(index) = self.players.iter().position(|player| player.owner == owner) else {
+            return;
+        };
+        let was_playing = self.players[index].playing;
+        self.players[index].learn(changed);
+        if self.players[index].playing && !was_playing {
+            let player = self.players.remove(index);
+            self.players.push(player);
+        }
+    }
+
+    fn chosen(&self) -> Option<&Player> {
+        let shown = || self.players.iter().rev().filter(|it| it.is_worth_showing());
+        shown()
+            .find(|player| player.playing)
+            .or_else(|| shown().next())
+    }
+
+    fn carry_out(&self, wish: Wish) {
+        let (Some(player), Some(method)) = (self.chosen(), wish.method()) else {
+            return;
+        };
+        let asked = zbus::block_on(self.connection.call_method(
+            Some(player.owner.as_str()),
+            PATH,
+            Some(PLAYER),
+            method,
+            &(),
+        ));
+        if let Err(error) = asked {
+            eprintln!("the music player did not answer: {error}");
+        }
+    }
+
+    fn position(&self, player: &Player) -> Option<Duration> {
+        let answer = zbus::block_on(self.connection.call_method(
+            Some(player.owner.as_str()),
+            PATH,
+            Some(PROPERTIES),
+            "Get",
+            &(PLAYER, "Position"),
+        ));
+        let value = answer.ok()?.body().deserialize::<OwnedVariant>().ok()?;
+        let place = i64::try_from(&*value).ok()?;
+        u64::try_from(place).ok().map(Duration::from_micros)
+    }
+
+    fn track(&mut self) -> Option<Track> {
+        let player = self.chosen()?;
+        let place = self.position(player).map(|place| (place, Instant::now()));
+        let art =
+            (player.song.art != self.art.0).then(|| player.song.art.as_deref().and_then(draw_art));
+        let mut track = Track {
+            song: player.song.clone(),
+            art: None,
+            playing: player.playing,
+            goes_back: player.goes_back,
+            goes_on: player.goes_on,
+            length: player.length,
+            place,
+        };
+        if let Some(art) = art {
+            self.art = (track.song.art.clone(), art);
+        }
+        track.art = self.art.1.clone();
+        Some(track)
+    }
+}
+
+fn draw_art(path: &std::path::Path) -> Option<Image> {
+    let pixels = wallpaper::cover(path, (ART_PIXELS, ART_PIXELS), QUICK).ok()?;
+    let solid = |&[b, g, r, _]: &[u8; 4]| [b, g, r, 255];
+    Some(Image {
+        pixels: pixels.as_chunks::<4>().0.iter().map(solid).collect(),
+        width: ART_PIXELS as usize,
+        height: ART_PIXELS as usize,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use zbus::Variant;
+
+    use super::*;
+
+    fn properties(pairs: Vec<(&str, Variant<'static>)>) -> Properties {
+        let owned = |value: Variant<'static>| OwnedVariant::try_from(value).unwrap();
+        pairs
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), owned(value)))
+            .collect()
+    }
+
+    #[test]
+    fn a_song_is_read_and_a_faraway_picture_is_left_alone() {
+        let (song, length) = read_song(properties(vec![
+            ("xesam:title", "Clair\n de Lune".into()),
+            ("xesam:artist", vec!["Debussy", "Ravel"].into()),
+            ("mpris:artUrl", "file:///tmp/my%20art.png".into()),
+            ("mpris:length", 300_000_000_i64.into()),
+        ]));
+        assert_eq!(song.title, "Clair de Lune");
+        assert_eq!(song.artist, "Debussy, Ravel");
+        assert_eq!(song.art, Some("/tmp/my art.png".into()));
+        assert_eq!(length, Some(Duration::from_secs(300)));
+        let (song, length) = read_song(properties(vec![
+            ("mpris:artUrl", "https://example.com/art.png".into()),
+            ("mpris:length", (-1_i64).into()),
+        ]));
+        assert_eq!((song, length), (Song::default(), None));
+    }
+
+    #[test]
+    fn only_real_players_count() {
+        assert!(is_player("org.mpris.MediaPlayer2.vlc"));
+        assert!(!is_player("org.mpris.MediaPlayer2"));
+        assert!(!is_player(REPEATER));
+    }
+
+    #[test]
+    fn a_stopped_or_nameless_player_is_not_shown() {
+        let mut player = Player::default();
+        player.learn(properties(vec![("PlaybackStatus", "Playing".into())]));
+        assert!(player.playing && !player.is_worth_showing());
+        player.song.title = "Song".into();
+        assert!(player.is_worth_showing());
+        player.learn(properties(vec![("PlaybackStatus", "Stopped".into())]));
+        assert!(!player.playing && !player.is_worth_showing());
+    }
+
+    #[test]
+    fn a_paused_song_stands_still_and_never_passes_its_end() {
+        let mut track = Track {
+            song: Song::default(),
+            art: None,
+            playing: false,
+            goes_back: true,
+            goes_on: true,
+            length: Some(Duration::from_secs(60)),
+            place: Instant::now()
+                .checked_sub(Duration::from_secs(90))
+                .map(|since| (Duration::from_secs(10), since)),
+        };
+        assert_eq!(track.passed(), Some(Duration::from_secs(10)));
+        track.playing = true;
+        assert_eq!(track.passed(), track.length);
+    }
+}

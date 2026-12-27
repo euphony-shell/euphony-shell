@@ -6,12 +6,14 @@ use std::{
 };
 
 use euphony_ui::{
-    apps,
-    config::{CARET_TURN, DRIFT_FRAME, SCROLL_STEP},
+    apps::{self, App},
+    config::{
+        VEIL_STRENGTH,CARET_TURN, DRIFT_FRAME, SCROLL_STEP},
     favorites, icons,
     orbit::{Action, Direction, OpenWindow, Orbit},
     remote::Remote,
     spring::FrameClock,
+    style,
     text::Text,
     theme::{self, theme},
 };
@@ -60,9 +62,8 @@ use smithay_client_toolkit::{
 use crate::{
     backdrop::{Backdrop, Content, Silent, Stage},
     capture::{Capture, CaptureHandler, Picture},
-    frames::Frames,
-    wayland::wayland_handlers,
 };
+use euphony_ui::{frames::Frames, wayland_handlers};
 
 struct Window {
     registry: RegistryState,
@@ -81,7 +82,7 @@ struct Window {
     frames: Option<Frames>,
     size: (u32, u32),
     events: LoopHandle<'static, Window>,
-    icons: mpsc::Sender<(String, String)>,
+    icons: mpsc::Sender<App>,
     queue: QueueHandle<Window>,
     text: Text,
     orbit: Orbit,
@@ -97,6 +98,7 @@ struct Window {
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     theme::set(theme::load());
+    let style = style::wear();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<Window> = events.handle();
@@ -139,7 +141,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         events: event_loop.handle(),
         icons: load_icons(&event_loop.handle())?,
         queue,
-        text: Text::new().ok_or("no usable font found")?,
+        text: Text::open(style.font.as_ref()).ok_or("no usable font found")?,
         orbit: Orbit::new(apps::installed(), favorites::load(), seed()),
         clock: FrameClock::default(),
         skipped: 0.0,
@@ -156,10 +158,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn load_icons(
-    events: &LoopHandle<'static, Window>,
-) -> Result<mpsc::Sender<(String, String)>, Box<dyn Error>> {
-    let (wanted, requests) = mpsc::channel::<(String, String)>();
+fn load_icons(events: &LoopHandle<'static, Window>) -> Result<mpsc::Sender<App>, Box<dyn Error>> {
+    let (wanted, requests) = mpsc::channel::<App>();
     let (finished, icons) = channel::channel();
     events
         .insert_source(icons, |event, _, window| {
@@ -170,8 +170,9 @@ fn load_icons(
         })
         .map_err(|error| error.to_string())?;
     thread::spawn(move || {
-        for (app, name) in requests {
-            if finished.send((app, icons::load(&name))).is_err() {
+        for app in requests {
+            let image = icons::of_app(&app);
+            if finished.send((app.id, image)).is_err() {
                 break;
             }
         }
@@ -205,7 +206,12 @@ impl Window {
             return;
         };
         let [r, g, b, a] = theme().space;
-        let background = [r, g, b, (f32::from(a) * self.orbit.veil()).round() as u8];
+        let background = [
+            r,
+            g,
+            b,
+            (f32::from(a) * VEIL_STRENGTH * self.orbit.veil()).round() as u8,
+        ];
         let drawn = frames.present(&self.content.surface, |canvas| {
             self.orbit.draw(canvas, &mut self.text);
         });
@@ -332,7 +338,7 @@ impl Window {
                 self.orbit.erase();
                 self.blink();
             }
-            Keysym::d if self.control => {
+            Keysym::d | Keysym::D if self.control => {
                 let before = self.orbit.favorites().to_vec();
                 self.orbit.toggle_selected_favorite();
                 self.save_favorites(&before);

@@ -3,13 +3,13 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::net::{UnixListener, UnixStream},
     },
     path::PathBuf,
     process::Stdio,
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -17,7 +17,7 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{
-            Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+            EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
@@ -67,6 +67,7 @@ const DISPLAYS: u32 = 33;
 pub struct X11 {
     door: Option<Door>,
     session: Option<RegistrationToken>,
+    pub events: Option<RegistrationToken>,
     server: Option<Client>,
     started: Option<Instant>,
     failures: u32,
@@ -99,10 +100,13 @@ fn owner_is_gone(number: u32) -> bool {
 impl Door {
     fn build() -> io::Result<Self> {
         for number in 0..DISPLAYS {
-            if UnixStream::connect(socket_path(number)).is_ok() {
+            let abandoned = owner_is_gone(number);
+            if lock_path(number).exists() && !abandoned
+                || UnixStream::connect(socket_path(number)).is_ok()
+            {
                 continue;
             }
-            if owner_is_gone(number) {
+            if abandoned {
                 let _ = fs::remove_file(lock_path(number));
             }
             let Ok(mut lock) = File::create_new(lock_path(number)) else {
@@ -136,6 +140,7 @@ impl X11 {
         let x11 = Self {
             door,
             session: None,
+            events: None,
             server: None,
             started: None,
             failures: 0,
@@ -327,10 +332,22 @@ impl Euphony {
     }
 
     fn manage_x11(&mut self, socket: UnixStream, client: Client) -> Result<(), Box<dyn Error>> {
-        let mut wm = X11Wm::start_wm::<Self>(self.handle.clone(), &self.display, socket, client)?;
+        let mut events = EventLoop::<Self>::try_new()?;
+        let mut wm = X11Wm::start_wm::<Self>(events.handle(), &self.display, socket, client)?;
         let (pixels, (width, height)) = cursor::pixels();
         let size = Size::from((width as u16, height as u16));
         wm.set_cursor(&pixels, size, Point::from((0, 0)))?;
+        let waiting = events.as_fd().try_clone_to_owned()?;
+        let listen = move |_, _: &mut _, state: &mut Self| {
+            if let Err(error) = events.dispatch(Some(Duration::ZERO), state) {
+                eprintln!("X11 windows are no longer managed: {error}");
+                state.end_x11();
+            }
+            Ok(PostAction::Continue)
+        };
+        let source = Generic::new(waiting, Interest::READ, Mode::Level);
+        let token = self.handle.insert_source(source, listen);
+        self.x11.events = Some(token.map_err(|error| error.to_string())?);
         self.x11.wm = Some(wm);
         Ok(())
     }
@@ -350,8 +367,8 @@ impl Euphony {
         for window in windows {
             self.window_gone(&window);
         }
-        if let Some(session) = self.x11.session.take() {
-            self.handle.remove(session);
+        for token in [self.x11.session.take(), self.x11.events.take()] {
+            token.inspect(|token| self.handle.remove(*token));
         }
         let brief = self
             .x11
@@ -468,6 +485,16 @@ impl Euphony {
 impl XWaylandShellHandler for Euphony {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
         &mut self.xwayland_shell_state
+    }
+
+    fn surface_associated(&mut self, _xwm: XwmId, _picture: WlSurface, surface: X11Surface) {
+        match self.x11_window(&surface) {
+            Some(window) if self.arriving.contains(&window) => {
+                window.on_commit();
+                self.welcome(window);
+            }
+            _ => self.redraw_all(),
+        }
     }
 }
 
@@ -717,7 +744,22 @@ impl XwmHandler for Euphony {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, PoisonError};
+
     use super::*;
+
+    static NUMBERS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn looking_for_a_number_wakes_nobody() {
+        let _turn = NUMBERS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Door::build().unwrap();
+        let second = Door::build().unwrap();
+        assert_ne!(first.number, second.number);
+        first.listener.set_nonblocking(true).unwrap();
+        let knock = first.listener.accept().map(|_| ());
+        assert_eq!(knock.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
 
     #[test]
     fn only_accepted_connections_count_as_visitors() {
@@ -733,6 +775,7 @@ Num RefCount Protocol Flags Type St Inode Path
 
     #[test]
     fn a_display_in_use_is_never_taken() {
+        let _turn = NUMBERS.lock().unwrap_or_else(PoisonError::into_inner);
         let first = Door::build().unwrap();
         let second = Door::build().unwrap();
         assert_ne!(first.number, second.number);

@@ -332,7 +332,7 @@ impl Euphony {
 
     pub fn settle_desks(&mut self) {
         let mut outputs: Vec<Output> = self.space.outputs().cloned().collect();
-        outputs.sort_by_key(|output| self.space.output_geometry(output).map(|area| area.loc.x));
+        outputs.sort_by_key(|output| self.corner_of(output));
         let Some(first) = outputs.first().map(Output::name) else {
             return;
         };

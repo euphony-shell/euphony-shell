@@ -23,8 +23,8 @@ use smithay::{
 use crate::{
     clients::{close, x11_of},
     config::{
-        CLOSE_PATIENCE, COMPONENTS, CRASH_MEMORY, CRASHES_ALLOWED, LOCKER, PANEL_PATIENCE,
-        RETURN_DELAY,
+        CLOSE_PATIENCE, COMPONENTS, CRASH_MEMORY, CRASHES_ALLOWED, LOCKER, OWN_LOCK_CRASHES,
+        PANEL_PATIENCE, RETURN_DELAY,
     },
     lock::locker_look,
     previews::trusted,
@@ -38,10 +38,10 @@ pub enum Ward {
 }
 
 impl Ward {
-    fn program(self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             Self::Components => COMPONENTS,
-            Self::Locker => LOCKER,
+            Self::Locker => "the lock screen",
         }
     }
 }
@@ -139,17 +139,22 @@ impl Euphony {
         }
         watched.gave_up = false;
         if let Err(error) = self.watch(ward) {
-            eprintln!("cannot start {}: {error}", ward.program());
+            eprintln!("cannot start {}: {error}", ward.name());
             self.guard.watched_mut(ward).gave_up = true;
+            self.lock.stop_waiting();
         }
     }
 
     fn watch(&mut self, ward: Ward) -> io::Result<()> {
-        let mut command = self.command(ward.program());
-        if ward == Ward::Locker {
-            command.args(locker_look());
-        }
-        let child = command.spawn()?;
+        let crashes = self.guard.watched(ward).crashes.len();
+        let child = match ward {
+            Ward::Components => self.command(COMPONENTS).spawn()?,
+            Ward::Locker if crashes < OWN_LOCK_CRASHES => {
+                let own = self.command(COMPONENTS).arg("lock").spawn();
+                own.or_else(|_| self.spare_locker())?
+            }
+            Ward::Locker => self.spare_locker()?,
+        };
         let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
         self.guard.watched_mut(ward).child = Some(child);
         let pid = pid.ok_or_else(|| io::Error::other("its process is unknown"))?;
@@ -166,12 +171,16 @@ impl Euphony {
         Ok(())
     }
 
+    fn spare_locker(&self) -> io::Result<Child> {
+        self.command(LOCKER).args(locker_look()).spawn()
+    }
+
     fn is_needed(&self, ward: Ward) -> bool {
-        ward == Ward::Components || self.lock.is_on()
+        ward == Ward::Components || self.lock.is_on() || self.lock.is_awaited()
     }
 
     fn ward_ended(&mut self, ward: Ward) {
-        let program = ward.program();
+        let program = ward.name();
         let needed = self.is_needed(ward);
         let watched = self.guard.watched_mut(ward);
         let Some(mut child) = watched.child.take() else {
@@ -192,6 +201,7 @@ impl Euphony {
         let Some(delay) = return_delay(watched.crashes.len()) else {
             eprintln!("{program} keeps ending, it is left alone until asked for");
             watched.gave_up = true;
+            self.lock.stop_waiting();
             return;
         };
         watched.returning = true;
@@ -207,6 +217,14 @@ impl Euphony {
             eprintln!("cannot bring {program} back: {error}");
             let watched = self.guard.watched_mut(ward);
             (watched.returning, watched.gave_up) = (false, true);
+        }
+    }
+
+    pub fn end_locker(&mut self) {
+        if let Some(pid) = self.guard.process(Ward::Locker)
+            && let Err(error) = end(i32::try_from(pid).unwrap_or_default())
+        {
+            eprintln!("cannot end the lock screen: {error}");
         }
     }
 

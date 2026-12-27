@@ -4,7 +4,7 @@ use smithay::{
     backend::renderer::{
         Color32F, ImportAll, ImportMem, Texture,
         element::{
-            AsRenderElements, Id, Kind,
+            AsRenderElements, Element as _, Id, Kind,
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             solid::SolidColorRenderElement,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
@@ -37,12 +37,14 @@ use crate::{
     lock::Lock,
     looks::Looks,
     motion::Motions,
+    night::Night,
     panels::{ABOVE, BELOW},
     snap::Preview,
     sprites::{Gallery, Picture},
     stars::{Spot, Stars},
     switcher::Parallax,
     titles::{Title, Titles, title_place},
+    wallpaper::Wall,
 };
 
 type MovingSurface<R> = RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>;
@@ -75,6 +77,7 @@ pub struct Scene<'a> {
     pub preview: Option<&'a Preview>,
     pub stars: &'a Stars,
     pub gallery: &'a Gallery,
+    pub wall: &'a Wall,
     pub menus: &'a [X11Surface],
     pub looks: &'a Looks,
     pub doors: &'a Doors,
@@ -82,6 +85,7 @@ pub struct Scene<'a> {
     pub parallax: Option<&'a Parallax>,
     pub shade: &'a Id,
     pub lock: &'a Lock,
+    pub night: &'a Night,
 }
 
 impl Scene<'_> {
@@ -94,7 +98,11 @@ impl Scene<'_> {
             return Vec::new();
         };
         let scale = Scale::from(output.current_scale().fractional_scale());
-        let mut elements = Vec::new();
+        let size = area.size.to_physical_precise_round(scale);
+        let mut elements = Vec::from_iter(self.night.veil(size).map(Element::Tint));
+        if self.night.is_dark() {
+            return elements;
+        }
         if area.to_f64().contains(self.pointer) {
             self.push_cursor(
                 renderer,
@@ -113,9 +121,14 @@ impl Scene<'_> {
                 Kind::Unspecified,
             ));
         }
-        let size = area.size.to_physical_precise_round(scale);
-        elements.extend(self.lock.veil(size).map(Element::Tint));
-        if self.lock.hides_everything() {
+        let hidden = self.lock.hides_everything();
+        let paper = self.wall.veil(renderer, area.size, self.lock.alpha());
+        let bare = hidden || paper.is_none();
+        elements.extend(paper.map(Element::Effect));
+        if bare {
+            elements.extend(self.lock.veil(size).map(Element::Tint));
+        }
+        if hidden {
             return elements;
         }
         self.gallery.hang(renderer);
@@ -173,6 +186,9 @@ impl Scene<'_> {
             }
         }
         view.push_panels(output, BELOW);
+        let papers = self.wall.elements(view.renderer, area.size);
+        view.elements
+            .extend(papers.into_iter().map(Element::Effect));
         view.elements
     }
 
@@ -212,10 +228,10 @@ impl Scene<'_> {
         });
         let visible = match shown {
             Some(rect) => rect.overlaps(view.area.to_f64()),
-            None => self
-                .space
-                .element_bbox(window)
-                .is_some_and(|bbox| bbox.merge(title_place(place)).overlaps(view.area)),
+            None => self.space.element_bbox(window).is_some_and(|bbox| {
+                let whole = bbox.merge(title_place(place));
+                whole.overlaps(view.area) && !view.hides(whole)
+            }),
         };
         if visible {
             let title = self.titles.of(window);
@@ -334,6 +350,32 @@ impl Scene<'_> {
         }
     }
 
+    pub fn alone<R>(
+        &self,
+        renderer: &mut R,
+        window: &Window,
+        scale: f64,
+        corner: Point<i32, Physical>,
+    ) -> Vec<Element<R>>
+    where
+        R: Corners + ImportAll + ImportMem,
+        R::TextureId: Texture + Clone + Send + 'static,
+    {
+        let scale = Scale::from(scale);
+        let mut elements = Vec::new();
+        let shown = window.geometry();
+        let under = self.space.element_under(self.pointer);
+        if under.is_some_and(|(under, _)| under == window)
+            && let Some(place) = self.space.element_location(window)
+        {
+            let at = self.pointer - place.to_f64() + corner.to_f64().to_logical(scale);
+            self.push_cursor(renderer, at, scale, &mut elements);
+        }
+        let start = corner - shown.loc.to_physical_precise_round(scale);
+        elements.extend(window.render_elements(renderer, start, scale, 1.0));
+        elements
+    }
+
     fn push_cursor<R>(
         &self,
         renderer: &mut R,
@@ -397,6 +439,23 @@ where
     R: Corners + ImportAll + ImportMem,
     R::TextureId: Texture + Clone + Send + 'static,
 {
+    fn hides(&self, place: Rectangle<i32, Logical>) -> bool {
+        let line = LINE_WIDTH.ceil() as i32;
+        let edge = Point::from((line, line));
+        let framed = Rectangle::new(place.loc - edge, place.size + edge.to_size().upscale(2));
+        let Some(mut seen) = framed.intersection(self.area) else {
+            return true;
+        };
+        seen.loc -= self.area.loc;
+        let solid = self.elements.iter().flat_map(|element| {
+            let corner = element.geometry(self.scale).loc;
+            let parts = element.opaque_regions(self.scale).into_iter();
+            parts.map(move |part| Rectangle::new(part.loc + corner, part.size))
+        });
+        let seen = seen.to_f64().to_physical(self.scale).to_i32_up();
+        seen.subtract_rects(solid).is_empty()
+    }
+
     fn push_spot(&mut self, picture: Picture, spot: &Spot) {
         let half = Point::from((spot.size / 2.0, spot.size / 2.0));
         let rect = Rectangle::new(spot.center - half, (spot.size, spot.size).into());

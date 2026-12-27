@@ -28,6 +28,18 @@ pub fn before(window: &Window) -> &Cell<Option<Rect>> {
     &window.user_data().get_or_insert(Before::default).0
 }
 
+pub fn shift_memory(window: &Window, shifts: &[(Rect, Point<i32, Logical>)]) {
+    let before = before(window);
+    before.set(before.get().map(|rect| {
+        let middle = rect.loc + rect.size.downscale(2).to_point();
+        let shift = shifts.iter().find(|(area, _)| area.contains(middle));
+        Rect::new(
+            rect.loc + shift.map_or_else(Point::default, |(_, shift)| *shift),
+            rect.size,
+        )
+    }));
+}
+
 impl Euphony {
     pub fn work_area(&self, output: &Output) -> Option<Rect> {
         let whole = self.space.output_geometry(output)?;
@@ -141,9 +153,14 @@ impl Euphony {
         self.redraw_all();
     }
 
+    pub fn corner_of(&self, output: &Output) -> Option<(i32, i32)> {
+        let area = self.space.output_geometry(output)?;
+        Some((area.loc.x, area.loc.y))
+    }
+
     pub fn screen_beside(&self, output: &Output, step: i32) -> Option<Output> {
         let mut screens: Vec<_> = self.space.outputs().collect();
-        screens.sort_by_key(|screen| self.space.output_geometry(screen).map(|area| area.loc.x));
+        screens.sort_by_key(|screen| self.corner_of(screen));
         let index = screens.iter().position(|screen| *screen == output)?;
         let index = index.checked_add_signed(step as isize)?;
         screens.get(index).map(|screen| (*screen).clone())

@@ -6,15 +6,19 @@ use crate::{
     clock::LocalTime,
     config::{
         CHOOSING_WIDTH, COLLAPSED, DOT_RADIUS, DOT_STEP, DOTS_AWAY, DOTS_VISIBLE, EXPANDED,
-        LEVEL_SIZE, NOTE_ICON, NOTE_LINES, NOTE_RADIUS, NOTE_WIDTH, Rgba, SWELL, Shape, TITLE_LEFT,
+        FILM_COLOR, LEVEL_SIZE, NOTE_ICON, NOTE_LINES, NOTE_RADIUS, NOTE_WIDTH, PAGE_SLIDE, Rgba,
+        SWELL, Shape, TILE_SIZE, TITLE_LEFT,
     },
     controls::{self, Lights},
+    gate,
     image::Image,
     knobs::{self, Dial},
     level::Level,
+    live::Live,
     notes::Note,
     power,
     prompt::Prompt,
+    style::seat,
     text::{Align, Style, Text},
     theme::theme,
 };
@@ -28,9 +32,14 @@ const NOTE_TOP: f32 = 25.0;
 const NOTE_LINE: f32 = 18.0;
 const NOTE_EDGE: f32 = 24.0;
 const NOTE_TEXT: f32 = 76.0;
+const FILM_EDGE: f32 = 20.0;
+const FILM_DOT: f32 = 4.0;
+const FILM_TEXT: f32 = 10.0;
+const FILM_STOP: f32 = 10.0;
 
 pub struct Look<'a> {
     pub width: f32,
+    pub side: f32,
     pub open: f32,
     pub wide: f32,
     pub away: f32,
@@ -43,7 +52,7 @@ pub struct Look<'a> {
     pub desk: f32,
     pub desks: f32,
     pub vitals: (&'a str, f32),
-    pub dials: [Dial; 4],
+    pub dials: [Dial<'a>; 4],
     pub card: Option<&'a Card>,
     pub noted: f32,
     pub prompt: Option<&'a Prompt>,
@@ -54,6 +63,14 @@ pub struct Look<'a> {
     pub level: Option<Level>,
     pub measuring: f32,
     pub share: f32,
+    pub film: Film<'a>,
+    pub live: Live<'a>,
+}
+
+pub struct Film<'a> {
+    pub shown: f32,
+    pub time: &'a str,
+    pub hover: f32,
 }
 
 pub struct Card {
@@ -99,8 +116,11 @@ pub fn shape_at(progress: f32) -> Shape {
 
 pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) {
     let top = -look.away * (COLLAPSED.height + HIDING);
-    let center = look.width / 2.0;
+    let lean = look.side * (1.0 - look.wide.clamp(0.0, 1.0));
+    let at = |across: f32| seat(lean, look.width, across);
     let mut panel = shape_at(look.open);
+    let narrowed = (1.0 - look.open).max(0.0) * (1.0 - look.choosing).max(0.0);
+    panel.width += look.live.spread * 2.0 * narrowed;
     panel.width += SWELL.0 * look.swell + (CHOOSING_WIDTH - COLLAPSED.width) * look.choosing;
     panel.height += SWELL.1 * look.swell;
     let noted = look.noted * (1.0 - look.open.clamp(0.0, 1.0));
@@ -110,6 +130,10 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         panel.height += (height - panel.height) * noted;
         panel.radius += (NOTE_RADIUS - panel.radius) * noted;
     }
+    let tiled = look.live.tiles.iter().sum::<f32>() * (1.0 - look.open.clamp(0.0, 1.0));
+    panel.width += (TILE_SIZE.0 - panel.width) * tiled;
+    panel.height += (TILE_SIZE.1 - panel.height) * tiled;
+    panel.radius += (NOTE_RADIUS - panel.radius) * tiled;
     let measuring = look.measuring * (1.0 - look.open.clamp(0.0, 1.0));
     if look.level.is_some() {
         let (width, height) = LEVEL_SIZE;
@@ -132,7 +156,13 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         radius: COLLAPSED.radius * (1.0 - look.wide).max(0.0),
         ear: COLLAPSED.ear * (1.0 - look.wide).max(0.0),
     };
-    if let Some(path) = outline(&bar, &panel, center, top) {
+    let center = at(panel.width);
+    let closed = |shown: f32| (1.0 - shown).clamp(0.0, 1.0);
+    let room =
+        narrowed.min(1.0) * closed(noted) * closed(tiled) * closed(measuring) * closed(look.asking);
+    let ground = (center, panel.width, top);
+    look.live.draw_ground(canvas, ground, lean, room);
+    if let Some(path) = outline(&bar, &panel, (at(bar.width), center), top) {
         canvas.fill(&path, theme().panel, 1.0);
     }
 
@@ -140,6 +170,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     if shown > 0.0 {
         draw_bar(canvas, text, look, center - panel.width / 2.0, top, shown);
     }
+    look.live.draw_pods(canvas, ground, lean, room);
     let (left, right) = (center - panel.width / 2.0, center + panel.width / 2.0);
     canvas.clip([left, 0.0, right, top + panel.height]);
     let choosing = look.choosing.clamp(0.0, 1.0) * calm;
@@ -151,6 +182,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     let collapsed = (1.0 - look.open * 3.0).clamp(0.0, 1.0)
         * (1.0 - choosing)
         * (1.0 - noted * 3.0).clamp(0.0, 1.0)
+        * (1.0 - tiled * 3.0).clamp(0.0, 1.0)
         * calm;
     if collapsed > 0.0 {
         let style = style(14.0, Weight::SEMIBOLD, theme().text, Align::Center);
@@ -164,7 +196,20 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
                 canvas.circle(place, DOT_RADIUS * shown, theme().accent, collapsed * shown);
             }
         }
+        let shown = ((look.film.shown - 0.4) / 0.6).clamp(0.0, 1.0) * collapsed;
+        draw_film(canvas, text, &look.film, (left, right, position.1), shown);
+        let place = (center, left, position.1);
+        look.live.draw_spies(canvas, center, position.1, collapsed);
+        look.live.draw_signs(canvas, text, place, collapsed);
     }
+    let shown = calm * (1.0 - look.open * 3.0).clamp(0.0, 1.0);
+    look.live.draw_tiles(canvas, text, (center, top), shown);
+    let paged = tiled
+        .min(1.0)
+        .max(((look.open - 0.45) / 0.5).clamp(0.0, 1.0))
+        * calm;
+    let bottom = top + panel.height;
+    look.live.draw_marks(canvas, (center, bottom), paged);
     if let Some(card) = look.card {
         let shown = ((noted - 0.45) / 0.5).clamp(0.0, 1.0) * calm;
         draw_card(canvas, text, card, (left, top), shown);
@@ -172,7 +217,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     if let Some(level) = look.level {
         let shown = ((measuring - 0.45) / 0.5).clamp(0.0, 1.0) * unasked;
         if shown > 0.0 {
-            level.draw(canvas, text, (center, top), look.share, shown);
+            level.draw(canvas, text, (at(LEVEL_SIZE.0), top), look.share, shown);
         }
     }
     if let Some(prompt) = look.prompt {
@@ -181,7 +226,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
             prompt.draw(
                 canvas,
                 text,
-                (center, top),
+                (at(prompt.size().0), top),
                 (look.letters, look.caret),
                 shown,
             );
@@ -190,14 +235,17 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     let expanded = ((look.open - 0.45) / 0.5).clamp(0.0, 1.0) * calm;
     if expanded > 0.0 {
         let half = EXPANDED.width / 2.0;
+        let day = -look.live.page.clamp(0.0, 1.0) * PAGE_SLIDE;
+        let center = at(EXPANDED.width) + day;
         let left = center - half + CONTENT_LEFT;
         draw_clock(canvas, text, now, left, expanded);
         let (summary, known) = look.vitals;
         let vitals = style(12.0, Weight::MEDIUM, theme().muted, Align::Start);
         let known = expanded * known.clamp(0.0, 1.0);
         text.draw(canvas, summary, (left, 184.0), vitals, known);
-        knobs::draw(canvas, text, &look.dials, look.width, known);
-        power::draw(canvas, text, look.heat, look.width, expanded);
+        knobs::draw(canvas, text, &look.dials, center, known);
+        power::draw(canvas, text, look.heat, center, expanded);
+        gate::draw(canvas, text, center, expanded);
         let calendar = center + half - CALENDAR_RIGHT - CELL_WIDTH * 7.0;
         draw_calendar(canvas, text, now, calendar, expanded);
     }
@@ -253,6 +301,26 @@ fn draw_card(
         let middle = first + 2.0 + NOTE_LINE * (index + 1) as f32;
         text.draw(canvas, line, (x, middle), body_style(), opacity);
     }
+}
+
+fn draw_film(
+    canvas: &mut Canvas,
+    text: &mut Text,
+    film: &Film,
+    (left, right, y): (f32, f32, f32),
+    opacity: f32,
+) {
+    if opacity <= 0.0 {
+        return;
+    }
+    let dot = left + FILM_EDGE;
+    canvas.circle((dot, y), FILM_DOT, FILM_COLOR, opacity);
+    let style = style(13.0, Weight::SEMIBOLD, theme().text, Align::Start);
+    text.draw(canvas, film.time, (dot + FILM_TEXT, y), style, opacity);
+    let hover = film.hover.clamp(0.0, 1.0);
+    let size = FILM_STOP + 2.0 * hover;
+    let frame = [right - FILM_EDGE - size / 2.0, y - size / 2.0, size, size];
+    canvas.panel(frame, 2.5, FILM_COLOR, opacity * (0.75 + 0.25 * hover));
 }
 
 fn draw_desks(canvas: &mut Canvas, look: &Look, (right, y): (f32, f32), opacity: f32) {
@@ -329,14 +397,22 @@ fn style(size: f32, weight: Weight, color: Rgba, align: Align) -> Style {
     }
 }
 
-fn outline(bar: &Shape, panel: &Shape, center: f32, top: f32) -> Option<Path> {
+pub fn resting(center: f32) -> Option<Path> {
+    outline(&COLLAPSED, &COLLAPSED, (center, center), 0.0)
+}
+
+fn outline(bar: &Shape, panel: &Shape, centers: (f32, f32), top: f32) -> Option<Path> {
     let drop = panel.height - bar.height;
     let joint = panel.ear.min(drop / 2.0);
-    let roomy = bar.width >= panel.width + 2.0 * (joint + bar.radius);
-    if drop > 1.0 && roomy {
-        return hanging(bar, panel, joint, center, top);
+    let beside = (bar.width - panel.width) / 2.0 - (centers.0 - centers.1).abs();
+    if drop > 1.0 && beside >= joint + bar.radius {
+        return hanging(bar, panel, joint, centers, top);
     }
-    let shape = if bar.width > panel.width { bar } else { panel };
+    let (shape, center) = if bar.width > panel.width {
+        (bar, centers.0)
+    } else {
+        (panel, centers.1)
+    };
     let (left, right) = (center - shape.width / 2.0, center + shape.width / 2.0);
     let (ear, radius) = (shape.ear, shape.radius);
     let bottom = top + shape.height;
@@ -353,8 +429,14 @@ fn outline(bar: &Shape, panel: &Shape, center: f32, top: f32) -> Option<Path> {
     path.finish()
 }
 
-fn hanging(bar: &Shape, panel: &Shape, joint: f32, center: f32, top: f32) -> Option<Path> {
-    let (left, right) = (center - bar.width / 2.0, center + bar.width / 2.0);
+fn hanging(
+    bar: &Shape,
+    panel: &Shape,
+    joint: f32,
+    (middle, center): (f32, f32),
+    top: f32,
+) -> Option<Path> {
+    let (left, right) = (middle - bar.width / 2.0, middle + bar.width / 2.0);
     let (inner, outer) = (center - panel.width / 2.0, center + panel.width / 2.0);
     let (edge, bottom) = (top + bar.height, top + panel.height);
     let round = panel.radius.min(panel.height - bar.height - joint);
@@ -395,7 +477,9 @@ mod tests {
             ear: COLLAPSED.ear * (1.0 - wide),
         };
         let top = -away * (COLLAPSED.height + HIDING);
-        let bounds = outline(&bar, &panel, WIDTH / 2.0, top).unwrap().bounds();
+        let bounds = outline(&bar, &panel, (WIDTH / 2.0, WIDTH / 2.0), top)
+            .unwrap()
+            .bounds();
         [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
     }
 

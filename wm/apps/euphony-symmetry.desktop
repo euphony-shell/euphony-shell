@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Symmetry
+Comment=Settings of Euphony Shell
+Exec=euphony-ui symmetry
+Icon=@icons@/euphony-symmetry.svg
+StartupWMClass=euphony-symmetry
+OnlyShowIn=Euphony;
+Categories=Settings;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Index
+Comment=Files of Euphony Shell
+Exec=@tools@/euphony-ui index %f
+Icon=@icons@/euphony-index.svg
+StartupWMClass=euphony-index
+OnlyShowIn=Euphony;
+Categories=System;FileManager;

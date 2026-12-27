@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" color="#d6a0eb">
+  <mask id="star" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+    <rect width="512" height="512" fill="#ffffff"/>
+    <path d="M256,177.2 C265.2,220.7 274.3,243.7 288.1,259.7 C304.2,273.5 327.1,282.7 370.7,291.8 C327.1,301 304.2,310.2 288.1,323.9 C274.3,340 265.2,362.9 256,406.5 C246.8,362.9 237.7,340 223.9,323.9 C207.8,310.2 184.9,301 141.3,291.8 C184.9,282.7 207.8,273.5 223.9,259.7 C237.7,243.7 246.8,220.7 256,177.2Z" fill="#000000"/>
+  </mask>
+  <path d="M41 84h186.3v71.7h-186.3z" fill="currentColor" fill-opacity="0.55"/>
+  <path d="M41 155.7h430v272.3h-430z" fill="currentColor" mask="url(#star)"/>
+</svg>

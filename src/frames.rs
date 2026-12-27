@@ -1,4 +1,7 @@
-use euphony_ui::canvas::{Area, Canvas};
+use crate::{
+    canvas::{Area, Canvas},
+    sheet::join,
+};
 use smithay_client_toolkit::{
     reexports::client::protocol::{wl_shm, wl_surface::WlSurface},
     shm::{
@@ -10,6 +13,7 @@ use smithay_client_toolkit::{
 struct Frame {
     buffer: Buffer,
     touched: Vec<Area>,
+    stale: Area,
 }
 
 pub struct Frames {
@@ -31,11 +35,17 @@ impl Frames {
         })
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     pub fn present(&mut self, surface: &WlSurface, paint: impl FnOnce(&mut Canvas)) -> bool {
         let Some(index) = self.free_frame() else {
             return false;
         };
-        let Frame { buffer, touched } = &mut self.frames[index];
+        let Frame {
+            buffer, touched, ..
+        } = &mut self.frames[index];
         let Some(mut canvas) = buffer
             .canvas(&mut self.pool)
             .and_then(|pixels| Canvas::new(pixels, self.width, self.height, touched))
@@ -55,6 +65,42 @@ impl Frames {
         true
     }
 
+    pub fn repaint(
+        &mut self,
+        surface: &WlSurface,
+        changed: Area,
+        paint: impl FnOnce(&mut Canvas),
+    ) -> bool {
+        for frame in &mut self.frames {
+            frame.stale = join(frame.stale, changed);
+        }
+        let Some(index) = self.free_frame() else {
+            return false;
+        };
+        let Frame {
+            buffer,
+            touched,
+            stale,
+        } = &mut self.frames[index];
+        touched.clear();
+        let Some(mut canvas) = buffer
+            .canvas(&mut self.pool)
+            .and_then(|pixels| Canvas::new(pixels, self.width, self.height, touched))
+        else {
+            return false;
+        };
+        canvas.clip(stale.map(|edge| edge as f32));
+        paint(&mut canvas);
+        *stale = [0; 4];
+        if let Err(error) = buffer.attach_to(surface) {
+            eprintln!("failed to attach a frame: {error}");
+            return false;
+        }
+        let [left, top, right, bottom] = changed;
+        surface.damage_buffer(left, top, right - left, bottom - top);
+        true
+    }
+
     fn free_frame(&mut self) -> Option<usize> {
         if let Some(index) =
             (0..self.frames.len()).find(|&i| self.frames[i].buffer.canvas(&mut self.pool).is_some())
@@ -70,6 +116,7 @@ impl Frames {
                 self.frames.push(Frame {
                     buffer,
                     touched: Vec::new(),
+                    stale: [0, 0, width, height],
                 });
                 Some(self.frames.len() - 1)
             }

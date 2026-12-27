@@ -1,12 +1,106 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Copy)]
 pub struct Layout {
     pub swapped: bool,
     pub opaque: bool,
 }
 
+#[derive(Clone)]
 pub struct Image {
     pub pixels: Vec<[u8; 4]>,
     pub width: usize,
     pub height: usize,
+}
+
+#[derive(Clone)]
+pub struct Picture {
+    pub id: u64,
+    pub image: Image,
+}
+
+pub struct Shrinker {
+    from: (usize, usize),
+    size: (usize, usize),
+    layout: Layout,
+    columns: Vec<(usize, usize)>,
+    sums: Vec<[u32; 4]>,
+    added: usize,
+    pixels: Vec<[u8; 4]>,
+}
+
+impl Picture {
+    pub fn new(image: Image) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            image,
+        }
+    }
+}
+
+impl Shrinker {
+    pub fn new(size: (u32, u32), layout: Layout, limit: (f32, f32)) -> Option<Self> {
+        let from = (size.0 as usize, size.1 as usize);
+        if from.0 == 0 || from.1 == 0 {
+            return None;
+        }
+        let scale = (limit.0 / size.0 as f32)
+            .min(limit.1 / size.1 as f32)
+            .min(1.0);
+        let fit = |length: usize| ((length as f32 * scale).round() as usize).clamp(1, length);
+        let (width, height) = (fit(from.0), fit(from.1));
+        let edge = |x: usize| x * from.0 / width;
+        Some(Self {
+            from,
+            size: (width, height),
+            layout,
+            columns: (0..width).map(|x| (edge(x), edge(x + 1))).collect(),
+            sums: vec![[0; 4]; width],
+            added: 0,
+            pixels: Vec::with_capacity(width * height),
+        })
+    }
+
+    pub fn add(&mut self, row: &[[u8; 4]]) {
+        let (width, height) = self.size;
+        let y = self.pixels.len() / width;
+        if y == height || row.len() < self.from.0 {
+            return;
+        }
+        for (sum, (left, right)) in self.sums.iter_mut().zip(&self.columns) {
+            for pixel in &row[*left..*right] {
+                for (total, channel) in sum.iter_mut().zip(pixel) {
+                    *total += u32::from(*channel);
+                }
+            }
+        }
+        self.added += 1;
+        let (top, bottom) = (y * self.from.1 / height, (y + 1) * self.from.1 / height);
+        if self.added < bottom {
+            return;
+        }
+        let layout = self.layout;
+        let sums = self.sums.iter().zip(&self.columns);
+        self.pixels.extend(sums.map(|(sum, (left, right))| {
+            let count = ((right - left) * (bottom - top)) as u32;
+            let [mut b, g, mut r, a] = sum.map(|total| ((total + count / 2) / count) as u8);
+            if layout.swapped {
+                std::mem::swap(&mut b, &mut r);
+            }
+            [b, g, r, if layout.opaque { 255 } else { a }]
+        }));
+        self.sums.fill([0; 4]);
+    }
+
+    pub fn done(self) -> Option<Image> {
+        let (width, height) = self.size;
+        (self.pixels.len() == width * height).then_some(Image {
+            pixels: self.pixels,
+            width,
+            height,
+        })
+    }
 }
 
 impl Image {
@@ -16,47 +110,11 @@ impl Image {
         layout: &Layout,
         limit: (f32, f32),
     ) -> Option<Self> {
-        let (from_width, from_height) = (size.0 as usize, size.1 as usize);
-        let (rows, _) = source.as_chunks::<4>();
-        if from_width == 0 || from_height == 0 || rows.len() < from_width * from_height {
-            return None;
+        let mut shrinker = Shrinker::new(size, *layout, limit)?;
+        for row in source.as_chunks::<4>().0.chunks_exact(size.0 as usize) {
+            shrinker.add(row);
         }
-        let scale = (limit.0 / size.0 as f32)
-            .min(limit.1 / size.1 as f32)
-            .min(1.0);
-        let fit = |length: usize| ((length as f32 * scale).round() as usize).clamp(1, length);
-        let (width, height) = (fit(from_width), fit(from_height));
-
-        let mut pixels = Vec::with_capacity(width * height);
-        let mut sums = vec![[0_u32; 4]; width];
-        for y in 0..height {
-            let (top, bottom) = (y * from_height / height, (y + 1) * from_height / height);
-            sums.fill([0; 4]);
-            for row in rows[top * from_width..bottom * from_width].chunks_exact(from_width) {
-                for (x, sum) in sums.iter_mut().enumerate() {
-                    let (left, right) = (x * from_width / width, (x + 1) * from_width / width);
-                    for pixel in &row[left..right] {
-                        for (total, channel) in sum.iter_mut().zip(pixel) {
-                            *total += u32::from(*channel);
-                        }
-                    }
-                }
-            }
-            pixels.extend(sums.iter().enumerate().map(|(x, sum)| {
-                let columns = (x + 1) * from_width / width - x * from_width / width;
-                let count = (columns * (bottom - top)) as u32;
-                let [mut b, g, mut r, a] = sum.map(|total| ((total + count / 2) / count) as u8);
-                if layout.swapped {
-                    std::mem::swap(&mut b, &mut r);
-                }
-                [b, g, r, if layout.opaque { 255 } else { a }]
-            }));
-        }
-        Some(Self {
-            pixels,
-            width,
-            height,
-        })
+        shrinker.done()
     }
 
     pub fn columns(&self, count: usize, offset: f32, step: f32) -> Vec<Between> {
@@ -65,10 +123,13 @@ impl Image {
             .collect()
     }
 
+    pub fn line(&self, row: usize) -> &[[u8; 4]] {
+        &self.pixels[row * self.width..(row + 1) * self.width]
+    }
+
     pub fn row(&self, position: f32) -> (Between, &[[u8; 4]], &[[u8; 4]]) {
         let between = Between::new(position, self.height);
-        let line = |row: usize| &self.pixels[row * self.width..(row + 1) * self.width];
-        (between, line(between.first), line(between.second))
+        (between, self.line(between.first), self.line(between.second))
     }
 }
 

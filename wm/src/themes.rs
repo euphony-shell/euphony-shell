@@ -1,21 +1,9 @@
-use std::{error::Error, ffi::OsStr, fs, mem::MaybeUninit, os::unix::ffi::OsStrExt};
-
 use euphony_ui::{
-    config::THEME_FILE,
-    lists,
+    style,
     theme::{self, Theme},
-};
-use smithay::reexports::{
-    calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic},
-    rustix::{
-        fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
-        io::Errno,
-    },
 };
 
 use crate::{motion::Slide, state::Euphony};
-
-const NOTICE_BYTES: usize = 4096;
 
 pub struct Themes {
     from: Theme,
@@ -47,59 +35,32 @@ impl Default for Themes {
     }
 }
 
-pub fn watch(handle: &LoopHandle<'static, Euphony>) -> Result<(), Box<dyn Error>> {
-    let file = lists::locate(THEME_FILE).ok_or("no config directory")?;
-    let folder = file.parent().ok_or("no config directory")?;
-    fs::create_dir_all(folder)?;
-    let notices = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-    inotify::add_watch(
-        &notices,
-        folder,
-        WatchFlags::CLOSE_WRITE | WatchFlags::MOVED_TO | WatchFlags::DELETE,
-    )?;
-    let name = file.file_name().map(OsStr::to_owned);
-    handle.insert_source(
-        Generic::new(notices, Interest::READ, Mode::Level),
-        move |_, notices, state| {
-            let mut buffer = [MaybeUninit::uninit(); NOTICE_BYTES];
-            let mut reader = inotify::Reader::new(&**notices, &mut buffer);
-            let mut changed = false;
-            loop {
-                match reader.next() {
-                    Ok(notice) => {
-                        let about = notice
-                            .file_name()
-                            .map(|name| OsStr::from_bytes(name.to_bytes()));
-                        changed |= about == name.as_deref()
-                            || notice.events().contains(ReadFlags::QUEUE_OVERFLOW);
-                    }
-                    Err(Errno::AGAIN) => break,
-                    Err(Errno::INTR) => {}
-                    Err(error) => {
-                        eprintln!("the theme file is no longer watched: {error}");
-                        return Ok(PostAction::Remove);
-                    }
-                }
-            }
-            if changed {
-                state.change_theme();
-            }
-            Ok(PostAction::Continue)
-        },
-    )?;
-    Ok(())
-}
-
 impl Euphony {
-    fn change_theme(&mut self) {
+    pub fn change_theme(&mut self) {
         let to = theme::load();
         if to == self.themes.to {
             return;
         }
         self.themes.from = theme::theme();
         self.themes.to = to;
-        self.themes.share = Slide::starting(self.clock.now().into());
+        let share = &mut self.themes.share;
+        share.wake(self.clock.now().into());
+        share.shift(-share.value());
         self.watchers.tell("theme\n");
+        self.redraw_all();
+    }
+
+    pub fn change_style(&mut self) {
+        let style = style::wear();
+        if style == self.style {
+            return;
+        }
+        if style.font != self.style.font {
+            self.titles.write_with(style.font.as_ref());
+            self.refresh_titles();
+        }
+        self.style = style;
+        self.watchers.tell("style\n");
         self.redraw_all();
     }
 

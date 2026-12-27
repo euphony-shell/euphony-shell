@@ -2,14 +2,17 @@ use cosmic_text::Weight;
 
 use crate::{
     canvas::Canvas,
-    config::{EXPANDED, KNOB_HEIGHT, KNOB_TOP, KNOB_WIDTH},
+    config::{EXPANDED, KNOB_HEIGHT, KNOB_TOP, KNOB_WIDTH, Rgba},
     text::{Align, Style, Text},
     theme::{shade, theme},
+    widgets::{Icon, icon_paths},
 };
 
 const LEFT: f32 = 32.0;
 const GAP: f32 = 10.0;
 const INSET: f32 = 16.0;
+const DOOR: f32 = 36.0;
+pub const NAME_ROOM: f32 = 104.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Knob {
@@ -22,10 +25,11 @@ pub enum Knob {
 pub const KNOBS: [Knob; 4] = [Knob::Sound, Knob::Brightness, Knob::Wifi, Knob::Bluetooth];
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Dial {
+pub struct Dial<'a> {
     pub value: f32,
     pub usable: bool,
     pub percent: u32,
+    pub name: Option<&'a str>,
 }
 
 impl Knob {
@@ -42,9 +46,9 @@ impl Knob {
         }
     }
 
-    fn frame(self, width: f32) -> [f32; 4] {
+    fn frame(self, center: f32) -> [f32; 4] {
         let index = self as usize;
-        let left = (width - EXPANDED.width) / 2.0;
+        let left = center - EXPANDED.width / 2.0;
         let column = if index.is_multiple_of(2) {
             LEFT
         } else {
@@ -55,23 +59,49 @@ impl Knob {
         [left + column, top, KNOB_WIDTH, KNOB_HEIGHT]
     }
 
-    pub fn share(self, x: f32, width: f32) -> f32 {
-        let [left, _, across, _] = self.frame(width);
+    pub fn door(self, x: f32, center: f32) -> Option<&'static str> {
+        let page = match self {
+            Self::Sound | Self::Brightness => return None,
+            Self::Wifi => "symmetry wifi",
+            Self::Bluetooth => "symmetry bluetooth",
+        };
+        let [left, _, across, _] = self.frame(center);
+        (x >= left + across - DOOR).then_some(page)
+    }
+
+    pub fn share(self, x: f32, center: f32) -> f32 {
+        let [left, _, across, _] = self.frame(center);
         ((x - left) / across).clamp(0.0, 1.0)
     }
 }
 
-pub fn knob_at((x, y): (f32, f32), width: f32) -> Option<Knob> {
+pub fn style(color: Rgba) -> Style {
+    Style {
+        size: 13.0,
+        weight: Weight::SEMIBOLD,
+        color,
+        align: Align::Start,
+        floating: false,
+    }
+}
+
+pub fn knob_at((x, y): (f32, f32), center: f32) -> Option<Knob> {
     KNOBS.into_iter().find(|knob| {
-        let [left, top, across, down] = knob.frame(width);
+        let [left, top, across, down] = knob.frame(center);
         (left..left + across).contains(&x) && (top..top + down).contains(&y)
     })
 }
 
-pub fn draw(canvas: &mut Canvas, text: &mut Text, dials: &[Dial; 4], width: f32, opacity: f32) {
+pub fn draw(
+    canvas: &mut Canvas,
+    text: &mut Text,
+    dials: &[Dial<'_>; 4],
+    center: f32,
+    opacity: f32,
+) {
     let limits = canvas.clip_area();
     for (knob, dial) in KNOBS.into_iter().zip(dials) {
-        let frame = knob.frame(width);
+        let frame = knob.frame(center);
         let [x, y, across, down] = frame;
         let radius = down / 2.0;
         let opacity = opacity * if dial.usable { 1.0 } else { 0.4 };
@@ -86,27 +116,28 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, dials: &[Dial; 4], width: f32,
             canvas.panel(frame, radius, theme().accent, value * opacity);
             shade(theme().text, theme().on_accent, value)
         };
-        let style = Style {
-            size: 13.0,
-            weight: Weight::SEMIBOLD,
-            color,
-            align: Align::Start,
-            floating: false,
-        };
+        let style = style(color);
         let middle = y + down / 2.0;
         text.draw(canvas, knob.label(), (x + INSET, middle), style, opacity);
         let state = match (dial.usable, knob.slides()) {
             (false, _) => String::new(),
             (true, true) => format!("{}%", dial.percent),
-            (true, false) if value > 0.5 => "On".into(),
+            (true, false) if value > 0.5 => dial.name.unwrap_or("On").into(),
             (true, false) => "Off".into(),
         };
-        let style = Style {
-            align: Align::Center,
-            ..style
+        let (align, end) = if knob.slides() {
+            (Align::Center, INSET + 14.0)
+        } else {
+            (Align::End, DOOR)
         };
-        let place = (x + across - INSET - 14.0, middle);
-        text.draw(canvas, &state, place, style, opacity);
+        let place = (x + across - end, middle);
+        text.draw(canvas, &state, place, Style { align, ..style }, opacity);
+        if !knob.slides() {
+            let center = (x + across - DOOR / 2.0 - 2.0, middle);
+            for path in icon_paths(Icon::After, center).into_iter().flatten() {
+                canvas.stroke(&path, 1.6, color, 0.7 * opacity);
+            }
+        }
     }
 }
 
@@ -116,16 +147,19 @@ mod tests {
 
     #[test]
     fn every_knob_fits_the_panel_and_can_be_hit() {
-        let width = 1920.0;
-        let left = (width - EXPANDED.width) / 2.0;
+        let center = 960.0;
+        let left = center - EXPANDED.width / 2.0;
         for knob in KNOBS {
-            let [x, y, across, down] = knob.frame(width);
+            let [x, y, across, down] = knob.frame(center);
             assert!(x >= left && x + across <= left + EXPANDED.width);
             assert!(y + down <= EXPANDED.height);
             let middle = (x + across / 2.0, y + down / 2.0);
-            assert_eq!(knob_at(middle, width), Some(knob));
-            assert_eq!(knob.share(middle.0, width), 0.5);
+            assert_eq!(knob_at(middle, center), Some(knob));
+            assert_eq!(knob.share(middle.0, center), 0.5);
+            assert_eq!(knob.door(middle.0, center), None);
+            let edge = knob.door(x + across - 4.0, center);
+            assert_eq!(edge.is_some(), !knob.slides());
         }
-        assert_eq!(knob_at((width / 2.0, KNOB_TOP + 5.0), width), None);
+        assert_eq!(knob_at((center, KNOB_TOP + 5.0), center), None);
     }
 }

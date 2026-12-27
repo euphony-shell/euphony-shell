@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Poetics
+Comment=Pictures and words of Euphony Shell
+Exec=@tools@/euphony-ui poetics %f
+Icon=@icons@/euphony-poetics.svg
+StartupWMClass=euphony-poetics
+OnlyShowIn=Euphony;
+Categories=Graphics;Viewer;

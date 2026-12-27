@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Canvas
+Comment=Themes of Euphony Shell
+Exec=euphony-ui canvas
+Icon=@icons@/euphony-canvas.svg
+StartupWMClass=euphony-canvas
+OnlyShowIn=Euphony;
+Categories=Settings;

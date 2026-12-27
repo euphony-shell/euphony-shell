@@ -10,9 +10,11 @@ const LISTS: &str = "/var/lib/apt/lists/partial";
 const PROCESSES: [&str; 2] = ["euphony-shell", "euphony-ui"];
 const NAMES_SHOWN: usize = 6;
 const OLD_LIST_HOURS: u64 = 48;
+pub const INSTALL: &str = "sudo apt full-upgrade";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Risk {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    #[default]
     Low,
     Medium,
     High,
@@ -123,7 +125,7 @@ impl Risk {
         }
     }
 
-    fn advice(self) -> &'static str {
+    pub fn advice(self) -> &'static str {
         match self {
             Risk::Low => "Install it whenever you like.",
             Risk::Medium => {
@@ -214,7 +216,22 @@ struct Names {
     removed: BTreeSet<String>,
 }
 
-fn report(packages: &[Package], used: &BTreeSet<String>) -> String {
+pub struct Reason {
+    pub risk: Risk,
+    pub area: &'static str,
+    pub removed: String,
+    pub changed: String,
+}
+
+#[derive(Default)]
+pub struct Report {
+    pub count: usize,
+    pub risk: Risk,
+    pub reasons: Vec<Reason>,
+    pub notes: Vec<String>,
+}
+
+fn report(packages: &[Package], used: &BTreeSet<String>) -> Report {
     let mut reasons = BTreeMap::<_, Names>::new();
     for package in packages {
         let (risk, reason) = package.judge(used);
@@ -228,18 +245,49 @@ fn report(packages: &[Package], used: &BTreeSet<String>) -> String {
         }
     }
     let risk = reasons.keys().map(|(risk, _)| *risk).max();
-    let risk = risk.unwrap_or(Risk::Low);
-    let mut text = format!("Risk: {risk}\n");
-    for ((risk, reason), names) in reasons.iter().rev() {
-        text += &format!("\n  {risk:<8}{reason}\n");
-        if !names.removed.is_empty() {
-            text += &format!("          WILL BE REMOVED: {}\n", listed(&names.removed));
-        }
-        if !names.changed.is_empty() {
-            text += &format!("          {}\n", listed(&names.changed));
-        }
+    let reasons = reasons.iter().rev().map(|((risk, area), names)| Reason {
+        risk: *risk,
+        area,
+        removed: listed(&names.removed),
+        changed: listed(&names.changed),
+    });
+    let names = packages.iter().map(|package| &package.name);
+    Report {
+        count: names.collect::<BTreeSet<_>>().len(),
+        risk: risk.unwrap_or_default(),
+        reasons: reasons.collect(),
+        notes: Vec::new(),
     }
-    text + &format!("\n{}\n", risk.advice())
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, to: &mut fmt::Formatter) -> fmt::Result {
+        for note in &self.notes {
+            writeln!(to, "{note}\n")?;
+        }
+        if self.count == 0 {
+            return writeln!(to, "No updates are waiting.");
+        }
+        writeln!(to, "Waiting updates: {} packages", self.count)?;
+        writeln!(to, "Risk: {}", self.risk)?;
+        for reason in &self.reasons {
+            writeln!(to, "\n  {:<8}{}", reason.risk, reason.area)?;
+            if !reason.removed.is_empty() {
+                writeln!(to, "          WILL BE REMOVED: {}", reason.removed)?;
+            }
+            if !reason.changed.is_empty() {
+                writeln!(to, "          {}", reason.changed)?;
+            }
+        }
+        writeln!(
+            to,
+            "\n{}\n\n\
+             This is an estimate from the kind of packages. Nothing was installed.\n\
+             euphony back does not undo system updates.\n\
+             To install, run this and read the list before you answer: {INSTALL}",
+            self.risk.advice()
+        )
+    }
 }
 
 fn listed(names: &BTreeSet<String>) -> String {
@@ -287,6 +335,11 @@ fn list_age() -> Option<u64> {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
+    print!("{}", check()?);
+    Ok(())
+}
+
+pub fn check() -> Result<Report, Box<dyn Error>> {
     let simulation = Command::new("apt-get")
         .args(["-s", "-o", "Debug::NoLocking=1", "full-upgrade"])
         .env("LC_ALL", "C")
@@ -297,32 +350,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     let plan = String::from_utf8_lossy(&simulation.stdout);
     let packages = plan.lines().filter_map(Package::parse).collect::<Vec<_>>();
+    let mut notes = Vec::new();
     match list_age() {
-        Some(age) if age >= OLD_LIST_HOURS => println!(
-            "The list of updates is {} days old. Refresh it with: sudo apt update\n",
+        Some(age) if age >= OLD_LIST_HOURS => notes.push(format!(
+            "The list of updates is {} days old. Refresh it with: sudo apt update",
             age / 24
-        ),
+        )),
         Some(_) => {}
-        None => println!("The age of the list of updates is unknown.\n"),
+        None => notes.push("The age of the list of updates is unknown.".into()),
     }
-    if packages.is_empty() {
-        println!("No updates are waiting.");
-        return Ok(());
+    let mut used = BTreeSet::new();
+    if !packages.is_empty() {
+        used = packages_in_use()?;
+        if used.is_empty() {
+            notes.push("Euphony is not running, so the libraries it uses are not checked.".into());
+        }
     }
-    let used = packages_in_use()?;
-    if used.is_empty() {
-        println!("Euphony is not running, so the libraries it uses are not checked.\n");
-    }
-    let names = packages.iter().map(|package| &package.name);
-    let count = names.collect::<BTreeSet<_>>().len();
-    println!("Waiting updates: {count} packages");
-    print!("{}", report(&packages, &used));
-    println!(
-        "\nThis is an estimate from the kind of packages. Nothing was installed.\n\
-         euphony back does not undo system updates.\n\
-         To install, run this and read the list before you answer: sudo apt full-upgrade"
-    );
-    Ok(())
+    Ok(Report {
+        notes,
+        ..report(&packages, &used)
+    })
 }
 
 #[cfg(test)]
@@ -403,8 +450,8 @@ mod tests {
     #[test]
     fn losing_the_way_back_is_a_high_risk() {
         let packages = [Package::parse("Remv cosmic-session [1.12.0]").unwrap()];
-        let text = report(&packages, &BTreeSet::new());
-        assert!(text.starts_with("Risk: HIGH"));
+        let text = report(&packages, &BTreeSet::new()).to_string();
+        assert!(text.starts_with("Waiting updates: 1 packages\nRisk: HIGH\n"));
         assert!(text.contains("WILL BE REMOVED: cosmic-session"));
         assert_eq!(judge("Remv libdrm2 [2.4.1]"), Risk::High);
         assert_eq!(judge("Remv cmatrix [2.0]"), Risk::Low);

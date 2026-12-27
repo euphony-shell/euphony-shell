@@ -13,9 +13,21 @@ use crate::gpus::Painter;
 const SHADER: &str = include_str!("corners.frag");
 
 pub trait Corners: Renderer {
-    fn corners(&mut self) -> Option<GlesTexProgram>;
+    fn card(&mut self) -> &mut GlesRenderer;
     fn start_rounding(frame: &mut Self::Frame<'_, '_>, round: &Round);
     fn stop_rounding(frame: &mut Self::Frame<'_, '_>);
+
+    fn corners(&mut self) -> Option<GlesTexProgram> {
+        let card = self.card();
+        if let Some(program) = card.egl_context().user_data().get::<Program>() {
+            return program.0.clone();
+        }
+        let program = compile(card);
+        card.egl_context()
+            .user_data()
+            .insert_if_missing(|| Program(program.clone()));
+        program
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,15 +72,8 @@ fn start(frame: &mut GlesFrame<'_, '_>, round: &Round) {
 }
 
 impl Corners for GlesRenderer {
-    fn corners(&mut self) -> Option<GlesTexProgram> {
-        if let Some(program) = self.egl_context().user_data().get::<Program>() {
-            return program.0.clone();
-        }
-        let program = compile(self);
-        self.egl_context()
-            .user_data()
-            .insert_if_missing(|| Program(program.clone()));
-        program
+    fn card(&mut self) -> &mut GlesRenderer {
+        self
     }
 
     fn start_rounding(frame: &mut GlesFrame<'_, '_>, round: &Round) {
@@ -81,9 +86,8 @@ impl Corners for GlesRenderer {
 }
 
 impl Corners for Painter<'_> {
-    fn corners(&mut self) -> Option<GlesTexProgram> {
-        let renderer: &mut GlesRenderer = self.as_mut();
-        renderer.corners()
+    fn card(&mut self) -> &mut GlesRenderer {
+        self.as_mut()
     }
 
     fn start_rounding(frame: &mut Self::Frame<'_, '_>, round: &Round) {

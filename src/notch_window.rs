@@ -1,6 +1,10 @@
+mod live;
+
 use std::{
     collections::VecDeque,
+    env,
     error::Error,
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -8,22 +12,27 @@ use std::{
 use euphony_ui::{
     agent::{self, Answer, Ask, Secret},
     caret::Caret,
-    clock::{LocalTime, until_next_minute},
+    clock::{LocalTime, elapsed_label, until_next_minute},
     config::{
-        CARET_TURN, COLLAPSED, DESKS_VISIBLE, DIMMEST, DOTS_VISIBLE, HOVER_DELAY, HOVER_GRACE,
-        LEAVE_DELAY, LEVEL_SECONDS, NOTE_LINGER, NOTE_SECONDS, NOTES_KEPT, PASSWORD_TRIES,
-        PROMPT_DOTS, SAVED_NOTE, SURE_SECONDS, SURFACE_HEIGHT, SWELL_PUSH,
+        CARET_TURN, COLLAPSED, DESKS_VISIBLE, DIMMEST, DOTS_VISIBLE, EXPANDED, HOVER_DELAY,
+        HOVER_GRACE, LEAVE_DELAY, LEVEL_SECONDS, NOTE_LINGER, NOTE_SECONDS, NOTED_LETTERS,
+        NOTES_KEPT, PASSWORD_TRIES, POD_RADIUS, PROMPT_DOTS, SAVED_NOTE, SURE_SECONDS,
+        SURFACE_HEIGHT, SWELL_PUSH, TILE_SIZE,
     },
     controls::{self, BUTTONS, Button},
-    knobs::{self, Dial, KNOBS, Knob},
+    gate::gate_at,
+    knobs::{self, Dial, KNOBS, Knob, NAME_ROOM},
     level::Level,
-    notch::{self, Card, Look},
+    live::{Act, Reach, on_wing},
+    notch::{self, Card, Film, Look},
     notes::{self, Note, Reason, Reply},
+    portal,
     power::{self, Power},
     prompt::Prompt,
     remote::{Mode, News, Remote, Status},
     spring::{FrameClock, Spring},
-    text::Text,
+    style::{self, Style, seat},
+    text::{Text, capitalized},
     theme::{self, Theme},
     vitals::{self, Order, Vitals},
 };
@@ -67,7 +76,9 @@ use smithay_client_toolkit::{
     shm::Shm,
 };
 
-use crate::{frames::Frames, wayland::wayland_handlers};
+use euphony_ui::{frames::Frames, wayland_handlers};
+
+use live::{Acts, Motion, Wheel};
 
 struct Bar {
     output: WlOutput,
@@ -77,6 +88,7 @@ struct Bar {
     status: Status,
     open: Spring,
     wide: Spring,
+    side: Spring,
     away: Spring,
     hover: [Spring; 3],
     swell: Spring,
@@ -96,6 +108,9 @@ struct Bar {
     measuring: Spring,
     share: Spring,
     measured: bool,
+    filmed: Spring,
+    stopping: Spring,
+    live: Motion,
     is_open: bool,
     heat: [Spring; 4],
     leaving: Option<RegistrationToken>,
@@ -120,11 +135,13 @@ struct App {
     statuses: Vec<Status>,
     guided: bool,
     themes: (Theme, Theme),
+    style: Style,
     summary: String,
     vitals: Vitals,
     orders: mpsc::Sender<Order>,
     dragging: Option<(usize, Knob)>,
     aiming: Option<RegistrationToken>,
+    aimed: Option<Act>,
     satisfied: bool,
     hovered: Option<Instant>,
     sure: Option<(Power, RegistrationToken)>,
@@ -139,8 +156,19 @@ struct App {
     blinking: Option<RegistrationToken>,
     level: Option<Level>,
     fading: Option<RegistrationToken>,
+    film: Option<Rolling>,
+    film_time: String,
+    acts: Acts,
+    wheel: Wheel,
+    filming: Option<Reach>,
     super_alone: bool,
     command: bool,
+}
+
+struct Rolling {
+    screens: String,
+    since: Instant,
+    timer: Option<RegistrationToken>,
 }
 
 struct Asked {
@@ -165,6 +193,7 @@ struct Shown {
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let first_theme = theme::load();
+    let style = style::wear();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<App> = events.handle();
@@ -191,12 +220,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         pointer: None,
         events: event_loop.handle(),
         queue,
-        text: Text::new().ok_or("no usable font found")?,
+        text: Text::open(style.font.as_ref()).ok_or("no usable font found")?,
         now: LocalTime::now().ok_or("local time is unavailable")?,
         bars: Vec::new(),
         statuses: Vec::new(),
         guided: false,
         themes: (first_theme, first_theme),
+        style,
         summary: String::new(),
         vitals: Vitals::default(),
         orders: vitals::serve(move |vitals| {
@@ -204,6 +234,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }),
         dragging: None,
         aiming: None,
+        aimed: None,
         satisfied: false,
         hovered: None,
         sure: None,
@@ -218,6 +249,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         blinking: None,
         level: None,
         fading: None,
+        film: None,
+        film_time: String::new(),
+        acts: Acts::new(),
+        wheel: Wheel::default(),
+        filming: None,
         super_alone: false,
         command: false,
     };
@@ -226,6 +262,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if app.guided {
         app.receive_notes(&event_loop.handle())?;
         app.receive_asks(&event_loop.handle())?;
+        app.receive_music(&event_loop.handle())?;
+        app.receive_senses(&event_loop.handle())?;
+        portal::serve();
+        app.show_acts();
     }
 
     event_loop.handle().insert_source(
@@ -244,6 +284,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 }
 
 impl Bar {
+    fn center(&self, across: f32) -> f32 {
+        let lean = match self.status.mode {
+            Mode::Filled => 0.0,
+            _ => self.side.target(),
+        };
+        seat(lean, self.width as f32, across)
+    }
+
     fn owns(&self, surface: &WlSurface) -> bool {
         self.layer.wl_surface() == surface
     }
@@ -252,6 +300,7 @@ impl Bar {
         [
             &self.open,
             &self.wide,
+            &self.side,
             &self.away,
             &self.swell,
             &self.stars,
@@ -266,11 +315,14 @@ impl Bar {
             &self.letters,
             &self.measuring,
             &self.share,
+            &self.filmed,
+            &self.stopping,
         ]
         .into_iter()
         .chain(&self.hover)
         .chain(&self.dials)
         .chain(&self.heat)
+        .chain(self.live.springs())
         .all(Spring::settled)
             && self.caret.settled()
     }
@@ -280,6 +332,7 @@ impl Bar {
         for spring in [
             &mut self.open,
             &mut self.wide,
+            &mut self.side,
             &mut self.away,
             &mut self.swell,
             &mut self.stars,
@@ -294,11 +347,14 @@ impl Bar {
             &mut self.letters,
             &mut self.measuring,
             &mut self.share,
+            &mut self.filmed,
+            &mut self.stopping,
         ]
         .into_iter()
         .chain(&mut self.hover)
         .chain(&mut self.dials)
         .chain(&mut self.heat)
+        .chain(self.live.springs_mut())
         {
             spring.step(elapsed);
         }
@@ -308,7 +364,9 @@ impl Bar {
         let mode = self.status.mode;
         if mode == Mode::Covered {
             self.is_open = false;
+            self.live.tile = None;
         }
+        self.live.follow();
         self.open.set_target(f32::from(self.is_open));
         self.wide.set_target(f32::from(mode == Mode::Filled));
         self.away.set_target(f32::from(
@@ -361,7 +419,9 @@ impl App {
                         News::Status(status) => app.learn(status),
                         News::Bump(screen) => app.bump(&screen),
                         News::Theme => app.change_theme(),
+                        News::Style => app.change_style(),
                         News::Saved(name) => app.receive_note(Note {
+                            app: String::new(),
                             id: SAVED_NOTE,
                             title: "Screenshot saved".into(),
                             body: format!("{name}\nReady to paste"),
@@ -370,6 +430,17 @@ impl App {
                             opens: false,
                         }),
                         News::Key(key) => app.order(key.into()),
+                        News::Filming(film) => app.follow_film(film),
+                        News::Filmed(path) => {
+                            app.report_film("Recording saved", place_label(Path::new(&path)));
+                        }
+                        News::Unfilmed(reason) => {
+                            app.report_film("Recording failed", capitalized(&reason));
+                        }
+                        News::Noted(_) => {}
+                        News::Copying(copy) => app.follow_copy(copy),
+                        News::Power => app.follow_power(),
+                        News::Settings | News::Shortcuts | News::Learned(_) | News::Turn(_) => {}
                     }
                 }
                 Ok(PostAction::Continue)
@@ -387,13 +458,110 @@ impl App {
         self.show_next_note();
     }
 
+    fn follow_film(&mut self, film: Option<(String, Duration)>) {
+        if let Some(timer) = self.film.take().and_then(|film| film.timer) {
+            self.events.remove(timer);
+        }
+        self.film = film.and_then(|(screens, since)| {
+            Some(Rolling {
+                screens,
+                since: Instant::now().checked_sub(since)?,
+                timer: None,
+            })
+        });
+        self.count_film();
+        self.show_film();
+    }
+
+    fn count_film(&mut self) {
+        let Some(film) = &mut self.film else {
+            return;
+        };
+        let passed = film.since.elapsed();
+        self.film_time = elapsed_label(passed);
+        let next = Duration::from_secs(passed.as_secs() + 1) - passed;
+        film.timer = self
+            .events
+            .insert_source(Timer::from_duration(next), |_, _, app| {
+                app.count_film();
+                app.redraw_film();
+                TimeoutAction::Drop
+            })
+            .ok();
+    }
+
+    fn redraw_film(&mut self) {
+        let shows = |bar: &Bar| !bar.filmed.rests_at(false) && bar.status.mode != Mode::Covered;
+        if let Some(index) = self.bars.iter().position(shows) {
+            self.redraw(index);
+        }
+    }
+
+    fn show_film(&mut self) {
+        for index in 0..self.bars.len() {
+            self.mark_acts(index);
+            self.update_input_region(index);
+            self.redraw(index);
+        }
+    }
+
+    fn film_on(&self, bar: &Bar) -> bool {
+        self.film.as_ref().is_some_and(|film| {
+            film.screens
+                .split(',')
+                .any(|name| name == bar.status.screen)
+        })
+    }
+
+    fn clock_center(&self, bar: &Bar) -> f32 {
+        bar.center(COLLAPSED.width + bar.live.spread() * 2.0)
+    }
+
+    fn on_film_sign(&self, bar: &Bar, (x, y): (f64, f64)) -> bool {
+        !bar.is_open
+            && self.film_on(bar)
+            && on_wing(
+                (x as f32, y as f32),
+                self.clock_center(bar),
+                bar.live.spread(),
+            )
+    }
+
+    fn report_film(&mut self, title: &str, body: String) {
+        self.receive_note(Note {
+            app: String::new(),
+            id: SAVED_NOTE,
+            title: title.into(),
+            body,
+            icon: None,
+            lasts: Some(NOTE_SECONDS),
+            opens: false,
+        });
+    }
+
     fn change_theme(&mut self) {
         let share = self.bars.first().map_or(1.0, |bar| bar.dye.value);
         let (from, to) = self.themes;
         self.themes = (theme::blend(from, to, share), theme::load());
         for bar in &mut self.bars {
-            bar.dye.jump(0.0);
+            bar.dye.nudge(-bar.dye.value);
             bar.dye.set_target(1.0);
+        }
+        self.redraw_all();
+    }
+
+    fn change_style(&mut self) {
+        let style = style::wear();
+        if style.font != self.style.font
+            && let Some(text) = Text::open(style.font.as_ref())
+        {
+            self.text = text;
+            self.wear_tunes();
+        }
+        self.style = style;
+        for index in 0..self.bars.len() {
+            self.bars[index].side.set_target(self.style.lean());
+            self.update_input_region(index);
         }
         self.redraw_all();
     }
@@ -423,6 +591,7 @@ impl App {
                 }
                 self.bars[index].status = status;
                 self.bars[index].follow();
+                self.mark_acts(index);
                 self.update_input_region(index);
                 self.redraw(index);
             }
@@ -468,6 +637,11 @@ impl App {
             status: Status::default(),
             open: Spring::default(),
             wide: Spring::default(),
+            side: {
+                let mut side = Spring::default();
+                side.jump(self.style.lean());
+                side
+            },
             away: Spring::default(),
             hover: Default::default(),
             swell: Spring::default(),
@@ -486,6 +660,9 @@ impl App {
             measuring: Spring::default(),
             share: Spring::default(),
             measured: false,
+            filmed: Spring::default(),
+            stopping: Spring::default(),
+            live: Motion::default(),
             dye: {
                 let mut dye = Spring::default();
                 dye.jump(1.0);
@@ -508,24 +685,40 @@ impl App {
                 return;
             }
         };
-        let width = bar.width as i32;
+        let add = |across: f32, down: f32| {
+            let left = bar.center(across) - across / 2.0;
+            region.add(left as i32, 0, across as i32, down as i32);
+        };
         if bar.status.mode != Mode::Covered {
             let shape = notch::shape_at(f32::from(bar.is_open));
-            let left = (width - shape.width as i32) / 2;
-            region.add(left, 0, shape.width as i32, shape.height as i32);
+            let sign = if bar.is_open {
+                0.0
+            } else {
+                bar.live.spread() * 2.0
+            };
+            add(shape.width + sign, shape.height);
+            if self.has_pod(bar) {
+                let left = self.pod_place(bar) - POD_RADIUS;
+                let across = (POD_RADIUS * 2.0) as i32;
+                region.add(left as i32, 0, across, COLLAPSED.height as i32);
+            }
+            if bar.live.tile.is_some() {
+                add(TILE_SIZE.0, TILE_SIZE.1);
+            }
+            if bar.live.rolled.is_some() {
+                add(EXPANDED.width, EXPANDED.height);
+            }
         }
         if let Some(shown) = self.note_on(bar) {
             let (across, down) = shown.card.size();
-            let left = (width - across as i32) / 2;
-            region.add(left, 0, across as i32, down as i32);
+            add(across, down);
         }
         if let Some(asked) = self.ask_on(bar) {
             let (across, down) = asked.prompt.size();
-            let left = (width - across as i32) / 2;
-            region.add(left, 0, across as i32, down as i32);
+            add(across, down);
         }
         if bar.status.mode == Mode::Filled {
-            region.add(0, 0, width, COLLAPSED.height as i32);
+            region.add(0, 0, bar.width as i32, COLLAPSED.height as i32);
         }
         let surface = bar.layer.wl_surface();
         surface.set_input_region(Some(region.wl_region()));
@@ -545,6 +738,7 @@ impl App {
 
     fn draw(&mut self, index: usize) {
         self.tend_caret(index);
+        let screens = self.bars.len();
         let bar = &mut self.bars[index];
         let Some(frames) = &mut bar.frames else {
             return;
@@ -554,6 +748,7 @@ impl App {
             width: bar.width as f32,
             open: bar.open.value,
             wide: bar.wide.value,
+            side: bar.side.value,
             away: bar.away.value,
             hover: [0, 1, 2].map(|button: usize| bar.hover[button].value),
             swell: bar.swell.value,
@@ -580,6 +775,14 @@ impl App {
             level: self.level,
             measuring: bar.measuring.value,
             share: bar.share.value,
+            film: Film {
+                shown: bar.filmed.value,
+                time: &self.film_time,
+                hover: bar.stopping.value,
+            },
+            live: self
+                .acts
+                .look(&bar.live, (&self.film_time, bar.filmed.value, screens)),
             vitals: (&self.summary, bar.known.value),
             dials: dials(&self.vitals, &bar.dials),
             title: &bar.status.title,
@@ -650,6 +853,7 @@ impl App {
         if self.bars[index].asking.rests_at(false) {
             self.forget_ask(index);
         }
+        self.begin_filming(index);
         self.draw(index);
     }
 
@@ -663,7 +867,9 @@ impl App {
             }
             if open {
                 self.order(Order::Read);
+                self.set_tile(index, None);
             }
+            self.mark_pages(index);
             self.forget_sure();
             self.stop_aiming();
             self.hovered = None;
@@ -674,33 +880,41 @@ impl App {
 
     fn on_clock(&self, index: usize, (x, y): (f64, f64)) -> bool {
         let bar = &self.bars[index];
-        let away = (x - f64::from(bar.width) / 2.0).abs();
+        let away = (x - f64::from(self.clock_center(bar))).abs();
         away <= f64::from(COLLAPSED.width) / 2.0 && y < f64::from(COLLAPSED.height)
     }
 
     fn aim(&mut self, index: usize, position: (f64, f64)) {
         let bar = &self.bars[index];
         let free = !bar.is_open
+            && bar.live.tile.is_none()
             && !self.satisfied
             && self.note_on(bar).is_none()
             && self.ask_on(bar).is_none();
-        if !free || !self.on_clock(index, position) {
+        let act = self.act_at(index, position);
+        if !free || (act.is_none() && !self.on_clock(index, position)) {
             self.stop_aiming();
-        } else if self.aiming.is_none() {
+            return;
+        }
+        if self.aimed != act {
+            self.stop_aiming();
+        }
+        if self.aiming.is_none() {
+            self.aimed = act;
             let id = self.bars[index].layer.wl_surface().id();
             let timer = Timer::from_duration(HOVER_DELAY);
             self.aiming = self
                 .events
                 .insert_source(timer, move |_, _, app| {
                     app.aiming = None;
-                    app.open_by_hover(&id);
+                    app.open_by_hover(&id, act);
                     TimeoutAction::Drop
                 })
                 .ok();
         }
     }
 
-    fn open_by_hover(&mut self, id: &ObjectId) {
+    fn open_by_hover(&mut self, id: &ObjectId, act: Option<Act>) {
         let index = self
             .bars
             .iter()
@@ -709,7 +923,10 @@ impl App {
             && self.note_on(&self.bars[index]).is_none()
             && self.ask_on(&self.bars[index]).is_none()
         {
-            self.set_open(index, true);
+            match act {
+                Some(act) => self.set_tile(index, Some(act)),
+                None => self.set_open(index, true),
+            }
             self.hovered = Some(Instant::now());
         }
     }
@@ -776,7 +993,7 @@ impl App {
         }
         if let Some(shown) = self.note_on(bar) {
             let (across, down) = shown.card.size();
-            let away = (spot.0 - bar.width as f32 / 2.0).abs();
+            let away = (spot.0 - bar.center(across)).abs();
             if away <= across / 2.0 && spot.1 < down {
                 let (id, opens) = (shown.id, shown.opens);
                 if opens {
@@ -787,9 +1004,26 @@ impl App {
                 return;
             }
         }
+        if bar.live.tile.is_some() {
+            let away = (spot.0 - bar.center(TILE_SIZE.0)).abs();
+            if away <= TILE_SIZE.0 / 2.0 && spot.1 < TILE_SIZE.1 {
+                if let Some(touch) = self.touch_at(index, position) {
+                    self.use_touch(index, touch);
+                }
+                return;
+            }
+            if bar.live.rolled.is_some() {
+                self.satisfied = true;
+                return self.set_tile(index, None);
+            }
+        }
+        if let Some(act) = self.act_at(index, position) {
+            self.set_tile(index, Some(act));
+            return;
+        }
         let knob = bar
             .is_open
-            .then(|| knobs::knob_at(spot, bar.width as f32))
+            .then(|| knobs::knob_at(spot, bar.center(EXPANDED.width)))
             .flatten();
         if let Some(knob) = knob {
             self.turn(index, knob, spot.0);
@@ -797,16 +1031,34 @@ impl App {
         }
         let power = bar
             .is_open
-            .then(|| power::power_at(spot, bar.width as f32))
+            .then(|| power::power_at(spot, bar.center(EXPANDED.width)))
             .flatten();
         if let Some(power) = power {
             self.choose_power(index, power);
             return;
         }
+        let gate = bar
+            .is_open
+            .then(|| gate_at(spot, bar.center(EXPANDED.width)))
+            .flatten();
+        if let Some(gate) = gate {
+            self.order(Order::Open(gate.command()));
+            self.satisfied = true;
+            self.set_open(index, false);
+            return;
+        }
+        if self.on_film_sign(bar, position) {
+            self.ask("cut");
+            return;
+        }
         let Some(button) = bar.button_at(position) else {
             let shape = notch::shape_at(f32::from(bar.is_open));
-            let away = (position.0 - f64::from(bar.width) / 2.0).abs();
-            if away <= f64::from(shape.width) / 2.0 {
+            let center = if bar.is_open {
+                bar.center(shape.width)
+            } else {
+                self.clock_center(bar)
+            };
+            if (spot.0 - center).abs() <= shape.width / 2.0 {
                 let early = |since: Instant| since.elapsed() < HOVER_GRACE;
                 if !self.hovered.is_some_and(early) {
                     self.satisfied = bar.is_open;
@@ -854,6 +1106,11 @@ impl App {
     }
 
     fn receive_note(&mut self, note: Note) {
+        let app: String = note.app.chars().filter(|it| !it.is_control()).collect();
+        let app: String = app.trim().chars().take(NOTED_LETTERS).collect();
+        if !app.is_empty() {
+            self.ask(&format!("noted {app}"));
+        }
         if let Some(shown) = self
             .shown
             .as_mut()
@@ -908,6 +1165,7 @@ impl App {
             bar.status.active
                 && !bar.asked
                 && !bar.is_open
+                && bar.live.tile.is_none()
                 && !matches!(bar.status.mode, Mode::Covered | Mode::Choosing)
         };
         let Some(bar) = self.bars.iter().find(ready) else {
@@ -1086,6 +1344,7 @@ impl App {
             leaving: false,
         });
         self.set_open(index, false);
+        self.set_tile(index, None);
         if self.note_on(&self.bars[index]).is_some() {
             self.close_note(Reason::Expired);
         }
@@ -1247,7 +1506,7 @@ impl App {
         match level {
             Level::Sound(percent, muted) => self.vitals.volume = Some((percent, muted)),
             Level::Brightness(percent) => self.vitals.brightness = Some(percent),
-            Level::Microphone(_) => {}
+            _ => {}
         }
         let shares = shares(&self.vitals);
         for bar in &mut self.bars {
@@ -1286,7 +1545,6 @@ impl App {
     }
 
     fn learn_vitals(&mut self, vitals: Vitals) {
-        self.summary = vitals.summary();
         let held = self.dragging.map(|(_, knob)| knob);
         let shares = shares(&vitals);
         for bar in &mut self.bars {
@@ -1298,11 +1556,17 @@ impl App {
             }
         }
         self.vitals = vitals;
+        let look = knobs::style(theme::theme().text);
+        let names = [&mut self.vitals.joined, &mut self.vitals.paired];
+        for name in names.into_iter().flatten() {
+            *name = self.text.wrap(name, look, NAME_ROOM, 1).concat();
+        }
+        self.tell_summary();
         self.redraw_all();
     }
 
     fn turn(&mut self, index: usize, knob: Knob, x: f32) {
-        let share = knob.share(x, self.bars[index].width as f32);
+        let share = knob.share(x, self.bars[index].center(EXPANDED.width));
         let percent = (share * 100.0).round() as u32;
         let order = match knob {
             Knob::Sound if self.vitals.volume.is_some() => {
@@ -1315,14 +1579,21 @@ impl App {
                 Order::Brightness(percent)
             }
             Knob::Wifi | Knob::Bluetooth => {
-                let state = match knob {
-                    Knob::Wifi => &mut self.vitals.wifi,
-                    _ => &mut self.vitals.bluetooth,
+                let (state, name) = match knob {
+                    Knob::Wifi => (&mut self.vitals.wifi, &mut self.vitals.joined),
+                    _ => (&mut self.vitals.bluetooth, &mut self.vitals.paired),
                 };
                 let Some(on) = state else {
                     return;
                 };
+                if let Some(page) = knob.door(x, self.bars[index].center(EXPANDED.width)) {
+                    self.order(Order::Open(page));
+                    self.satisfied = true;
+                    self.set_open(index, false);
+                    return;
+                }
                 *on = !*on;
+                *name = None;
                 if knob == Knob::Wifi {
                     Order::Wifi(*on)
                 } else {
@@ -1369,8 +1640,17 @@ impl App {
         if let Some(index) = index {
             self.bars[index].leaving = None;
             self.set_open(index, false);
+            self.set_tile(index, None);
         }
     }
+}
+
+fn place_label(path: &Path) -> String {
+    let folder = path.parent().unwrap_or(path);
+    let home = env::home_dir().unwrap_or_default();
+    let folder = folder.strip_prefix(home).unwrap_or(folder);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    format!("{name}\nIn {}", folder.display())
 }
 
 fn shares(vitals: &Vitals) -> [f32; 4] {
@@ -1385,7 +1665,7 @@ fn shares(vitals: &Vitals) -> [f32; 4] {
     ]
 }
 
-fn dials(vitals: &Vitals, springs: &[Spring; 4]) -> [Dial; 4] {
+fn dials<'a>(vitals: &'a Vitals, springs: &[Spring; 4]) -> [Dial<'a>; 4] {
     let sound = vitals
         .volume
         .map(|(percent, muted)| if muted { 0 } else { percent });
@@ -1395,7 +1675,14 @@ fn dials(vitals: &Vitals, springs: &[Spring; 4]) -> [Dial; 4] {
         vitals.wifi.map(u32::from),
         vitals.bluetooth.map(u32::from),
     ];
+    let names = [
+        None,
+        None,
+        vitals.joined.as_deref(),
+        vitals.paired.as_deref(),
+    ];
     std::array::from_fn(|index| Dial {
+        name: names[index],
         value: springs[index].value,
         usable: states[index].is_some(),
         percent: states[index].unwrap_or(0),
@@ -1457,10 +1744,17 @@ impl PointerHandler for App {
                 PointerEventKind::Motion { .. } => match self.dragging {
                     Some((held, knob)) => self.turn(held, knob, event.position.0 as f32),
                     None => {
+                        self.drift(index, event.position);
                         self.point(index, Some(event.position));
                         self.aim(index, event.position);
                     }
                 },
+                PointerEventKind::Axis {
+                    ref vertical,
+                    ref horizontal,
+                    time,
+                    ..
+                } => self.roll(index, event.position, [vertical, horizontal], time),
                 PointerEventKind::Release {
                     button: BTN_LEFT, ..
                 } => self.dragging = None,
@@ -1468,14 +1762,20 @@ impl PointerHandler for App {
                     self.point(index, None);
                     self.stop_aiming();
                     self.satisfied = false;
+                    self.forget_roll(index);
                     self.release_note(index);
-                    if self.bars[index].is_open {
+                    if self.bars[index].is_open || self.bars[index].live.tile.is_some() {
                         self.close_after_delay(index);
                     }
                 }
                 PointerEventKind::Press {
                     button: BTN_LEFT, ..
-                } => self.press(index, event.position),
+                } => {
+                    self.press(index, event.position);
+                    if !self.bars[index].is_open && self.bars[index].live.tile.is_none() {
+                        self.forget_roll(index);
+                    }
+                }
                 PointerEventKind::Press {
                     button: BTN_RIGHT, ..
                 } => self.ask(&format!("restore {}", self.bars[index].status.screen)),
@@ -1564,9 +1864,14 @@ impl KeyboardHandler for App {
 
 impl App {
     fn point(&mut self, index: usize, position: Option<(f64, f64)>) {
-        let bar = &mut self.bars[index];
+        let bar = &self.bars[index];
+        let stopping = position.is_some_and(|position| self.on_film_sign(bar, position));
         let button = position.and_then(|position| bar.button_at(position));
+        let touch = position.and_then(|position| self.touch_at(index, position));
+        let bar = &mut self.bars[index];
         bar.point_at(button);
+        bar.live.point(touch);
+        bar.stopping.set_target(f32::from(stopping));
         if !bar.settled() {
             self.redraw(index);
         }

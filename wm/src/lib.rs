@@ -1,3 +1,6 @@
+pub mod anchor;
+pub mod charger;
+pub mod choices;
 pub mod clients;
 pub mod clip;
 pub mod config;
@@ -6,6 +9,7 @@ pub mod cursor;
 pub mod desks;
 pub mod doors;
 pub mod drag;
+pub mod film;
 pub mod focus;
 pub mod frame;
 pub mod gpus;
@@ -21,8 +25,10 @@ pub mod looks;
 #[cfg(feature = "measure")]
 pub mod measure;
 pub mod motion;
+pub mod night;
 pub mod panels;
 pub mod previews;
+pub mod rank;
 pub mod remote;
 pub mod retry;
 #[cfg(feature = "sabotage")]
@@ -36,5 +42,6 @@ pub mod state;
 pub mod switcher;
 pub mod themes;
 pub mod titles;
+pub mod wallpaper;
 pub mod windows;
 pub mod x11;

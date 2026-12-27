@@ -5,6 +5,8 @@ use smithay::{
     utils::{Logical, Point, Rectangle},
 };
 
+use euphony_ui::style::pace;
+
 use crate::config::{MOTION_PATIENCE, MOTION_SPEED};
 
 const REST: f64 = 0.4;
@@ -41,11 +43,12 @@ pub struct Slide {
 
 impl Spring {
     fn advance(&mut self, goal: f64, time: f64) {
-        let decay = (-MOTION_SPEED * time).exp();
+        let eager = MOTION_SPEED * f64::from(pace());
+        let decay = (-eager * time).exp();
         let gap = self.value - goal;
-        let pull = (self.speed + MOTION_SPEED * gap) * time;
+        let pull = (self.speed + eager * gap) * time;
         self.value = goal + (gap + pull) * decay;
-        self.speed = (self.speed - MOTION_SPEED * pull) * decay;
+        self.speed = (self.speed - eager * pull) * decay;
     }
 
     fn arrived(&self, goal: f64, rest: f64) -> bool {

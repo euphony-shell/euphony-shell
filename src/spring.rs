@@ -1,7 +1,11 @@
-use crate::config::{MAX_FRAME_STEP, SPRING_DAMPING, SPRING_STIFFNESS};
+use crate::{
+    config::{MAX_FRAME_STEP, SPRING_DAMPING, SPRING_STIFFNESS},
+    style::pace,
+};
 
 const SUBSTEP: f32 = 1.0 / 480.0;
 const REST: f32 = 0.0005;
+const PIXEL_REST: f32 = 0.04;
 const FIRST_FRAME: f32 = 1.0 / 144.0;
 
 #[derive(Default)]
@@ -9,9 +13,9 @@ pub struct FrameClock(Option<u32>);
 
 impl FrameClock {
     pub fn elapsed(&mut self, time: u32) -> f32 {
-        self.0
-            .replace(time)
-            .map_or(FIRST_FRAME, |last| time.wrapping_sub(last) as f32 / 1000.0)
+        self.0.replace(time).map_or(FIRST_FRAME, |last| {
+            (time.wrapping_sub(last) as i32).max(0) as f32 / 1000.0
+        })
     }
 
     pub fn reset(&mut self) {
@@ -37,6 +41,19 @@ impl Spring {
         self.target = target;
     }
 
+    pub fn nudge(&mut self, change: f32) {
+        self.value += change;
+    }
+
+    pub fn shift(&mut self, change: f32) {
+        self.value += change;
+        self.target += change;
+    }
+
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
     pub fn push(&mut self, velocity: f32) {
         self.velocity += velocity;
     }
@@ -50,7 +67,15 @@ impl Spring {
     }
 
     pub fn step(&mut self, elapsed: f32) {
-        let mut remaining = elapsed.min(MAX_FRAME_STEP);
+        self.step_until(elapsed, REST);
+    }
+
+    pub fn step_pixels(&mut self, elapsed: f32) {
+        self.step_until(elapsed, PIXEL_REST);
+    }
+
+    fn step_until(&mut self, elapsed: f32, rest: f32) {
+        let mut remaining = elapsed.min(MAX_FRAME_STEP) * pace();
         while remaining > 0.0 {
             let dt = remaining.min(SUBSTEP);
             let force =
@@ -59,10 +84,45 @@ impl Spring {
             self.value += self.velocity * dt;
             remaining -= dt;
         }
-        if (self.target - self.value).abs() < REST && self.velocity.abs() < REST * 10.0 {
+        if (self.target - self.value).abs() < rest && self.velocity.abs() < rest * 10.0 {
             self.value = self.target;
             self.velocity = 0.0;
         }
+    }
+}
+
+#[derive(Default)]
+pub struct Glider([Spring; 4]);
+
+impl Glider {
+    pub fn frame(&self) -> [f32; 4] {
+        std::array::from_fn(|edge| self.0[edge].value)
+    }
+
+    pub fn jump(&mut self, frame: [f32; 4]) {
+        for (spring, value) in self.0.iter_mut().zip(frame) {
+            spring.jump(value);
+        }
+    }
+
+    pub fn head_to(&mut self, frame: [f32; 4]) {
+        for (spring, value) in self.0.iter_mut().zip(frame) {
+            spring.set_target(value);
+        }
+    }
+
+    pub fn shift(&mut self, down: f32) {
+        self.0[1].shift(down);
+    }
+
+    pub fn step(&mut self, elapsed: f32) {
+        for spring in &mut self.0 {
+            spring.step_pixels(elapsed);
+        }
+    }
+
+    pub fn settled(&self) -> bool {
+        self.0.iter().all(Spring::settled)
     }
 }
 
@@ -91,7 +151,7 @@ impl Ramp {
     }
 
     pub fn step(&mut self, elapsed: f32) {
-        let change = elapsed.min(MAX_FRAME_STEP / 2.0) / self.seconds;
+        let change = elapsed.min(MAX_FRAME_STEP / 2.0) * pace() / self.seconds;
         self.value += (self.target - self.value).clamp(-change, change);
     }
 }
@@ -157,6 +217,22 @@ mod tests {
             assert!(frames < 144);
         }
         assert!(peak < 1.02);
+    }
+
+    #[test]
+    fn frames_glide_and_stop_soon() {
+        let mut glider = Glider::default();
+        glider.jump([0.0, 0.0, 100.0, 50.0]);
+        glider.head_to([400.0, 30.0, 100.0, 60.0]);
+        glider.shift(10.0);
+        assert_eq!(glider.frame(), [0.0, 10.0, 100.0, 50.0]);
+        let mut frames = 0;
+        while !glider.settled() {
+            glider.step(1.0 / 144.0);
+            frames += 1;
+            assert!(frames < 100);
+        }
+        assert_eq!(glider.frame(), [400.0, 40.0, 100.0, 60.0]);
     }
 
     #[test]

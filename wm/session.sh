@@ -13,10 +13,11 @@ crash_window=60
 start_time=10
 run=${XDG_RUNTIME_DIR:-/run/user/$UID}/euphony-session
 log=$store/euphony-shell.log
-names="WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DCONF_PROFILE"
+names="WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DCONF_PROFILE XDG_DESKTOP_PORTAL_DIR"
 plain_path=$PATH
 mkdir -p "$store" "$run" || exit 1
 cd "$HOME" || exit 1
+shopt -s execfail
 
 for _ in {1..20}; do
     pgrep -u "$USER" -x cosmic-session > /dev/null || break
@@ -33,9 +34,20 @@ forget_session() {
 } 2>> "$log"
 
 finish() {
-    rm -f "$run"/{session,wm,version,request,lock}
+    [ ! -s "$run/mode" ] || "$tools/euphony-ui" mode "$(cat "$run/mode")" 2>> "$log"
+    rm -f "$run"/{session,wm,version,request,lock,guests,mode}
     forget_session
 }
+
+share_portals() {
+    local own=$store/portals name
+    unset XDG_DESKTOP_PORTAL_DIR
+    [ -r "$own/euphony.portal" ] || return
+    for name in gtk gnome-keyring; do
+        cp "/usr/share/xdg-desktop-portal/portals/$name.portal" "$own/" || return
+    done
+    export XDG_DESKTOP_PORTAL_DIR=$own
+} 2>> "$log"
 
 choose() {
     if [ -n "$EUPHONY_WM" ]; then
@@ -71,11 +83,12 @@ trap finish EXIT
 trap 'exit 1' TERM HUP INT
 echo $$ > "$run/session"
 export EUPHONY_LOCK_STATE=$run/lock
+share_portals
 crashes=()
 returned=
 while true; do
     choose
-    rm -f "$run"/{wm,request,lock}
+    rm -f "$run"/{wm,request,lock,guests}
     echo "$version" > "$run/version"
     echo "=== $(date '+%F %T') $version" >> "$log"
     forget_session
@@ -105,6 +118,9 @@ while true; do
     fi
     if [ "$request" = restart ]; then
         crashes=()
+        if bash -n "$here/session.sh"; then
+            exec "$here/session.sh" inside
+        fi 2>> "$log"
         continue
     fi
 

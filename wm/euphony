@@ -34,6 +34,39 @@ place_script() {
     install -m 755 "$here/$1" "$store/$1.new" && mv "$store/$1.new" "$store/$1"
 }
 
+place_files() {
+    local folder=$1 file
+    shift
+    mkdir -p "$folder" || return 1
+    for file in "$@"; do
+        install -m 644 "$file" "$folder/${file##*/}.new" &&
+            mv "$folder/${file##*/}.new" "$folder/${file##*/}" || return 1
+    done
+}
+
+place_apps() {
+    local applications=${store%/*}/applications file name
+    local openers=${XDG_CONFIG_HOME:-$HOME/.config}/euphony-mimeapps.list
+    mkdir -p "$store/icons" "$applications" || return 1
+    for file in "$here"/apps/*.svg; do
+        install -m 644 "$file" "$store/icons" || return 1
+    done
+    for file in "$here"/apps/*.desktop; do
+        name=${file##*/}
+        sed "s|@icons@|$store/icons|; s|@tools@|$store/current|" "$file" \
+            > "$applications/$name.new" &&
+            mv "$applications/$name.new" "$applications/$name" || return 1
+    done
+    if [ ! -e "$openers" ]; then
+        install -D -m 644 "$here/apps/euphony-mimeapps.list" "$openers"
+        return
+    fi
+    awk -F= 'NR == FNR { known[$1]; next } NF > 1 && !($1 in known)' \
+        "$openers" "$here/apps/euphony-mimeapps.list" |
+        sed '/^\[Default Applications\]$/r /dev/stdin' "$openers" > "$openers.new" &&
+        mv "$openers.new" "$openers"
+}
+
 process() {
     local pid
     pid=$(cat "$run/$1" 2> /dev/null) || return 1
@@ -63,6 +96,18 @@ desktop_session() {
     return 1
 }
 
+desktop_named() {
+    local name
+    for name in $(desktops); do
+        [ "${name,,}" != "${1,,}" ] || echo "$name"
+    done
+}
+
+desktops() {
+    sed -n 's/^DesktopNames=//p' /usr/share/{wayland-sessions,xsessions}/*.desktop /dev/null |
+        tr ';' '\n' | grep -vi '^euphony$' | sort -u
+}
+
 describe() {
     local text=$1
     [ "$1" != "$(current)" ] || text="$text  current"
@@ -82,6 +127,7 @@ status() {
     else
         echo "No desktop is running."
     fi
+    [ ! -s "$run/guests" ] || echo "Called in: $(paste -sd ' ' "$run/guests")"
     echo "Versions:"
     for version in $(list); do
         echo "  $(describe "$version")"
@@ -93,12 +139,16 @@ status() {
 }
 
 save() {
-    local source=$here/.. wm id count=0 good=0 version running script
+    local source=$here/.. wm id count=0 good=0 version running script tool same=yes
+    local tools=(euphony-ui euphony-core euphony-share)
     running=$(cat "$run/version" 2> /dev/null)
     wm=$source/target/release/euphony-shell
     [ "$source/target/measure/release/euphony-shell" -ot "$wm" ] ||
         wm=$source/target/measure/release/euphony-shell
-    [ -x "$wm" ] && [ -x "$source/target/release/euphony-ui" ] ||
+    for tool in "${tools[@]}"; do
+        [ -x "$source/target/release/$tool" ] || wm=
+    done
+    [ -x "$wm" ] ||
         fail "Build it first, then run wm/euphony save from the source folder."
     for script in session.sh euphony phone.sh; do
         bash -n "$here/$script" || fail "The scripts are damaged, nothing was saved."
@@ -107,8 +157,14 @@ save() {
     for script in session.sh euphony phone.sh; do
         place_script "$script" || fail "The scripts could not be saved."
     done
-    if cmp -s "$wm" "$store/current/euphony-shell" &&
-        cmp -s "$source/target/release/euphony-ui" "$store/current/euphony-ui"; then
+    place_apps || fail "The applications could not be added to Orbit."
+    place_files "$store/portals" "$here"/portal/* || fail "Screen sharing could not be added."
+    place_files "$store" "$source/core/shell/core.zsh" || fail "The shell file could not be saved."
+    cmp -s "$wm" "$store/current/euphony-shell" || same=
+    for tool in "${tools[@]}"; do
+        cmp -s "$source/target/release/$tool" "$store/current/$tool" || same=
+    done
+    if [ "$same" ]; then
         echo "This build is already saved as $(current)."
         return
     fi
@@ -116,7 +172,7 @@ save() {
     rm -rf "$store/arriving"
     mkdir "$store/arriving" &&
         cp "$wm" "$store/arriving/euphony-shell" &&
-        cp "$source/target/release/euphony-ui" "$store/arriving/euphony-ui" &&
+        cp "${tools[@]/#/$source/target/release/}" "$store/arriving/" &&
         sync "$store/arriving"/* &&
         mv -T "$store/arriving" "$versions/$id" &&
         point_to "$id" || fail "The build could not be saved."
@@ -189,16 +245,40 @@ login() {
     echo "The login screen returns."
 }
 
-updates() {
-    local ui=$store/current/euphony-ui
+call() {
+    local name
+    process session session.sh > /dev/null || fail "Euphony is not running."
+    name=$(desktop_named "$1")
+    [ -n "$name" ] || fail "Name a desktop to call in: $(desktops | paste -sd ' ')"
+    grep -qsx "$name" "$run/guests" || echo "$name" >> "$run/guests"
+    echo "The applications of $name are in Orbit until euphony dismiss, or until Euphony restarts."
+}
+
+dismiss() {
+    rm -f "$run/guests"
+    echo "Orbit only shows the applications of Euphony. Windows that are open stay open."
+}
+
+find_ui() {
+    ui=$store/current/euphony-ui
     [ -x "$ui" ] || ui=$here/../target/release/euphony-ui
     [ -x "$ui" ] || fail "Euphony is not built yet."
+}
+
+updates() {
+    find_ui
     exec "$ui" updates
 }
 
+unlock() {
+    find_ui
+    XDG_RUNTIME_DIR=${run%/*} "$ui" unlock || fail "Euphony did not unlock."
+    echo "The lock screen is open. Every window is still there."
+}
+
 case $1 in
-    updates | status | save | restart | back | login) "$1" ;;
-    use) use "$2" ;;
+    updates | unlock | status | save | restart | back | login | dismiss) "$1" ;;
+    use | call) "$1" "$2" ;;
     fall-back) fall_back "$2" ;;
-    *) fail "Usage: euphony status | updates | restart | back | login | use VERSION | save" ;;
+    *) fail "Usage: euphony status | updates | unlock | restart | back | login | use VERSION | call DESKTOP | dismiss | save" ;;
 esac

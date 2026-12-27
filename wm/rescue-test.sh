@@ -2,10 +2,12 @@
 here=$(dirname "$(realpath "$0")")
 place=$(mktemp -d)
 trap 'rm -rf "$place"' EXIT
-mkdir -p "$place"/{fake,run,home,source/wm,source/target/release}
-cp "$here"/{session.sh,euphony,phone.sh,freeze-test.sh} "$place/source/wm/"
+mkdir -p "$place"/{fake,run,home,source/wm,source/core,source/target/release}
+cp -r "$here"/{session.sh,euphony,phone.sh,freeze-test.sh,apps,portal} "$place/source/wm/"
+cp -r "$here/../core/shell" "$place/source/core/"
 unset EUPHONY_WM
 export HOME=$place/home XDG_DATA_HOME=$place/home/share XDG_RUNTIME_DIR=$place/run
+export XDG_CONFIG_HOME=$place/home/config
 export PATH=$place/fake:$PATH CALLS=$place/calls
 store=$XDG_DATA_HOME/euphony
 session=$place/source/wm/session.sh
@@ -30,7 +32,9 @@ check() {
 
 build() {
     printf '#!/bin/bash\necho started >> "$CALLS.%s"\n%s\n' "$1" "$2" > "$place/source/target/release/euphony-shell"
-    echo "$1" > "$place/source/target/release/euphony-ui"
+    printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n' "$1" > "$place/source/target/release/euphony-ui"
+    cp "$place"/source/target/release/euphony-{ui,core}
+    cp "$place"/source/target/release/euphony-{ui,share}
     chmod +x "$place"/source/target/release/*
     "$euphony" save > /dev/null || exit 1
     basename "$(readlink "$store/current")"
@@ -49,35 +53,76 @@ until_true() {
     return 1
 }
 
-stay='echo open > "$EUPHONY_LOCK_STATE"; (read -rt 2 <> <(:); [ "$(cut -d" " -f3 "/proc/$$/stat")" = T ] || : > "$EUPHONY_HEALTH_MARK") & read -rt 40 <> <(:)'
+stay='echo "portals $XDG_DESKTOP_PORTAL_DIR" >> "$CALLS"; echo open > "$EUPHONY_LOCK_STATE"; (read -rt 2 <> <(:); [ "$(cut -d" " -f3 "/proc/$$/stat")" = T ] || : > "$EUPHONY_HEALTH_MARK") & read -rt 40 <> <(:)'
 locked='echo locked > "$EUPHONY_LOCK_STATE"; sleep 0.2; exit 134'
 
 good=$(build good "$stay")
 check "a build is saved and chosen" '[ -x "$store/versions/$good/euphony-shell" ]'
+entry=$XDG_DATA_HOME/applications/euphony-symmetry.desktop
+check "its applications appear in Orbit" 'grep -q "^Exec=euphony-ui symmetry$" "$entry" && [ -f "$(sed -n s/^Icon=//p "$entry")" ]'
+openers=$XDG_CONFIG_HOME/euphony-mimeapps.list
+opener=$(sed -n "s/^Exec=\(.*\) index %f$/\1/p" "$XDG_DATA_HOME/applications/euphony-index.desktop")
+check "Index is found without the search path" '[ "$opener" = "$store/current/euphony-ui" ] && [ -x "$opener" ]'
+terminal=$(sed -n "s/^Exec=//p" "$XDG_DATA_HOME/applications/euphony-core.desktop")
+check "Core is saved with it" '[ "$terminal" = "$store/current/euphony-core" ] && [ -x "$terminal" ]'
+check "sharing and the shell file are saved with it" '[ -x "$store/current/euphony-share" ] && [ -r "$store/portals/euphony.portal" ] && [ -r "$store/core.zsh" ]'
+check "folders open in Index, but only in Euphony" 'grep -q "^inode/directory=euphony-index.desktop$" "$openers" && [ ! -e "$XDG_CONFIG_HOME/mimeapps.list" ]'
+wanted=$(wc -l < "$openers")
+printf '[Default Applications]\ninode/directory=mine.desktop\n' > "$openers"
+check "another choice is kept" '"$euphony" save > /dev/null && [ "$(grep "^inode/directory=" "$openers")" = "inode/directory=mine.desktop" ]'
+check "and what was missing is added once" '"$euphony" save > /dev/null && [ "$(wc -l < "$openers")" = "$wanted" ] && [ -z "$(cut -d= -f1 "$openers" | sort | uniq -d)" ]'
 check "saving the same build again changes nothing" '"$euphony" save | grep -q "already saved"'
 
 "$session" inside &
 job=$!
 check "a version that keeps running becomes healthy" 'until_true "[ -e $store/versions/$good/healthy ]"'
+check "the session knows who shares its screens" 'grep -qx "portals $store/portals" "$CALLS" && [ -r "$store/portals/gtk.portal" ]'
 check "status names it" '"$euphony" status | grep -q "running: $good"'
+guests=$place/run/euphony-session/guests
+check "unknown desktops cannot be called in" '! "$euphony" call nothing 2> /dev/null && ! "$euphony" call 2> /dev/null && [ ! -e "$guests" ]'
+if [ -e /usr/share/wayland-sessions/cosmic.desktop ]; then
+    "$euphony" call cosmic > /dev/null
+    "$euphony" call COSMIC > /dev/null
+    check "another desktop is called in once" '[ "$(cat "$guests")" = COSMIC ]'
+    check "status tells who is called in" '"$euphony" status | grep -q "Called in: COSMIC"'
+    "$euphony" dismiss > /dev/null
+    check "and leaves when it is told to" '[ ! -e "$guests" ]'
+fi
+echo COSMIC > "$guests"
+found=$place/run/euphony-session/mode
+printf power-saver > "$found"
 kill -SEGV "$(cat "$place/run/euphony-session/wm")"
 check "a single crash starts the same version again" 'until_true "[ \$(starts good) = 2 ]"'
 sleep 0.5
 "$euphony" restart > /dev/null
 check "restart starts it again" 'until_true "[ \$(starts good) = 3 ]"'
+check "and the session script stays the same process" 'kill -0 "$job" && [ "$(cat "$place/run/euphony-session/session")" = "$job" ]'
+check "a new start leaves the guests behind" '[ ! -e "$guests" ]'
+check "but it remembers the power mode from before" '[ -s "$found" ] && ! grep -q "mode power-saver" "$CALLS"'
+sleep 0.5
+
+sed -i '2i echo "fresh script" >> "$CALLS"' "$store/session.sh"
+"$euphony" restart > /dev/null
+check "restart takes the newest session script" 'until_true "grep -q \"fresh script\" $CALLS" && until_true "[ \$(starts good) = 4 ]"'
+sleep 0.5
+echo 'if then' >> "$store/session.sh"
+"$euphony" restart > /dev/null
+check "a damaged one is left alone" 'until_true "[ \$(starts good) = 5 ]" && [ "$(grep -c "fresh script" "$CALLS")" = 1 ]'
 sleep 0.5
 
 bad=$(build bad 'exit 134')
 "$euphony" restart > /dev/null
-check "three crashes bring the healthy version back" 'until_true "[ \$(starts good) = 4 ]"'
+check "three crashes bring the healthy version back" 'until_true "[ \$(starts good) = 6 ]"'
 check "the bad version was tried three times" '[ "$(starts bad)" = 3 ]'
 check "it is marked as broken" '[ -e "$store/versions/$bad/broken" ]'
 check "the user is told about it" 'until_true "grep -q \"older version\" $CALLS"'
 sleep 0.5
 "$euphony" login > /dev/null
 check "login ends the session" 'until_true "! kill -0 $job 2> /dev/null"'
+check "the power mode from before returns" 'grep -q "^good mode power-saver$" "$CALLS" && [ ! -e "$found" ]'
 check "login does not count as a crash" '[ "$(grep -c "$good crashed" "$store/history")" = 1 ]'
 check "status works without a session" '"$euphony" status | grep -q "No desktop"'
+check "nobody is called in without a session" '! "$euphony" call cosmic 2> /dev/null'
 check "restart refuses without a session" '! "$euphony" restart 2> /dev/null'
 
 shut=$(build shut "$locked")
@@ -98,6 +143,8 @@ check "leaving on purpose ends the session" '[ "$(starts left)" = 1 ]'
 check "back chooses the last healthy version" '[ "$(basename "$(readlink "$store/current")")" = "$good" ]'
 "$euphony" use "$left" > /dev/null
 check "use chooses any version" '[ "$(basename "$(readlink "$store/current")")" = "$left" ]'
+"$euphony" unlock > /dev/null
+check "unlock asks the saved components" 'tail -n 1 "$CALLS" | grep -q " unlock$"'
 check "unknown versions are refused" '! "$euphony" use ../.. 2> /dev/null && ! "$euphony" use nothing 2> /dev/null'
 
 last=$(build last 'exit 1')

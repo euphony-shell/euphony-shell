@@ -1,11 +1,12 @@
 use std::{
     env,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
     path::Path,
+    time::Duration,
 };
 
 use crate::level::Key;
@@ -34,13 +35,27 @@ pub struct Status {
     pub title: String,
 }
 
+const SOCKETS: &str = "euphony-";
+const PATIENCE: Duration = Duration::from_secs(2);
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum News {
     Status(Status),
     Bump(String),
     Theme,
+    Style,
+    Settings,
+    Shortcuts,
+    Learned(String),
+    Turn(String),
     Key(Key),
     Saved(String),
+    Filming(Option<(String, Duration)>),
+    Filmed(String),
+    Unfilmed(String),
+    Copying(Option<(u32, String)>),
+    Power,
+    Noted(String),
 }
 
 pub struct Remote {
@@ -53,10 +68,33 @@ impl News {
         let mut fields = line.split('\t');
         match fields.next()? {
             "screen" => {}
+            "power" => return Some(Self::Power),
+            "noted" => return Some(Self::Noted(fields.next()?.into())),
+            "copying" => {
+                let Some(percent) = fields.next() else {
+                    return Some(Self::Copying(None));
+                };
+                let percent = percent.parse().ok()?;
+                return Some(Self::Copying(Some((percent, fields.next()?.into()))));
+            }
             "theme" => return Some(Self::Theme),
+            "style" => return Some(Self::Style),
+            "settings" => return Some(Self::Settings),
+            "shortcuts" => return Some(Self::Shortcuts),
+            "learned" => return Some(Self::Learned(fields.next()?.into())),
+            "turn" => return Some(Self::Turn(fields.next()?.into())),
             "saved" => return Some(Self::Saved(fields.next()?.into())),
             "key" => return Key::parse(fields.next()?).map(Self::Key),
             "bump" => return Some(Self::Bump(fields.next()?.into())),
+            "filmed" => return Some(Self::Filmed(fields.next()?.into())),
+            "unfilmed" => return Some(Self::Unfilmed(fields.next()?.into())),
+            "filming" => {
+                let Some(screen) = fields.next() else {
+                    return Some(Self::Filming(None));
+                };
+                let since = Duration::from_secs(fields.next()?.parse().ok()?);
+                return Some(Self::Filming(Some((screen.into(), since))));
+            }
             _ => return None,
         }
         Some(Self::Status(Status {
@@ -84,15 +122,43 @@ impl Remote {
         let missing = |name| io::Error::other(format!("{name} is not set"));
         let folder = env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| missing("XDG_RUNTIME_DIR"))?;
         let display = env::var("WAYLAND_DISPLAY").map_err(|_| missing("WAYLAND_DISPLAY"))?;
-        let path = Path::new(&folder).join(format!("euphony-{display}"));
+        let path = Path::new(&folder).join(format!("{SOCKETS}{display}"));
         Ok(Self {
             stream: UnixStream::connect(path)?,
             unread: Vec::new(),
         })
     }
 
+    pub fn unlock() -> io::Result<()> {
+        let missing = || io::Error::other("XDG_RUNTIME_DIR is not set");
+        let folder = env::var_os("XDG_RUNTIME_DIR").ok_or_else(missing)?;
+        for entry in std::fs::read_dir(folder)?.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(SOCKETS) {
+                continue;
+            }
+            let Ok(stream) = UnixStream::connect(entry.path()) else {
+                continue;
+            };
+            stream.set_read_timeout(Some(PATIENCE))?;
+            let mut remote = Self {
+                stream,
+                unread: Vec::new(),
+            };
+            remote.ask("unlock")?;
+            if remote.answers()?.next().as_deref() == Some("unlocked") {
+                return Ok(());
+            }
+        }
+        Err(io::Error::other("no Euphony answered"))
+    }
+
     pub fn ask(&mut self, request: &str) -> io::Result<()> {
         self.stream.write_all(format!("{request}\n").as_bytes())
+    }
+
+    pub fn answers(&self) -> io::Result<impl Iterator<Item = String> + use<>> {
+        let lines = BufReader::new(self.stream.try_clone()?).lines();
+        Ok(lines.map_while(Result::ok))
     }
 
     pub fn watch(mut self) -> io::Result<Self> {
@@ -149,6 +215,21 @@ mod tests {
             None
         );
         assert_eq!(News::parse("theme"), Some(News::Theme));
+        assert_eq!(News::parse("style"), Some(News::Style));
+        assert_eq!(News::parse("copying"), Some(News::Copying(None)));
+        assert_eq!(
+            News::parse("copying\t42\tBig file.iso"),
+            Some(News::Copying(Some((42, "Big file.iso".into()))))
+        );
+        assert_eq!(News::parse("copying\tmany\tx"), None);
+        assert_eq!(News::parse("filming"), Some(News::Filming(None)));
+        let film = Some(("eDP-1".into(), Duration::from_secs(75)));
+        assert_eq!(News::parse("filming\teDP-1\t75"), Some(News::Filming(film)));
+        assert_eq!(News::parse("settings"), Some(News::Settings));
+        let learned = Some(News::Learned("Super+T".into()));
+        assert_eq!(News::parse("learned\tSuper+T"), learned);
+        assert_eq!(News::parse("turn\ta"), Some(News::Turn("a".into())));
+        assert_eq!(News::parse("noted\tCore"), Some(News::Noted("Core".into())));
         assert_eq!(News::parse("nonsense"), None);
     }
 }

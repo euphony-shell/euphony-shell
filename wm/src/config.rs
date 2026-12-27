@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-pub const TERMINAL: &str = "foot";
+pub const TERMINAL: &str = "euphony-core || foot";
+pub const SPARE_TERMINAL: &str = "foot";
 pub const BROWSER: &str = concat!(
     "(xdg-settings get default-web-browser | ",
     "grep -qiFf \"${XDG_CONFIG_HOME:-$HOME/.config}/euphony/own-buttons\" ",
@@ -9,20 +10,23 @@ pub const BROWSER: &str = concat!(
 pub const COMPONENTS: &str = "euphony-ui";
 pub const LAUNCHER: &str = "euphony-ui orbit";
 pub const CAMERA: &str = "euphony-ui momento";
+pub const FILM_CAMERA: &str = "euphony-ui momento film";
+pub const FOLLOW_MODE: &str = "euphony-ui mode";
+pub const SLEEP: &str = "euphony-ui sleep";
 pub const LAUNCHER_PATIENCE: Duration = Duration::from_secs(2);
-pub const TRUSTED_PROGRAM: &str = "euphony-ui";
+pub const TRUSTED_PROGRAMS: [&str; 2] = ["euphony-ui", "euphony-share"];
+pub const SHORTCUTS: &str = "euphony-ui symmetry shortcuts";
+pub const START_APP: &str = "euphony-ui start \"$0\" &";
+pub const START_COMMAND: &str = "sh -c \"$0\" &";
 pub const LOCK_INPUT: &str = "inputlockctl lock";
 pub const SCREENS_LEFT_TO_RIGHT: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 
-pub const KEY_REPEAT_DELAY: i32 = 600;
-pub const KEY_REPEAT_RATE: i32 = 25;
 pub const LEVEL_REPEAT_RATE: u32 = 12;
 pub const KEY_OPTIONS: &str = "lv3:ralt_switch,compose:rctrl";
 pub const PLAY: &str = "playerctl play-pause";
 pub const PLAY_NEXT: &str = "playerctl next";
 pub const PLAY_PREVIOUS: &str = "playerctl previous";
 pub const PICTURE_KIND: &str = "image/png";
-pub const POINTER_SPEED: f64 = -0.103;
 pub const WHEEL_STEP: f64 = 15.0;
 
 pub const RETRY_FIRST: Duration = Duration::from_millis(50);
@@ -30,6 +34,7 @@ pub const RETRY_LIMIT: u32 = 6;
 pub const RESET_AFTER: u32 = 2;
 pub const STUCK_AFTER: Duration = Duration::from_secs(1);
 pub const SLOW_FRAME: Duration = Duration::from_millis(20);
+pub const UNSEEN_AT_ONCE: usize = 4;
 pub const SHARED_WIDTH_STEP: u32 = 128;
 
 pub const MOTION_SPEED: f64 = 22.0;
@@ -83,13 +88,21 @@ pub const CRASH_MEMORY: Duration = Duration::from_secs(60);
 pub const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
 pub const PANEL_PATIENCE: Duration = Duration::from_secs(1);
 
+pub const APPLICATION_RANK: i32 = 0;
+pub const ANCHOR_EVERY: Duration = Duration::from_secs(30);
+
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(5 * 60);
 pub const HEALTH_MARK: &str = "EUPHONY_HEALTH_MARK";
 
-pub const LOCK_AFTER: Duration = Duration::from_secs(10 * 60);
+pub const NIGHT_FALL: Duration = Duration::from_millis(1500);
+pub const NIGHT_LIFT: Duration = Duration::from_millis(400);
+pub const NIGHT_STEP: Duration = Duration::from_millis(34);
+pub const WALLPAPER_SECONDS: f32 = 0.6;
 pub const LOCK_STATE: &str = "EUPHONY_LOCK_STATE";
 pub const LOCKER: &str = "swaylock";
+pub const OWN_LOCK_CRASHES: usize = 2;
 pub const LOCK_PATIENCE: Duration = Duration::from_secs(1);
 pub const LOCK_FONT: &str = "Inter";
 pub const SHARE_SESSION: &str = "systemctl --user import-environment \
-    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DCONF_PROFILE";
+    WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DCONF_PROFILE \
+    XDG_DESKTOP_PORTAL_DIR";

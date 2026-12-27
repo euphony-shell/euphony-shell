@@ -1,3 +1,4 @@
+#[macro_export]
 macro_rules! wayland_handlers {
     ($app:ty, [$($state:ty),*]) => {
         impl smithay_client_toolkit::compositor::CompositorHandler for $app {
@@ -99,5 +100,3 @@ macro_rules! wayland_handlers {
         smithay_client_toolkit::delegate_dispatch2!($app);
     };
 }
-
-pub(crate) use wayland_handlers;

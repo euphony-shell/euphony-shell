@@ -30,4 +30,4 @@ features = [
 ]
 
 [dev-dependencies]
-zbus = { version = "6.8.0", default-features = false, features = ["default-rt", "service"] }
+zbus = { version = "6.8.0", default-features = false, features = ["default-rt", "service", "object-manager"] }

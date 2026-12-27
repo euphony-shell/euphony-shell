@@ -15,7 +15,7 @@ use smithay::{
 };
 
 use crate::{
-    config::{CAMERA, LAUNCHER, LAUNCHER_PATIENCE},
+    config::{CAMERA, FILM_CAMERA, LAUNCHER, LAUNCHER_PATIENCE},
     state::Euphony,
 };
 
@@ -164,8 +164,20 @@ impl Euphony {
     }
 
     pub fn open_camera(&mut self) {
+        self.open_on_screen(CAMERA);
+    }
+
+    pub fn toggle_film(&mut self) {
+        if self.film.is_some() {
+            self.cut_film();
+        } else {
+            self.open_on_screen(FILM_CAMERA);
+        }
+    }
+
+    fn open_on_screen(&mut self, program: &str) {
         if let Some(output) = self.active_output() {
-            self.open_panel(&format!("{CAMERA} {}", output.name()));
+            self.open_panel(&format!("{program} {}", output.name()));
         }
     }
 

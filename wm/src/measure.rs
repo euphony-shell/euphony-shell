@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::HashMap, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    fs::read_to_string,
+    time::{Duration, Instant},
+};
 
 use euphony_ui::clock::stamp;
 use smithay::{
@@ -12,9 +17,11 @@ use crate::state::Euphony;
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(100);
 const REST: Duration = Duration::from_secs(2);
+const WEIGH_EVERY: Duration = Duration::from_secs(300);
 
 thread_local! {
     static METERS: RefCell<HashMap<String, Meter>> = RefCell::default();
+    static WEIGHED: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -109,6 +116,48 @@ pub fn shown(state: &Euphony, output: &Output, event: Option<DrmEventMetadata>) 
     }
 }
 
+pub fn weigh() {
+    if WEIGHED
+        .get()
+        .is_some_and(|last| last.elapsed() < WEIGH_EVERY)
+    {
+        return;
+    }
+    WEIGHED.set(Some(Instant::now()));
+    let read = |file: &str| read_to_string(format!("/proc/self/{file}")).unwrap_or_default();
+    let (sums, maps) = (read("smaps_rollup"), read("maps"));
+    eprintln!(
+        "{} memory {} MB, held {} MB, swapped {} MB, NVIDIA driver {} MB",
+        stamp().unwrap_or_default(),
+        sum_of(&sums, "Pss:"),
+        sum_of(&sums, "Locked:"),
+        sum_of(&sums, "SwapPss:"),
+        held_by(&maps, "/dev/nvidiactl")
+    );
+}
+
+fn sum_of(sums: &str, name: &str) -> u64 {
+    sums.lines()
+        .find_map(|line| {
+            line.strip_prefix(name)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .map_or(0, |held: u64| held / 1024)
+}
+
+fn held_by(maps: &str, file: &str) -> u64 {
+    let ours = maps.lines().filter(|line| line.ends_with(file));
+    let sizes = ours.filter_map(|line| {
+        let (from, to) = line.split_whitespace().next()?.split_once('-')?;
+        let at = |text| u64::from_str_radix(text, 16).ok();
+        at(to)?.checked_sub(at(from)?)
+    });
+    sizes.sum::<u64>() / 1024 / 1024
+}
+
 fn apps(state: &Euphony, output: &Output) -> Vec<String> {
     state
         .space
@@ -120,6 +169,18 @@ fn apps(state: &Euphony, output: &Output) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighs_what_the_system_reports() {
+        let sums = "00400000-7ffd [rollup]\nRss: 9000 kB\nPss:   122880 kB\nPss_Dirty: 7 kB\nSwapPss:  46080 kB\n";
+        assert_eq!(sum_of(sums, "Pss:"), 120);
+        assert_eq!(sum_of(sums, "SwapPss:"), 45);
+        assert_eq!(sum_of(sums, "Locked:"), 0);
+        let maps = "70000000-70400000 rw-s 00000000 00:06 700 /dev/nvidiactl\n\
+                    80000000-80200000 rw-s 00000000 00:06 700 /dev/nvidiactl\n\
+                    90000000-90900000 rw-p 00000000 00:00 0 [heap]\n";
+        assert_eq!(held_by(maps, "/dev/nvidiactl"), 6);
+    }
 
     #[test]
     fn counts_pauses_apart_from_late_frames() {

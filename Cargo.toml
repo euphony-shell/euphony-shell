@@ -1,6 +1,6 @@
 [workspace]
-members = ["wm"]
-default-members = [".", "wm"]
+members = ["core", "share", "wm"]
+default-members = [".", "core", "share", "wm"]
 
 [package]
 name = "euphony-ui"
@@ -8,6 +8,9 @@ default-run = "euphony-ui"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
+
+[features]
+desk = []
 
 [dependencies]
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }

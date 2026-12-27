@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{ops::RangeInclusive, time::Duration};
 
 pub const SURFACE_HEIGHT: u32 = 370;
 
@@ -46,13 +46,102 @@ pub const USER_FONTS: [&str; 2] = [
 ];
 pub const FALLBACK_FONT: &str = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf";
 
+pub type SpareFont = (&'static str, &'static [(char, char)]);
+
+pub const MONO_FONTS: [&[&str]; 2] = [
+    &[
+        ".local/share/fonts/JetBrainsMonoNerdFontMono-Regular.ttf",
+        ".local/share/fonts/JetBrainsMonoNerdFontMono-Bold.ttf",
+        ".local/share/fonts/JetBrainsMonoNerdFontMono-Italic.ttf",
+        ".local/share/fonts/JetBrainsMonoNerdFontMono-BoldItalic.ttf",
+    ],
+    &[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+    ],
+];
+pub const SPARE_FONTS: [SpareFont; 11] = [
+    (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        &[
+            ('\u{1100}', '\u{11ff}'),
+            ('\u{2e80}', '\u{9fff}'),
+            ('\u{ac00}', '\u{d7ff}'),
+            ('\u{f900}', '\u{faff}'),
+            ('\u{ff00}', '\u{ffef}'),
+            ('\u{20000}', '\u{3ffff}'),
+        ],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        &[('\u{2600}', '\u{27bf}'), ('\u{1f000}', '\u{1faff}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        &[('\u{2190}', '\u{2bff}'), ('\u{1f000}', '\u{1fbff}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+        &[('\u{2100}', '\u{2bff}'), ('\u{1f100}', '\u{1f1ff}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf",
+        &[('\u{2100}', '\u{2bff}'), ('\u{1d400}', '\u{1d7ff}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        &[('\u{600}', '\u{8ff}'), ('\u{fb50}', '\u{feff}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        &[('\u{590}', '\u{5ff}'), ('\u{fb1d}', '\u{fb4f}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        &[('\u{e00}', '\u{e7f}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        &[('\u{900}', '\u{97f}')],
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansJavanese-Regular.ttf",
+        &[('\u{a980}', '\u{a9df}')],
+    ),
+    (
+        FALLBACK_FONT,
+        &[('\u{80}', '\u{2fff}'), ('\u{a640}', '\u{ab6f}')],
+    ),
+];
+
 pub const FAVORITES_FILE: &str = "euphony/favorites";
 pub const THEME_FILE: &str = "euphony/theme";
+pub const WALL_TILE: (u32, u32) = (320, 192);
+pub const STYLE_FILE: &str = "euphony/style";
+pub const NOTCH_EDGE: f32 = 28.0;
+pub const PACES: RangeInclusive<u8> = 50..=200;
+pub const USUAL_PACE: u8 = 100;
+pub const WALLPAPER_FILE: &str = "euphony/wallpaper";
+pub const WALLS_KEPT: &str = "wallpapers";
+pub const WALLPAPER_LEAST: (u32, u32) = (1920, 1080);
+pub const WALLPAPER_LARGEST: (u32, u32) = (3840, 2160);
+pub const LOOKS_FOLDER: &str = "euphony/themes";
+pub const OPACITIES: RangeInclusive<u8> = 30..=100;
+pub const CORNERS: RangeInclusive<u8> = 0..=24;
+pub const LEAST_CONTRAST: f32 = 2.0;
 pub const OWN_BUTTONS_FILE: &str = "euphony/own-buttons";
+pub const SETTINGS_FILE: &str = "euphony/settings";
+pub const SHORTCUTS_FILE: &str = "euphony/shortcuts";
+pub const SHARER: &str = "euphony-share";
+pub const HOLD_PROGRAM: &str = "inputlockctl";
+pub const SHORTCUTS_EACH: usize = 2;
+pub const OWN_SHORTCUTS: usize = 40;
 pub const DEFAULT_FAVORITES: [&str; 12] = [
     "firefox",
     "com.system76.CosmicTerm",
-    "com.system76.CosmicFiles",
+    "euphony-index",
     "com.microsoft.VSCode",
     "godot",
     "Aseprite",
@@ -62,6 +151,13 @@ pub const DEFAULT_FAVORITES: [&str; 12] = [
     "org.telegram.desktop",
     "steam",
     "com.obsproject.Studio",
+];
+
+pub const GUESTS_FILE: &str = "euphony-session/guests";
+pub const FOUND_MODE_FILE: &str = "euphony-session/mode";
+pub const REPLACED: [(&str, &str); 2] = [
+    ("COSMIC", "com.system76.CosmicFiles"),
+    ("COSMIC", "com.system76.CosmicScreenshot"),
 ];
 
 pub const PLANETS: [Rgba; 6] = [
@@ -110,11 +206,20 @@ pub const IDLE_RADIUS: f32 = 28.0;
 pub const STARS: u32 = 90;
 pub const TRACK_GAP: f32 = 17.0;
 pub const TRACK_OPACITY: f32 = 0.16;
+pub const ICON_SETS: [&str; 2] = [
+    "icons/WhiteSur/apps/scalable",
+    "icons/MacTahoe/apps/scalable",
+];
+pub const OWN_ICONS: &str = "euphony-";
+pub const ICON_CONTRAST: f32 = 3.0;
+pub const NO_ICON: &str = "application-default-icon";
 pub const ICON_PIXELS: u32 = 96;
 pub const ICON_SHARE: f32 = 0.96;
 pub const ICON_FADE: f32 = 0.25;
 pub const IDLE_STRENGTH: f32 = 0.82;
 pub const RESULT_ICON: f32 = 22.0;
+pub const RESULT_CHOSEN: f32 = 0.13;
+pub const VEIL_STRENGTH: f32 = 0.9;
 
 pub const SEARCH_WIDTH: f32 = 340.0;
 pub const SEARCH_HEIGHT: f32 = 46.0;
@@ -141,6 +246,8 @@ pub const BUTTON_GAP: f32 = 24.0;
 pub const BUTTON_SHADES: [f32; 3] = [0.62, 0.34, 0.0];
 pub const BUTTON_ASLEEP: f32 = 0.7;
 
+pub const GATES: [(f32, f32, f32); 2] = [(32.0, 16.0, 98.0), (138.0, 16.0, 84.0)];
+pub const GATE_HEIGHT: f32 = 26.0;
 pub const KNOB_TOP: f32 = 214.0;
 pub const KNOB_WIDTH: f32 = 238.0;
 pub const KNOB_HEIGHT: f32 = 34.0;
@@ -178,6 +285,18 @@ pub const SAVED_NOTE: u32 = u32::MAX;
 pub const SHADE: f32 = 0.45;
 pub const FRAME_LINE: f32 = 2.0;
 pub const SMALLEST_CUT: f32 = 6.0;
+pub const SMALLEST_FILM: (u32, u32) = (160, 64);
+pub const FILM_COLOR: Rgba = [255, 84, 84, 255];
+pub const FILM_SPREAD: f32 = 78.0;
+pub const WIDEST_SCREEN: u32 = 16384;
+pub const FILM_RATE: u32 = 60;
+pub const FILM_QUALITY: &str = "23";
+pub const FILM_KEY_SECONDS: u32 = 4;
+pub const FILM_SOUND_RATE: &str = "160k";
+pub const FILM_CHUNK: usize = 256 * 1024;
+pub const FILM_ROOM: u64 = 1 << 30;
+pub const FILM_PULSE: Duration = Duration::from_secs(1);
+pub const FILM_PATIENCE: Duration = Duration::from_secs(5);
 
 pub const NVIDIA_DRIVER: &str = "/proc/driver/nvidia/version";
 pub const NVIDIA_OFFLOAD: [(&str, &str); 3] = [
@@ -191,3 +310,96 @@ pub const CARET_WIDTH: f32 = 2.0;
 pub const CARET_FADE: f32 = 0.16;
 pub const CARET_TURN: Duration = Duration::from_millis(560);
 pub const CARET_BLINKS: u32 = 10;
+
+pub const IDLE_MINUTES: RangeInclusive<u32> = 1..=240;
+pub const POINTER_SPEEDS: RangeInclusive<f64> = -1.0..=1.0;
+pub const WHEEL_SPEEDS: RangeInclusive<f64> = 0.25..=4.0;
+pub const REPEAT_DELAYS: RangeInclusive<u32> = 150..=1500;
+pub const REPEAT_RATES: RangeInclusive<u32> = 5..=60;
+pub const FARTHEST_SCREEN: i32 = 60_000;
+
+pub const FRONT_DARK: [f32; 2] = [0.018, 0.045];
+pub const FRONT_LIGHT: [f32; 2] = [0.45, 0.8];
+
+pub const INK_STRIPE: f32 = 0.028;
+pub const INK_REST: f32 = 0.05;
+pub const INK_HEAT: f32 = 0.06;
+pub const INK_LINE: f32 = 0.09;
+pub const INK_CHOSEN: f32 = 0.13;
+
+pub const INDEX_FILE: &str = "euphony/index";
+pub const SLOW: Duration = Duration::from_millis(600);
+pub const SETTLE: Duration = Duration::from_millis(120);
+pub const COPY_PIECE: u64 = 8 << 20;
+pub const COPY_FLUSH: u64 = 64 << 20;
+pub const COPY_QUIET: Duration = Duration::from_millis(300);
+pub const COPY_NEWS: Duration = Duration::from_millis(50);
+pub const THUMB_BIG: f32 = 72.0;
+pub const THUMB_SMALL: f32 = 22.0;
+pub const TWICE_WITHIN: u32 = 400;
+pub const TWICE_REACH: f32 = 6.0;
+pub const SYMBOL_SIDE: f32 = 112.0;
+pub const LOOK: (f32, f32) = (228.0, 148.0);
+pub const LOOK_SIDE: u32 = 512;
+pub const PEEK_SIDE: u32 = 1000;
+pub const PEEK_BYTES: u64 = 16 << 10;
+pub const PEEK_LINES: usize = 40;
+pub const ART_PIXELS: u32 = 144;
+pub const PLAYER_PATIENCE: Duration = Duration::from_secs(2);
+pub const TILE_SIZE: (f32, f32) = (360.0, 146.0);
+pub const PAGE_SLIDE: f32 = 56.0;
+pub const PAGE_PAUSE: u32 = 220;
+pub const PAGE_REACH: f64 = 32.0;
+pub const TIMER_SPREAD: f32 = 78.0;
+pub const MUSIC_SPREAD: f32 = 92.0;
+pub const POD_RADIUS: f32 = 13.0;
+pub const POD_GAP: f32 = 13.0;
+pub const PAUSED_SECONDS: Duration = Duration::from_secs(30);
+pub const TIMER_MINUTES: [u32; 6] = [5, 10, 15, 25, 45, 60];
+pub const TIMER_LONGEST: u32 = 180;
+pub const TIMER_USUAL: u32 = 25;
+pub const TIMER_FILE: &str = "euphony-timer";
+pub const TIMER_NOTE: u32 = u32::MAX - 1;
+pub const TIMER_SOUND: &str = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga";
+pub const BATTERY_LOW: [u32; 3] = [20, 10, 5];
+pub const PROGRESS_PATIENCE: Duration = Duration::from_secs(1);
+pub const PROGRESS_PULSE: Duration = Duration::from_secs(2);
+pub const PROGRESS_SILENCE: Duration = Duration::from_secs(8);
+pub const PROGRESS_SPREAD: f32 = 62.0;
+pub const SENSE_PATIENCE: Duration = Duration::from_millis(700);
+pub const MICROPHONE_COLOR: Rgba = [232, 168, 72, 255];
+pub const CAMERA_COLOR: Rgba = [104, 196, 128, 255];
+pub const DEVICE_NOTE: u32 = u32::MAX - 2;
+pub const PHOTO_ROOM: (u32, u32) = (1920, 1200);
+pub const PHOTO_DETAIL: (u32, u32) = (5000, 5000);
+pub const PHOTO_LARGEST: u32 = 8192;
+pub const PHOTO_ZOOM: f32 = 8.0;
+pub const PHOTO_STEP: (f32, f32) = (1.25, 60.0);
+pub const PHOTO_SAVING: [&str; 7] = [
+    "nice",
+    "-n",
+    "5",
+    "timeout",
+    "90",
+    "prlimit",
+    "--data=2147483648",
+];
+pub const READER_BYTES: u64 = 16 << 20;
+pub const READER_SIZE: f32 = 14.0;
+pub const READER_COLUMNS: usize = 110;
+pub const READER_FOUND: usize = 100_000;
+pub const RADIO_PATIENCE: Duration = Duration::from_secs(60);
+pub const RADIO_SETTLES: Duration = Duration::from_millis(150);
+pub const WIFI_SCAN: Duration = Duration::from_secs(15);
+
+pub const NOTED_LETTERS: usize = 60;
+pub const LOCK_REST: Duration = Duration::from_secs(30);
+pub const LOCK_ART: u32 = 360;
+pub const LOCK_HAZE: usize = 12;
+pub const LOCK_HAZE_REACH: usize = 2;
+pub const LOCK_ART_HAZE: usize = 96;
+pub const LOCK_ART_REACH: usize = 6;
+pub const LOCK_ART_LIGHT: f32 = 0.72;
+pub const LOCK_SHADE: f32 = 0.34;
+pub const LOCK_ALERTS: usize = 4;
+pub const LOCK_STARS: usize = 12;

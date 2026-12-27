@@ -1,19 +1,20 @@
 use std::{
     collections::HashMap,
     fs,
-    future::Future,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    pin::Pin,
     process::{Command, Stdio},
     sync::{Arc, Mutex, mpsc},
-    task::{Context, Poll, Waker},
     thread,
 };
 
 use zbus::{Connection, DBusError, OwnedVariant, Variant, connection::Builder, interface};
 
-use crate::config::{HELPER, SECRET_LIMIT};
+use crate::{
+    config::{HELPER, SECRET_LIMIT},
+    later::Later,
+    text::capitalized,
+};
 
 const PATH: &str = "/org/euphony/PasswordDialog";
 const AUTHORITY: &str = "org.freedesktop.PolicyKit1";
@@ -80,6 +81,10 @@ impl Secret {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub fn words(&self) -> &str {
+        str::from_utf8(&self.0).unwrap_or_default()
+    }
 }
 
 impl Drop for Secret {
@@ -98,41 +103,7 @@ enum Refusal {
     Cancelled(String),
 }
 
-#[derive(Default)]
-struct Outcome {
-    allowed: Option<bool>,
-    waker: Option<Waker>,
-}
-
-#[derive(Clone, Default)]
-struct Wait(Arc<Mutex<Outcome>>);
-
-impl Wait {
-    fn finish(&self, allowed: bool) {
-        let mut outcome = self.0.lock().unwrap();
-        outcome.allowed.get_or_insert(allowed);
-        if let Some(waker) = outcome.waker.take() {
-            waker.wake();
-        }
-    }
-}
-
-impl Future for Wait {
-    type Output = bool;
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<bool> {
-        let mut outcome = self.0.lock().unwrap();
-        match outcome.allowed {
-            Some(allowed) => Poll::Ready(allowed),
-            None => {
-                outcome.waker = Some(context.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
-}
-
-type Waits = Arc<Mutex<HashMap<String, Wait>>>;
+type Waits = Arc<Mutex<HashMap<String, Later<bool>>>>;
 
 struct Agent<Report> {
     waits: Waits,
@@ -225,7 +196,7 @@ impl<Report: Fn(Event) + Send + Sync + 'static> Agent<Report> {
         let Some(user) = choose_user(users.collect()).filter(|_| !cookie.contains('\n')) else {
             return Err(Refusal::Failed("nobody here can allow this".into()));
         };
-        let wait = Wait::default();
+        let wait = Later::default();
         self.waits
             .lock()
             .unwrap()
@@ -248,6 +219,22 @@ impl<Report: Fn(Event) + Send + Sync + 'static> Agent<Report> {
         }
         (self.report)(Event::Withdraw(cookie));
     }
+}
+
+pub fn ourselves() -> Option<(String, String)> {
+    let ours = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").ok()?);
+    names_of(&fs::read_to_string("/etc/passwd").ok()?, ours)
+}
+
+fn names_of(users: &str, id: u32) -> Option<(String, String)> {
+    let user = name_of(users, id)?;
+    let line = users
+        .lines()
+        .find(|line| line.split(':').next() == Some(&user))?;
+    let full = line.split(':').nth(4).and_then(|it| it.split(',').next());
+    let full = full.map(str::trim).filter(|full| !full.is_empty());
+    let shown = capitalized(full.unwrap_or(&user));
+    Some((user, shown))
 }
 
 fn choose_user(ids: Vec<u32>) -> Option<String> {
@@ -383,5 +370,8 @@ mod tests {
         let users = "root:x:0:0:root:/root:/bin/sh\nmoon:x:1000:1000::/home/moon:/bin/sh\n";
         assert_eq!(name_of(users, 1000), Some("moon".into()));
         assert_eq!(name_of(users, 7), None);
+        let shown = |id| names_of(users, id).map(|(_, shown)| shown);
+        assert_eq!(shown(1000).as_deref(), Some("Moon"));
+        assert_eq!(shown(0).as_deref(), Some("Root"));
     }
 }

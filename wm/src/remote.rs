@@ -3,7 +3,10 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::{
+        fd::AsRawFd,
+        unix::net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
 };
 
@@ -45,8 +48,20 @@ enum Request<'a> {
     Restore(&'a str),
     Drag(&'a str),
     Picture(&'a str),
+    Film(&'a str),
+    Share(&'a str),
+    Filmed(&'a str),
+    Unfilmed(&'a str),
+    Copying(&'a str, &'a str),
+    Copied,
+    Next,
+    Cut,
     Watch,
     Lock,
+    Unlock,
+    Noted(&'a str),
+    Learn,
+    Turn(&'a str),
 }
 
 impl<'a> Request<'a> {
@@ -59,7 +74,22 @@ impl<'a> Request<'a> {
             Some(("restore", screen)) => Some(Self::Restore(screen)),
             Some(("drag", window)) => Some(Self::Drag(window)),
             Some(("picture", path)) => Some(Self::Picture(path)),
+            Some(("film", wish)) => Some(Self::Film(wish)),
+            Some(("share", wish)) => Some(Self::Share(wish)),
+            Some(("filmed", path)) => Some(Self::Filmed(path)),
+            Some(("unfilmed", reason)) => Some(Self::Unfilmed(reason)),
+            Some(("copying", rest)) => rest
+                .split_once(' ')
+                .filter(|(percent, _)| percent.parse::<u32>().is_ok_and(|percent| percent <= 100))
+                .map(|(percent, name)| Self::Copying(percent, name)),
+            None if text == "copied" => Some(Self::Copied),
+            Some(("turn", page)) => Some(Self::Turn(page)),
+            None if text == "learn" => Some(Self::Learn),
+            None if text == "next" => Some(Self::Next),
+            None if text == "cut" => Some(Self::Cut),
             None if text == "lock" => Some(Self::Lock),
+            None if text == "unlock" => Some(Self::Unlock),
+            Some(("noted", app)) => Some(Self::Noted(app)),
             None if text == "watch" => Some(Self::Watch),
             _ => None,
         }
@@ -122,12 +152,15 @@ impl Euphony {
             move |_, stream, state| {
                 let mut chunk = [0; LONGEST_REQUEST];
                 let length = match (&**stream).read(&mut chunk) {
-                    Ok(0) => return Ok(PostAction::Remove),
-                    Ok(length) => length,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         return Ok(PostAction::Continue);
                     }
-                    Err(_) => return Ok(PostAction::Remove),
+                    Ok(0) | Err(_) => {
+                        state.recorder_left(stream);
+                        state.learner = state.learner.filter(|fd| *fd != stream.as_raw_fd());
+                        return Ok(PostAction::Remove);
+                    }
+                    Ok(length) => length,
                 };
                 unread.extend(&chunk[..length]);
                 while let Some(end) = unread.iter().position(|&byte| byte == b'\n') {
@@ -149,7 +182,11 @@ impl Euphony {
             eprintln!("ignored an unknown request");
             return;
         };
-        if self.lock.is_on() && !matches!(request, Request::Watch) {
+        let harmless = matches!(
+            request,
+            Request::Watch | Request::Unlock | Request::Noted(_)
+        );
+        if self.lock.is_on() && !harmless {
             return;
         }
         match request {
@@ -190,11 +227,37 @@ impl Euphony {
                 }
             }
             Request::Lock => self.lock_screen(),
+            Request::Unlock => {
+                self.force_open();
+                if let Err(error) = (&*stream).write_all(b"unlocked\n") {
+                    eprintln!("cannot answer about the lock: {error}");
+                }
+            }
+            Request::Noted(app) => {
+                if self.lock.is_on() {
+                    let app = app.replace('\t', " ");
+                    self.watchers.tell(&format!("noted\t{app}\n"));
+                }
+            }
+            Request::Learn => self.learner = Some(stream.as_raw_fd()),
+            Request::Turn(page) => self.watchers.tell(&format!("turn\t{page}\n")),
             Request::Picture(path) => self.offer_picture(Path::new(path)),
+            Request::Film(wish) => self.start_film(wish, stream),
+            Request::Share(wish) => self.start_sharing(wish, stream),
+            Request::Next => self.want_shot(stream),
+            Request::Cut => self.cut_film(),
+            Request::Filmed(path) => self.watchers.tell(&format!("filmed\t{path}\n")),
+            Request::Unfilmed(reason) => self.watchers.tell(&format!("unfilmed\t{reason}\n")),
+            Request::Copying(percent, name) => {
+                let name = name.replace('\t', " ");
+                self.watchers.tell(&format!("copying\t{percent}\t{name}\n"));
+            }
+            Request::Copied => self.watchers.tell("copying\n"),
             Request::Watch => match stream.try_clone() {
                 Ok(stream) => {
                     self.watchers.streams.push(stream);
                     self.watchers.told.clear();
+                    self.announce_film();
                 }
                 Err(error) => eprintln!("cannot keep a component informed: {error}"),
             },
@@ -287,6 +350,20 @@ mod tests {
         assert_eq!(Request::parse("close abc"), Some(Request::Close("abc")));
         assert_eq!(Request::parse("drag abc"), Some(Request::Drag("abc")));
         assert_eq!(Request::parse("watch"), Some(Request::Watch));
+        assert_eq!(Request::parse("next"), Some(Request::Next));
+        assert_eq!(Request::parse("cut"), Some(Request::Cut));
+        assert_eq!(Request::parse("learn"), Some(Request::Learn));
+        assert_eq!(Request::parse("turn a"), Some(Request::Turn("a")));
+        assert_eq!(Request::parse("unlock"), Some(Request::Unlock));
+        assert_eq!(Request::parse("noted a b"), Some(Request::Noted("a b")));
+        assert_eq!(
+            Request::parse("film eDP-1 0 0 640 480"),
+            Some(Request::Film("eDP-1 0 0 640 480"))
+        );
+        assert_eq!(
+            Request::parse("share window abc"),
+            Some(Request::Share("window abc"))
+        );
         assert_eq!(Request::parse("watch closely"), None);
         assert_eq!(Request::parse("focus"), None);
         assert_eq!(Request::parse("erase everything"), None);

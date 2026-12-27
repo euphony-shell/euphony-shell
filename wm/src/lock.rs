@@ -58,6 +58,7 @@ pub struct Lock {
     covered: Vec<(Output, u8)>,
     veil: Slide,
     before_sleep: bool,
+    awaited: bool,
     id: Id,
 }
 
@@ -72,12 +73,21 @@ impl Lock {
             covered: Vec::new(),
             veil: Slide::default(),
             before_sleep: false,
+            awaited: false,
             id: Id::new(),
         }
     }
 
     pub fn is_on(&self) -> bool {
         self.on
+    }
+
+    pub fn is_awaited(&self) -> bool {
+        self.awaited
+    }
+
+    pub fn stop_waiting(&mut self) {
+        self.awaited = false;
     }
 
     pub fn is_confirmed(&self) -> bool {
@@ -136,6 +146,7 @@ impl SessionLockHandler for Euphony {
         if self.lock.on && self.lock.is_owned() {
             return;
         }
+        self.lock.awaited = false;
         self.lock.owner = Some(confirmation.ext_session_lock().clone());
         self.lock.surfaces.clear();
         if self.lock.hides_everything() {
@@ -146,6 +157,9 @@ impl SessionLockHandler for Euphony {
         self.lock.covered.clear();
         self.lock.on = true;
         tell_session(true);
+        if self.night.is_dark() {
+            self.lock.veil.jump(1.0);
+        }
         self.lock.veil.wake(self.clock.now().into());
         self.let_go_of_everything();
         let timer = Timer::from_duration(LOCK_PATIENCE);
@@ -161,12 +175,15 @@ impl SessionLockHandler for Euphony {
 
     fn unlock(&mut self) {
         self.lock.on = false;
+        self.lock.awaited = false;
+        self.lock.before_sleep = false;
         tell_session(false);
         self.lock.owner = None;
         self.lock.pending = None;
         self.lock.surfaces.clear();
         self.lock.veil.wake(self.clock.now().into());
         self.guard.calm(Ward::Locker);
+        self.cursor = CursorImageStatus::default_named();
         self.refresh_keyboard();
         self.refresh_pointer();
         self.redraw_all();
@@ -195,8 +212,19 @@ impl Euphony {
         if self.lock.on && self.lock.is_owned() {
             return;
         }
-        self.guard.calm(Ward::Locker);
+        self.cut_film();
+        if !self.lock.awaited {
+            self.guard.calm(Ward::Locker);
+        }
+        self.lock.awaited = true;
         self.start(Ward::Locker);
+    }
+
+    pub fn force_open(&mut self) {
+        if self.lock.on || self.lock.awaited {
+            self.unlock();
+            self.end_locker();
+        }
     }
 
     pub fn cover_for_sleep(&mut self) {
@@ -231,10 +259,11 @@ impl Euphony {
     }
 
     fn let_go_of_everything(&mut self) {
+        self.cut_film();
         self.cancel_cycling();
         self.super_alone = false;
         self.titles.let_go();
-        self.cursor = CursorImageStatus::default_named();
+        self.cursor = CursorImageStatus::Hidden;
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.unset_grab(self);

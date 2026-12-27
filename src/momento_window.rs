@@ -1,14 +1,18 @@
 use std::{
+    env,
     error::Error,
+    os::unix::process::CommandExt,
     path::PathBuf,
+    process::Command,
     thread::{self, JoinHandle},
 };
 
 use euphony_ui::{
     config::SHADE,
-    momento::{self, Selection},
+    momento::{self, Purpose, Selection},
     remote::Remote,
     spring::{FrameClock, Spring},
+    style,
     text::Text,
     theme,
 };
@@ -50,9 +54,8 @@ use smithay_client_toolkit::{
 use crate::{
     backdrop::{Backdrop, Content, Pane, Silent, Stage},
     capture::{Capture, CaptureHandler, Picture},
-    frames::Frames,
-    wayland::wayland_handlers,
 };
+use euphony_ui::{frames::Frames, wayland_handlers};
 
 struct Overlay {
     layer: LayerSurface,
@@ -78,6 +81,7 @@ struct Window {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     queue: QueueHandle<Window>,
     wanted: String,
+    purpose: Purpose,
     output: Option<WlOutput>,
     picture: Option<Picture>,
     overlay: Option<Overlay>,
@@ -88,14 +92,16 @@ struct Window {
     hint: Spring,
     clock: FrameClock,
     saving: Option<JoinHandle<Option<PathBuf>>>,
+    scene: Option<[u32; 4]>,
     super_alone: bool,
     frame_pending: bool,
     leaving: bool,
     exit: bool,
 }
 
-pub fn run(wanted: String) -> Result<(), Box<dyn Error>> {
+pub fn run(wanted: String, purpose: Purpose) -> Result<(), Box<dyn Error>> {
     theme::set(theme::load());
+    let style = style::wear();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<Window> = events.handle();
@@ -117,16 +123,18 @@ pub fn run(wanted: String) -> Result<(), Box<dyn Error>> {
         keyboard: None,
         queue,
         wanted,
+        purpose,
         output: None,
         picture: None,
         overlay: None,
-        text: Text::new().ok_or("no usable font found")?,
+        text: Text::open(style.font.as_ref()).ok_or("no usable font found")?,
         selection: None,
         dragging: false,
         shown: Spring::default(),
         hint: Spring::default(),
         clock: FrameClock::default(),
         saving: None,
+        scene: None,
         super_alone: false,
         frame_pending: false,
         leaving: false,
@@ -136,8 +144,12 @@ pub fn run(wanted: String) -> Result<(), Box<dyn Error>> {
         event_loop.dispatch(None, &mut window)?;
     }
     let saving = window.saving.take();
+    let film = window.film();
     drop(window);
     connection.roundtrip()?;
+    if let Some(mut film) = film {
+        return Err(film.exec().into());
+    }
     if let Some(path) = saving.and_then(|saving| saving.join().ok().flatten()) {
         Remote::connect()?.ask(&format!("picture {}", path.display()))?;
     }
@@ -145,6 +157,16 @@ pub fn run(wanted: String) -> Result<(), Box<dyn Error>> {
 }
 
 impl Window {
+    fn film(&self) -> Option<Command> {
+        let mut film = Command::new(env::current_exe().ok()?);
+        film.arg("film").arg(&self.wanted);
+        film.args(self.scene?.map(|edge| edge.to_string()));
+        if self.purpose == (Purpose::Film { sound: false }) {
+            film.arg("quiet");
+        }
+        Some(film)
+    }
+
     fn outputs_changed(&mut self) {
         if self.output.is_some() {
             return;
@@ -206,6 +228,7 @@ impl Window {
                 &mut self.text,
                 overlay.size,
                 self.selection,
+                self.purpose,
                 strength,
             );
         });
@@ -267,6 +290,13 @@ impl Window {
             }
             _ => [0, 0, size.0, size.1],
         };
+        if !self.purpose.accepts(area) {
+            return self.forget_selection();
+        }
+        if self.purpose != Purpose::Picture {
+            self.scene = Some(area);
+            return self.leave();
+        }
         let colors = momento::cut(picture.pixels(), size.0, area);
         self.saving = Some(thread::spawn(move || {
             momento::save(&colors, (area[2], area[3]))
@@ -274,6 +304,12 @@ impl Window {
                 .ok()
         }));
         self.leave();
+    }
+
+    fn forget_selection(&mut self) {
+        self.selection = None;
+        self.hint.set_target(1.0);
+        self.redraw();
     }
 
     fn on_pointer(&mut self, event: &PointerEvent) {
@@ -299,8 +335,7 @@ impl Window {
                 if self.selection.is_some_and(|selection| selection.is_cut()) {
                     return self.take(false);
                 }
-                self.selection = None;
-                self.hint.set_target(1.0);
+                return self.forget_selection();
             }
             _ => return,
         }
@@ -423,6 +458,12 @@ impl KeyboardHandler for Window {
         match event.keysym {
             Keysym::Escape => self.leave(),
             Keysym::Return | Keysym::KP_Enter => self.take(true),
+            Keysym::s | Keysym::S => {
+                if let Purpose::Film { sound } = &mut self.purpose {
+                    *sound = !*sound;
+                    self.redraw();
+                }
+            }
             _ => {}
         }
     }

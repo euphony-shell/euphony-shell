@@ -1,5 +1,9 @@
 use std::time::Duration;
 
+use euphony_ui::{
+    config::COLLAPSED,
+    style::{pace, seat},
+};
 use smithay::{
     desktop::Window,
     output::Output,
@@ -7,7 +11,7 @@ use smithay::{
 };
 
 use crate::{
-    clients::{hide, tell},
+    clients::{hide, is_filled, tell},
     config::{
         FLIGHT_SECONDS, NOTCH_DEPTH, STAR_SIZE, TRAIL_LENGTH, TRAIL_SPACING, WAVE_COUNT,
         WAVE_DELAY, WAVE_SECONDS, WAVE_SIZE,
@@ -143,7 +147,7 @@ impl Flight {
     }
 
     fn advance(&mut self, now: Duration) {
-        let step = now.saturating_sub(self.at).as_secs_f64() / FLIGHT_SECONDS;
+        let step = now.saturating_sub(self.at).as_secs_f64() * f64::from(pace()) / FLIGHT_SECONDS;
         self.at = self.at.max(now);
         let step = if self.leaving { step } else { -step };
         self.progress = (self.progress + step).clamp(0.0, 1.0);
@@ -155,8 +159,12 @@ impl Wave {
         self.screen == output.name()
     }
 
+    fn age(&self) -> f64 {
+        self.at.saturating_sub(self.begun).as_secs_f64() * f64::from(pace())
+    }
+
     pub fn rings(&self) -> Vec<Spot> {
-        let age = self.at.saturating_sub(self.begun).as_secs_f64();
+        let age = self.age();
         (0..WAVE_COUNT)
             .filter_map(|ring| {
                 let share = (age - ring as f64 * WAVE_DELAY) / WAVE_SECONDS;
@@ -174,7 +182,7 @@ impl Wave {
     }
 
     fn lasts(&self) -> bool {
-        let age = self.at.saturating_sub(self.begun).as_secs_f64();
+        let age = self.age();
         age < WAVE_SECONDS + WAVE_COUNT as f64 * WAVE_DELAY
     }
 }
@@ -218,9 +226,20 @@ impl Stars {
 }
 
 impl Euphony {
-    fn notch_on(&self, output: &Output) -> Option<Point<f64, Logical>> {
+    fn notch_on(&self, output: &Output, besides: &Window) -> Option<Point<f64, Logical>> {
         let area = self.space.output_geometry(output)?;
-        Some(area.loc.to_f64() + Point::from((f64::from(area.size.w) / 2.0, NOTCH_DEPTH)))
+        let across = |window: &Window| {
+            window != besides
+                && is_filled(window)
+                && self.screen_of(window).as_ref() == Some(output)
+        };
+        let lean = if self.space.elements().any(across) {
+            0.0
+        } else {
+            self.style.lean()
+        };
+        let x = seat(lean, area.size.w as f32, COLLAPSED.width);
+        Some(area.loc.to_f64() + Point::from((f64::from(x), NOTCH_DEPTH)))
     }
 
     pub fn minimize(&mut self, window: &Window) {
@@ -229,7 +248,7 @@ impl Euphony {
         };
         let (Some(place), Some(notch), Some(area)) = (
             self.space.element_geometry(window),
-            self.notch_on(&output),
+            self.notch_on(&output, window),
             self.space.output_geometry(&output),
         ) else {
             return;
@@ -292,9 +311,10 @@ impl Euphony {
             self.stars.minimized.push(minimized);
             return true;
         };
-        let (Some(area), Some(notch)) =
-            (self.space.output_geometry(&output), self.notch_on(&output))
-        else {
+        let (Some(area), Some(notch)) = (
+            self.space.output_geometry(&output),
+            self.notch_on(&output, window),
+        ) else {
             return true;
         };
         let corner = area.loc + minimized.offset;

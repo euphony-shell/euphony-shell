@@ -28,6 +28,8 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
+const DAY: i64 = 86_400;
+
 #[repr(C)]
 struct Tm {
     sec: c_int,
@@ -47,8 +49,12 @@ unsafe extern "C" {
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
-fn read() -> Option<Tm> {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+fn now() -> Option<i64> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(since.as_secs() as i64)
+}
+
+fn read(seconds: i64) -> Option<Tm> {
     let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
     unsafe {
         if localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
@@ -58,8 +64,18 @@ fn read() -> Option<Tm> {
     }
 }
 
+pub fn elapsed_label(time: Duration) -> String {
+    let (hours, rest) = (time.as_secs() / 3600, time.as_secs() % 3600);
+    let (minutes, seconds) = (rest / 60, rest % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
 pub fn stamp() -> Option<String> {
-    let tm = read()?;
+    let tm = read(now()?)?;
     Some(format!(
         "{}-{:02}-{:02}_{:02}-{:02}-{:02}",
         tm.year + 1900,
@@ -83,7 +99,11 @@ pub struct LocalTime {
 
 impl LocalTime {
     pub fn now() -> Option<Self> {
-        let tm = read()?;
+        Self::at(now()?)
+    }
+
+    fn at(seconds: i64) -> Option<Self> {
+        let tm = read(seconds)?;
         Some(Self {
             year: tm.year + 1900,
             month: tm.mon as u32,
@@ -92,6 +112,10 @@ impl LocalTime {
             hour: tm.hour as u32,
             minute: tm.min as u32,
         })
+    }
+
+    fn date(&self) -> (i32, u32, u32) {
+        (self.year, self.month, self.day)
     }
 
     pub fn time_label(&self) -> String {
@@ -118,6 +142,22 @@ impl LocalTime {
             _ => 31,
         }
     }
+}
+
+pub fn when(seconds: i64) -> Option<String> {
+    let then = LocalTime::at(seconds)?;
+    let is_days_ago = |days: i64| {
+        let day = now().and_then(|now| LocalTime::at(now - days * DAY));
+        day.is_some_and(|day| day.date() == then.date())
+    };
+    let day = if is_days_ago(0) {
+        "Today".into()
+    } else if is_days_ago(1) {
+        "Yesterday".into()
+    } else {
+        format!("{} {} {}", then.day, &then.month_name()[..3], then.year)
+    };
+    Some(format!("{day}, {}", then.time_label()))
 }
 
 pub fn until_next_minute() -> Duration {
@@ -162,6 +202,14 @@ mod tests {
         assert_eq!(date(2026, 1, 1, 6).days_in_month(), 28);
         assert_eq!(date(2100, 1, 1, 0).days_in_month(), 28);
         assert_eq!(date(2000, 1, 1, 1).days_in_month(), 29);
+    }
+
+    #[test]
+    fn close_days_have_names() {
+        let now = now().unwrap();
+        let day = |seconds| when(seconds).unwrap().split(',').next().unwrap().to_owned();
+        assert_eq!([day(now), day(now - DAY)], ["Today", "Yesterday"]);
+        assert!(when(1_000_036_800).unwrap().contains(" Sep 2001, "));
     }
 
     #[test]

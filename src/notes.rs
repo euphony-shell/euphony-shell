@@ -4,8 +4,9 @@ use zbus::{OwnedVariant, connection::Builder, interface};
 
 use crate::{
     config::{NOTE_ICON, NOTE_LONGEST, NOTE_SECONDS, NOTE_SHORTEST},
-    icons,
+    guide, icons,
     image::{Image, Layout},
+    pngs,
 };
 
 const NAME: &str = "org.freedesktop.Notifications";
@@ -18,6 +19,7 @@ type RawImage = (i32, i32, i32, bool, i32, i32, Vec<u8>);
 
 pub struct Note {
     pub id: u32,
+    pub app: String,
     pub title: String,
     pub body: String,
     pub icon: Option<Image>,
@@ -61,6 +63,9 @@ pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Rep
                 return;
             }
         };
+        if let Err(error) = zbus::block_on(guide::join(&connection)) {
+            eprintln!("folders are shown by something else: {error}");
+        }
         for reply in inbox {
             let nobody = None::<&str>;
             let sent = match reply {
@@ -85,6 +90,31 @@ pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Rep
         }
     });
     replies
+}
+
+pub fn send(app: &'static str, icon: &'static str, title: String, body: String) {
+    thread::spawn(move || {
+        let told = zbus::block_on(async {
+            let hints: HashMap<&str, OwnedVariant> = HashMap::new();
+            let actions: [&str; 0] = [];
+            let body = plain_to_marked(&body);
+            let words = (app, 0_u32, icon, title, body, actions, hints, -1_i32);
+            let connection = zbus::Connection::session().await?;
+            connection
+                .call_method(Some(NAME), PATH, Some(NAME), "Notify", &words)
+                .await
+        });
+        if let Err(error) = told {
+            eprintln!("cannot send a notification: {error}");
+        }
+    });
+}
+
+fn plain_to_marked(words: &str) -> String {
+    words
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[interface(name = "org.freedesktop.Notifications")]
@@ -113,7 +143,12 @@ impl<Report: Fn(Event) + Send + Sync + 'static> Server<Report> {
         let title = plain(&summary);
         (self.report)(Event::Show(Note {
             id,
-            title: if title.is_empty() { app_name } else { title },
+            title: if title.is_empty() {
+                app_name.clone()
+            } else {
+                title
+            },
+            app: app_name,
             body: plain(&body),
             icon: picture(&app_icon, &mut hints),
             lasts: lasts(timeout, urgency == Some(CRITICAL)),
@@ -183,7 +218,7 @@ fn unpack((width, height, stride, _, bits, channels, data): RawImage) -> Option<
     for line in data.chunks(stride).take(height) {
         for pixel in line.get(..row)?.chunks_exact(channels) {
             let alpha = pixel.get(3).copied().unwrap_or(255);
-            pixels.extend(icons::premultiply(&[pixel[0], pixel[1], pixel[2], alpha]));
+            pixels.extend(pngs::premultiply(&[pixel[0], pixel[1], pixel[2], alpha]));
         }
     }
     let layout = Layout {

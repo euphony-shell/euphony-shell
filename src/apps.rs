@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    error::Error,
     fs, io,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -7,8 +8,9 @@ use std::{
 };
 
 use crate::{
-    config::{NVIDIA_DRIVER, NVIDIA_OFFLOAD, OWN_BUTTONS_FILE},
+    config::{GUESTS_FILE, NVIDIA_DRIVER, NVIDIA_OFFLOAD, OWN_BUTTONS_FILE, REPLACED},
     lists,
+    modes::Mode,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -16,6 +18,7 @@ pub struct App {
     pub id: String,
     pub name: String,
     pub icon: String,
+    pub away: bool,
     class: String,
     command: Vec<String>,
     strong_gpu: bool,
@@ -50,7 +53,7 @@ impl App {
         {
             command.env("DCONF_PROFILE", profile + "-own");
         }
-        if self.strong_gpu && Path::new(NVIDIA_DRIVER).exists() {
+        if self.strong_gpu && Path::new(NVIDIA_DRIVER).exists() && Mode::now() != Mode::Saver {
             command.envs(NVIDIA_OFFLOAD);
         }
         command
@@ -64,8 +67,21 @@ impl App {
     }
 }
 
+fn desktops() -> String {
+    let own = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let guests = std::env::var_os("XDG_RUNTIME_DIR")
+        .and_then(|folder| lists::read_from(&Path::new(&folder).join(GUESTS_FILE)));
+    let names = std::iter::once(own).chain(guests.unwrap_or_default());
+    names.collect::<Vec<_>>().join(":")
+}
+
+fn is_away(id: &str, desktops: &str) -> bool {
+    let mut replaced = REPLACED.iter().filter(|(_, other)| *other == id);
+    replaced.any(|(world, _)| !desktops.split(':').any(|desktop| desktop == *world))
+}
+
 pub fn installed() -> Vec<App> {
-    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let desktops = desktops();
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
     for folder in data_folders() {
@@ -94,6 +110,11 @@ pub fn installed() -> Vec<App> {
     apps
 }
 
+pub fn start(id: &str) -> Result<(), Box<dyn Error>> {
+    let app = installed().into_iter().find(|app| app.id == id);
+    Ok(app.ok_or(format!("{id} is not installed"))?.launch()?)
+}
+
 pub fn search(apps: &[App], query: &str, limit: usize) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -102,6 +123,7 @@ pub fn search(apps: &[App], query: &str, limit: usize) -> Vec<usize> {
     let mut ranked: Vec<(u8, usize)> = apps
         .iter()
         .enumerate()
+        .filter(|(_, app)| !app.away)
         .filter_map(|(index, app)| Some((rank(&app.name.to_lowercase(), &query)?, index)))
         .collect();
     ranked.sort();
@@ -149,6 +171,7 @@ fn order_folders(home: Option<PathBuf>, shared: &str) -> Vec<PathBuf> {
 fn parse(id: &str, content: &str, desktops: &str) -> Option<App> {
     let mut app = App {
         id: id.into(),
+        away: is_away(id, desktops),
         ..App::default()
     };
     let entry = content
@@ -241,6 +264,16 @@ mod tests {
         assert!(parse("a", &entry("OnlyShowIn=GNOME;"), "COSMIC").is_none());
         assert!(parse("a", &entry("NotShowIn=COSMIC;"), "COSMIC").is_none());
         assert!(parse("a", &entry("OnlyShowIn=COSMIC;"), "COSMIC").is_some());
+    }
+
+    #[test]
+    fn what_euphony_replaces_only_shows_when_its_desktop_is_called_in() {
+        let content = "[Desktop Entry]\nName=Files\nExec=files\n";
+        let files = |desktops: &str| parse("com.system76.CosmicFiles", content, desktops).unwrap();
+        let found = |desktops: &str| search(&[files(desktops)], "files", 9).len();
+        assert_eq!((files("Euphony").away, found("Euphony")), (true, 0));
+        assert_eq!((files("Euphony:COSMIC").away, found("COSMIC")), (false, 1));
+        assert!(!parse("firefox", content, "Euphony").unwrap().away);
     }
 
     #[test]

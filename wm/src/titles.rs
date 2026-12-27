@@ -5,6 +5,7 @@ use euphony_ui::{
     config::OWN_BUTTONS_FILE,
     controls::{self, BUTTONS, BUTTONS_WIDTH, Button, Lights},
     lists,
+    mono::Family,
     text::Text,
     theme::theme,
 };
@@ -201,6 +202,13 @@ impl Titles {
         self.list.retain(|title| &title.window != window);
         self.pressed.take_if(|(pressed, _)| pressed == window);
         self.clicked.take_if(|(clicked, _)| clicked == window);
+    }
+
+    pub fn write_with(&mut self, font: Option<&Family>) {
+        if let Some(text) = Text::open(font) {
+            self.text = Some(text);
+            self.repaint();
+        }
     }
 
     pub fn repaint(&mut self) {

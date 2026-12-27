@@ -38,7 +38,7 @@ use smithay::{
 };
 
 use crate::{
-    config::TRUSTED_PROGRAM,
+    config::TRUSTED_PROGRAMS,
     corners::Corners,
     frame::{Scene, backdrop},
     state::Euphony,
@@ -61,13 +61,16 @@ fn listed(window: &Window) -> Option<&ForeignToplevelHandle> {
     window.user_data().get_or_insert(Listed::default).0.get()
 }
 
+pub fn is_ours(program: i32) -> bool {
+    let path = std::fs::read_link(format!("/proc/{program}/exe")).unwrap_or_default();
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| TRUSTED_PROGRAMS.contains(&name))
+}
+
 pub fn trusted(display: &DisplayHandle, client: &Client) -> bool {
     client
         .get_credentials(display)
-        .ok()
-        .and_then(|owner| std::fs::read_link(format!("/proc/{}/exe", owner.pid)).ok())
-        .and_then(|path| Some(path.file_name()? == TRUSTED_PROGRAM))
-        .unwrap_or(false)
+        .is_ok_and(|owner| is_ours(owner.pid))
 }
 
 fn names(window: &Window) -> (String, String) {
@@ -110,6 +113,7 @@ impl Euphony {
     }
 
     pub fn unlist_window(&mut self, window: &Window) {
+        self.window_lost(window);
         if let Some(handle) = listed(window) {
             self.window_list.remove_toplevel(handle);
         }

@@ -8,9 +8,9 @@ use crate::{
     caret::{self, Caret},
     config::{
         CARET_GAP, CLOSE_SECONDS, ICON_FADE, ICON_SHARE, IDLE_RADIUS, IDLE_STRENGTH,
-        MAX_FRAME_STEP, MAX_RESULTS, OPEN_SECONDS, PLANETS, PREVIEW_GAP, RESULT_HEIGHT,
-        RESULT_ICON, RINGS, RUNNING_RADIUS, SEARCH_HEIGHT, SEARCH_MARGIN, SEARCH_WIDTH, STARS,
-        SWIRL, TRACK_GAP, TRACK_OPACITY, VEIL_SECONDS,
+        MAX_FRAME_STEP, MAX_RESULTS, OPEN_SECONDS, PLANETS, PREVIEW_GAP, RESULT_CHOSEN,
+        RESULT_HEIGHT, RESULT_ICON, RINGS, RUNNING_RADIUS, SEARCH_HEIGHT, SEARCH_MARGIN,
+        SEARCH_WIDTH, STARS, SWIRL, TRACK_GAP, TRACK_OPACITY, VEIL_SECONDS,
     },
     image::Image,
     spring::{Ramp, Spring, fade, glide},
@@ -256,7 +256,7 @@ impl Orbit {
         self.stacks.iter().find(|stack| stack.app == *id)
     }
 
-    pub fn missing_icons(&mut self) -> Vec<(String, String)> {
+    pub fn missing_icons(&mut self) -> Vec<App> {
         let results = self.search.iter().flat_map(|search| &search.results);
         let wanted = self
             .nodes
@@ -267,7 +267,7 @@ impl Orbit {
         for app in wanted {
             if !self.icons.contains_key(&app.id) {
                 self.icons.insert(app.id.clone(), None);
-                missing.push((app.id.clone(), app.icon.clone()));
+                missing.push(app.clone());
             }
         }
         missing
@@ -747,13 +747,11 @@ impl Orbit {
         canvas.clip([0.0, 0.0, self.size.0, self.size.1]);
         for (row, &index) in search.results.iter().enumerate() {
             let top = y + SEARCH_HEIGHT + row as f32 * RESULT_HEIGHT;
-            let color = if row == search.selected {
+            if row == search.selected {
                 let highlight = [x + 8.0, top, width - 16.0, RESULT_HEIGHT];
-                canvas.rounded(highlight, 10.0, theme().accent, opacity);
-                theme().on_accent
-            } else {
-                theme().text
-            };
+                canvas.panel(highlight, 10.0, theme().text, RESULT_CHOSEN * opacity);
+            }
+            let color = theme().text;
             let name = style(14.0, Weight::MEDIUM, color, Align::Start);
             let app = &self.apps[index];
             let middle = top + RESULT_HEIGHT / 2.0;
@@ -763,7 +761,7 @@ impl Orbit {
             canvas.clip([x + 12.0, top, x + width - STAR_COLUMN, top + RESULT_HEIGHT]);
             text.draw(canvas, &app.name, position, name, opacity);
             let star = (x + width - 28.0, top + RESULT_HEIGHT / 2.0);
-            canvas.star(star, 8.0, self.is_favorite(app), color, opacity);
+            canvas.star(star, 5.6, self.is_favorite(app), color, opacity);
             canvas.clip([0.0, 0.0, self.size.0, self.size.1]);
         }
     }
@@ -780,7 +778,7 @@ fn find(apps: &[App], id: &str) -> App {
 fn arrange(apps: &[App], favorites: &[String], running: &[String], seed: u32) -> Vec<Node> {
     let mut near: Vec<App> = Vec::new();
     for app in favorites.iter().filter_map(|id| installed(apps, id)) {
-        if !near.contains(&app) {
+        if !app.away && !near.contains(&app) {
             near.push(app);
         }
     }

@@ -1,0 +1,12 @@
+[package]
+name = "euphony-share"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+euphony-ui = { path = ".." }
+pipewire = "0.10.1"
+
+[dev-dependencies]
+zbus = { version = "6.8.0", default-features = false, features = ["default-rt"] }

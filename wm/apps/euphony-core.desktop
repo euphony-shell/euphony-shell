@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Core
+Comment=Terminal of Euphony Shell
+Exec=@tools@/euphony-core
+Icon=@icons@/euphony-core.svg
+StartupWMClass=euphony-core
+OnlyShowIn=Euphony;
+Categories=System;TerminalEmulator;

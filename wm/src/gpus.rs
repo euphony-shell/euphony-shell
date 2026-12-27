@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use smithay::{
     backend::{
         allocator::{
@@ -6,20 +8,21 @@ use smithay::{
             gbm::GbmDevice,
         },
         drm::DrmNode,
-        egl::{EGLContext, context::ContextPriority},
+        egl::{EGLContext, context::ContextPriority, fence::EGLFence},
         renderer::{
-            gles::GlesRenderer,
+            gles::{GlesError, GlesRenderer},
             multigpu::{
                 ApiDevice, GpuManager, GraphicsApi, MultiRenderer,
                 gbm::{Error, GbmGlesBackend, GbmGlesDevice},
             },
+            sync::SyncPoint,
         },
     },
     reexports::rustix::io::dup,
     utils::DeviceFd,
 };
 
-use crate::config::SHARED_WIDTH_STEP;
+use crate::config::{SHARED_WIDTH_STEP, STUCK_AFTER, UNSEEN_AT_ONCE};
 
 pub type Gpus = GpuManager<Cards>;
 pub type Painter<'a> = MultiRenderer<'a, 'a, Cards, Cards>;
@@ -41,6 +44,36 @@ impl Cards {
     pub fn remove(&mut self, node: &DrmNode) {
         self.0.remove_node(node);
     }
+}
+
+#[derive(Default)]
+pub struct Unseen(Vec<(Instant, SyncPoint)>);
+
+impl Unseen {
+    pub fn add(&mut self, painter: &mut Painter<'_>) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.push((Instant::now(), mark(painter.as_mut())?));
+        Ok(())
+    }
+
+    pub fn is_full(&mut self) -> bool {
+        self.0
+            .retain(|(since, work)| !work.is_reached() && since.elapsed() < STUCK_AFTER);
+        self.0.len() >= UNSEEN_AT_ONCE
+    }
+}
+
+pub fn mark(card: &mut GlesRenderer) -> Result<SyncPoint, GlesError> {
+    let display = card.egl_context().display().clone();
+    card.with_context(|card| match EGLFence::create(&display) {
+        Ok(work) => {
+            unsafe { card.Flush() };
+            work.into()
+        }
+        Err(_) => {
+            unsafe { card.Finish() };
+            SyncPoint::signaled()
+        }
+    })
 }
 
 pub fn open() -> Result<Gpus, Box<dyn std::error::Error>> {

@@ -7,14 +7,17 @@ use std::{
 };
 
 use crate::{
-    config::{DIMMEST, LEVEL_STEP},
+    config::{DIMMEST, LEVEL_STEP, WIDEST_SCREEN},
     level::{Key, Level},
+    live::Reach,
 };
 
 const SPEAKER: &str = "@DEFAULT_AUDIO_SINK@";
 const MICROPHONE: &str = "@DEFAULT_AUDIO_SOURCE@";
 const RADIOS: &str = "/sys/class/bluetooth";
 const SCREENS: &str = "/sys/class/backlight";
+const LAMPS: &str = "/sys/class/leds";
+const SUPPLIES: &str = "/sys/class/power_supply";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Vitals {
@@ -24,9 +27,11 @@ pub struct Vitals {
     pub brightness: Option<u32>,
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
+    pub joined: Option<String>,
+    pub paired: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
     Read,
     Volume(u32),
@@ -40,6 +45,8 @@ pub enum Order {
     Suspend,
     Restart,
     ShutDown,
+    Open(&'static str),
+    Film(String, Reach),
 }
 
 pub enum Event {
@@ -52,15 +59,16 @@ pub fn serve(report: impl Fn(Event) + Send + 'static) -> mpsc::Sender<Order> {
     thread::spawn(move || {
         while let Ok(first) = inbox.recv() {
             let waiting = latest([first].into_iter().chain(inbox.try_iter()));
-            for order in &waiting {
+            let wide =
+                |order: &Order| matches!(order, Order::Read | Order::Wifi(_) | Order::Bluetooth(_));
+            let reads = waiting.iter().any(wide);
+            for order in waiting {
                 match order.carry_out() {
                     Ok(level) => level.into_iter().map(Event::Level).for_each(&report),
                     Err(error) => eprintln!("failed to change a setting: {error}"),
                 }
             }
-            let wide =
-                |order: &Order| matches!(order, Order::Read | Order::Wifi(_) | Order::Bluetooth(_));
-            if waiting.iter().any(wide) {
+            if reads {
                 report(Event::Everything(Vitals::read()));
             }
         }
@@ -142,6 +150,16 @@ impl Order {
             Self::Suspend => ask_logind("Suspend"),
             Self::Restart => ask_logind("Reboot"),
             Self::ShutDown => ask_logind("PowerOff"),
+            Self::Open(command) => run("sh", &["-c", "euphony-ui $0 &", command]),
+            Self::Film(screen, Reach::Here) => {
+                let [across, down] = [WIDEST_SCREEN; 2];
+                let area = format!("0 0 {across} {down}");
+                run("sh", &["-c", "euphony-ui film \"$0\" $1 &", &screen, &area])
+            }
+            Self::Film(_, Reach::Everywhere) => run("sh", &["-c", "euphony-ui film screens &"]),
+            Self::Film(screen, Reach::Area) => {
+                run("sh", &["-c", "euphony-ui momento film \"$0\" &", &screen])
+            }
             Self::Read | Self::Louder(_) | Self::Brighter(_) | Self::Mute | Self::Microphone => {
                 Ok(())
             }
@@ -152,23 +170,8 @@ impl Order {
             Self::Brightness(percent) => {
                 let missing = || io::Error::other("this screen has no brightness control");
                 let screen = entries(Path::new(SCREENS)).next().ok_or_else(missing)?;
-                let name = screen.file_name().ok_or_else(missing)?.to_string_lossy();
                 let most = number(&screen, "max_brightness").ok_or_else(missing)?;
-                let level = most * percent.max(DIMMEST) / 100;
-                run(
-                    "busctl",
-                    &[
-                        "call",
-                        "org.freedesktop.login1",
-                        "/org/freedesktop/login1/session/auto",
-                        "org.freedesktop.login1.Session",
-                        "SetBrightness",
-                        "ssu",
-                        "backlight",
-                        &name,
-                        &level.to_string(),
-                    ],
-                )
+                shine(&screen, most * percent.max(DIMMEST) / 100)
             }
             Self::Wifi(on) => run("nmcli", &["radio", "wifi", switch(on)]),
             Self::Bluetooth(on) => run("bluetoothctl", &["--timeout", "4", "power", switch(on)]),
@@ -176,7 +179,47 @@ impl Order {
     }
 }
 
-fn ask_logind(action: &str) -> io::Result<()> {
+fn shine(light: &Path, level: u32) -> io::Result<()> {
+    let mut names = light.iter().rev().map(|name| name.to_string_lossy());
+    let (name, class) = (names.next(), names.next());
+    run(
+        "busctl",
+        &[
+            "call",
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/session/auto",
+            "org.freedesktop.login1.Session",
+            "SetBrightness",
+            "ssu",
+            &class.unwrap_or_default(),
+            &name.unwrap_or_default(),
+            &level.to_string(),
+        ],
+    )
+}
+
+fn lights() -> impl Iterator<Item = (PathBuf, u32)> {
+    let is_keyboard = |path: &PathBuf| path.to_string_lossy().ends_with("kbd_backlight");
+    let keyboards = entries(Path::new(LAMPS)).filter(is_keyboard);
+    entries(Path::new(SCREENS))
+        .chain(keyboards)
+        .filter_map(|light| Some((number(&light, "brightness")?, light)))
+        .map(|(level, light)| (light, level))
+}
+
+pub fn keep_lights(change: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let before: Vec<_> = lights().collect();
+    change()?;
+    let changed = before
+        .into_iter()
+        .filter(|(light, level)| number(light, "brightness") != Some(*level));
+    for (light, level) in changed {
+        shine(&light, level)?;
+    }
+    Ok(())
+}
+
+pub fn ask_logind(action: &str) -> io::Result<()> {
     run(
         "busctl",
         &[
@@ -195,7 +238,7 @@ fn switch(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
-fn run(program: &str, arguments: &[&str]) -> io::Result<()> {
+pub fn run(program: &str, arguments: &[&str]) -> io::Result<()> {
     let status = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
@@ -208,7 +251,7 @@ fn run(program: &str, arguments: &[&str]) -> io::Result<()> {
     }
 }
 
-fn answer(program: &str, arguments: &[&str]) -> Option<String> {
+pub fn answer(program: &str, arguments: &[&str]) -> Option<String> {
     let output = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
@@ -221,7 +264,7 @@ fn answer(program: &str, arguments: &[&str]) -> Option<String> {
 impl Vitals {
     fn read() -> Self {
         Self {
-            battery: battery(Path::new("/sys/class/power_supply")),
+            battery: battery(Path::new(SUPPLIES)),
             network: network(Path::new("/sys/class/net")),
             volume: answer("wpctl", &["get-volume", SPEAKER]).and_then(|text| parse_volume(&text)),
             brightness: brightness(),
@@ -231,6 +274,13 @@ impl Vitals {
                 _ => None,
             }),
             bluetooth: bluetooth(),
+            joined: answer(
+                "nmcli",
+                &["-t", "-f", "TYPE,NAME", "connection", "show", "--active"],
+            )
+            .and_then(|text| parse_network(&text)),
+            paired: answer("bluetoothctl", &["devices", "Connected"])
+                .and_then(|text| parse_devices(&text)),
         }
     }
 
@@ -288,13 +338,25 @@ fn entries(folder: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|entry| entry.path())
 }
 
+pub fn has_battery() -> bool {
+    battery(Path::new(SUPPLIES)).is_some()
+}
+
+pub fn is_plugged() -> bool {
+    battery(Path::new(SUPPLIES)).is_none_or(|(_, plugged)| plugged)
+}
+
+pub fn charge() -> Option<(u32, bool)> {
+    battery(Path::new(SUPPLIES))
+}
+
 fn battery(folder: &Path) -> Option<(u32, bool)> {
     let is = |path: &Path, name: &str, wanted: &str| value(path, name).as_deref() == Some(wanted);
-    let percent = entries(folder)
-        .filter(|path| is(path, "type", "Battery") && !is(path, "scope", "Device"))
-        .find_map(|path| number(&path, "capacity"))?;
-    let plugged =
-        entries(folder).any(|path| is(&path, "type", "Mains") && is(&path, "online", "1"));
+    let (batteries, chargers): (Vec<_>, Vec<_>) = entries(folder)
+        .filter(|path| !is(path, "scope", "Device"))
+        .partition(|path| is(path, "type", "Battery"));
+    let percent = batteries.iter().find_map(|path| number(path, "capacity"))?;
+    let plugged = chargers.iter().any(|path| is(path, "online", "1"));
     Some((percent, plugged))
 }
 
@@ -322,6 +384,25 @@ fn parse_volume(text: &str) -> Option<(u32, bool)> {
     Some(((share * 100.0).round() as u32, text.contains("[MUTED]")))
 }
 
+fn parse_network(text: &str) -> Option<String> {
+    let name = text
+        .lines()
+        .find_map(|line| line.strip_prefix("802-11-wireless:"))?;
+    Some(name.replace("\\:", ":").replace("\\\\", "\\"))
+}
+
+fn parse_devices(text: &str) -> Option<String> {
+    let mut names = text.lines().filter_map(|line| {
+        let (_, name) = line.strip_prefix("Device ")?.split_once(' ')?;
+        Some(name.trim())
+    });
+    let first = names.next()?;
+    Some(match names.count() {
+        0 => first.into(),
+        more => format!("{first} +{more}"),
+    })
+}
+
 fn parse_bluetooth(text: &str) -> Option<bool> {
     match text.trim() {
         "b true" => Some(true),
@@ -342,6 +423,14 @@ mod tests {
         assert_eq!(parse_bluetooth("b true\n"), Some(true));
         assert_eq!(parse_bluetooth("b false\n"), Some(false));
         assert_eq!(parse_bluetooth(""), None);
+        let active = "loopback:lo\n802-11-wireless:Home\\: 5G\n";
+        assert_eq!(parse_network(active).as_deref(), Some("Home: 5G"));
+        assert_eq!(parse_network("bridge:docker0\n"), None);
+        assert_eq!(parse_devices(""), None);
+        let one = "Device 00:11:22:33:44:55 My Buds\n";
+        assert_eq!(parse_devices(one).as_deref(), Some("My Buds"));
+        let two = format!("{one}Device 00:11:22:33:44:66 Mouse\n");
+        assert_eq!(parse_devices(&two).as_deref(), Some("My Buds +1"));
     }
 
     #[test]
@@ -384,6 +473,34 @@ mod tests {
         vitals.battery = Some((80, true));
         vitals.network = Some("Wi-Fi");
         assert_eq!(vitals.summary(), "80% plugged in  ·  Wi-Fi");
+    }
+
+    #[test]
+    fn only_a_charger_of_the_computer_itself_counts_as_plugged_in() {
+        let folder = std::env::temp_dir().join(format!("euphony-supplies-{}", std::process::id()));
+        let supply = |name: &str, facts: &[(&str, &str)]| {
+            let supply = folder.join(name);
+            fs::create_dir_all(&supply).unwrap();
+            for (fact, value) in facts {
+                fs::write(supply.join(fact), format!("{value}\n")).unwrap();
+            }
+        };
+        supply("ADP0", &[("type", "Mains"), ("online", "0")]);
+        assert_eq!(battery(&folder), None);
+        let mouse = [("type", "Battery"), ("scope", "Device"), ("capacity", "7")];
+        supply("mouse", &mouse);
+        assert_eq!(battery(&folder), None);
+        supply("BAT0", &[("type", "Battery"), ("capacity", "63")]);
+        assert_eq!(battery(&folder), Some((63, false)));
+        let tablet = [("type", "Mains"), ("scope", "Device"), ("online", "1")];
+        supply("tablet", &tablet);
+        assert_eq!(battery(&folder), Some((63, false)));
+        supply("usb-c", &[("type", "USB"), ("online", "1")]);
+        assert_eq!(battery(&folder), Some((63, true)));
+        supply("usb-c", &[("online", "0")]);
+        supply("ADP0", &[("online", "1")]);
+        assert_eq!(battery(&folder), Some((63, true)));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

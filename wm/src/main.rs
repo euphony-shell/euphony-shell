@@ -1,7 +1,7 @@
 use std::{error::Error, process::ExitCode};
 
 use euphony_shell::{
-    config::{HEALTHY_AFTER, LOCK_AFTER, SHARE_SESSION, TERMINAL},
+    config::{HEALTHY_AFTER, SHARE_SESSION, TERMINAL},
     guard::Ward,
     hardware,
     lock::tell_session,
@@ -29,7 +29,8 @@ fn run(command: &str) -> Result<bool, Box<dyn Error>> {
     let (mut event_loop, mut state) = hardware::start()?;
     tell_session(false);
     state.start(Ward::Components);
-    state.lock_when_idle(LOCK_AFTER);
+    state.darken_when_idle(state.night_limit());
+    state.follow_mode();
     state.prove_health(HEALTHY_AFTER);
     state.launch(SHARE_SESSION);
     state.launch(command);

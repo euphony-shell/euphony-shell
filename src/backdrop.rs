@@ -87,6 +87,18 @@ impl Stage {
         (backdrop, content)
     }
 
+    pub fn sheet<State: StageEvents>(
+        &self,
+        queue: &QueueHandle<State>,
+        surface: &WlSurface,
+        content: &Content,
+    ) -> (WlSubsurface, WlSurface, WpViewport) {
+        let (subsurface, sheet) = self.subcompositor.create_subsurface(surface.clone(), queue);
+        subsurface.place_below(&content.surface);
+        let viewport = self.viewporter.get_viewport(&sheet, queue, Silent);
+        (subsurface, sheet, viewport)
+    }
+
     pub fn pane<State: StageEvents>(
         &self,
         queue: &QueueHandle<State>,

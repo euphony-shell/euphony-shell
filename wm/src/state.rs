@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     ffi::OsString,
+    os::fd::RawFd,
     process::{Command, Stdio},
     sync::{Arc, OnceLock},
     time::Instant,
@@ -32,6 +33,7 @@ use smithay::{
     },
     utils::{Clock, IsAlive, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
+        alpha_modifier::AlphaModifierState,
         compositor::{CompositorClientState, CompositorState},
         foreign_toplevel_list::ForeignToplevelListState,
         image_capture_source::{OutputCaptureSourceState, ToplevelCaptureSourceState},
@@ -51,13 +53,23 @@ use smithay::{
     xwayland::XWaylandClientData,
 };
 
+use euphony_ui::{
+    settings::{self, Choices},
+    shortcuts::{self, Held, Shortcuts},
+    style::{self, Style},
+    vitals::is_plugged,
+};
+
 use crate::{
+    anchor::Anchor,
+    choices,
     clients::{ask_size, change_state, keep_whole, surface_of, tell, unanswered_size},
-    config::{KEY_OPTIONS, KEY_REPEAT_DELAY, KEY_REPEAT_RATE},
+    config::KEY_OPTIONS,
     cursor,
     desks::Desks,
     doors::Doors,
     drag::Resizing,
+    film::{Film, Stock},
     focus::KeyFocus,
     frame::Scene,
     guard::Guard,
@@ -66,16 +78,20 @@ use crate::{
     lock::Lock,
     looks::Looks,
     motion::Motions,
+    night::Night,
     panels::{ABOVE, BELOW},
     previews::{Photo, trusted},
+    rank::step_down,
     remote::{Remote, Watchers},
     settings::Settings,
     snap::Preview,
     sprites::Gallery,
     stars::Stars,
     switcher::{Parallax, Recent},
-    themes::{self, Themes},
+    themes::Themes,
     titles::{Hit, Titles, below_title},
+    wallpaper::Wall,
+    windows::shift_memory,
     x11::X11,
 };
 
@@ -110,8 +126,17 @@ pub struct Euphony {
     pub guard: Guard,
     pub lock: Lock,
     pub idle: Idle,
+    pub anchor: Anchor,
+    pub night: Night,
     pub xwayland_shell_state: XWaylandShellState,
     pub themes: Themes,
+    pub wall: Wall,
+    pub style: Style,
+    pub choices: Choices,
+    pub shortcuts: Shortcuts,
+    pub learner: Option<RawFd>,
+    pub cycle_held: Held,
+    pub plugged: bool,
     pub looks: Looks,
     pub doors: Doors,
     pub titles: Titles,
@@ -120,6 +145,8 @@ pub struct Euphony {
     pub launching: Option<Instant>,
     pub super_alone: bool,
     pub photos: Vec<Photo>,
+    pub film: Option<Film>,
+    pub used_stock: Option<Stock>,
     pub capture_sessions: Vec<Session>,
     pub watchers: Watchers,
     pub popups: PopupManager,
@@ -137,6 +164,7 @@ pub struct Euphony {
     pub captures: ImageCopyCaptureState,
     _viewporter: ViewporterState,
     _single_pixels: SinglePixelBufferState,
+    _alpha: AlphaModifierState,
     _remote: Remote,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Euphony>,
@@ -178,15 +206,23 @@ impl Euphony {
             options: Some(KEY_OPTIONS.into()),
             ..Default::default()
         };
-        seat.add_keyboard(keys, KEY_REPEAT_DELAY, KEY_REPEAT_RATE)?;
+        let choices = settings::load();
+        let (delay, rate) = (choices.repeat_delay as i32, choices.repeat_rate as i32);
+        seat.add_keyboard(keys, delay, rate)?;
         seat.add_pointer();
 
         let socket = listen(&handle, display)?;
         let remote = Remote::listen(&handle, &socket)?;
         let x11 = X11::new(&handle);
         let themes = Themes::new();
-        if let Err(error) = themes::watch(&handle) {
-            eprintln!("theme changes need a restart: {error}");
+        let wall = Wall::listen(&handle);
+        let style = style::wear();
+        let mut titles = Titles::default();
+        if style.font.is_some() {
+            titles.write_with(style.font.as_ref());
+        }
+        if let Err(error) = choices::watch(&handle) {
+            eprintln!("theme and settings changes need a restart: {error}");
         }
         Ok(Self {
             handle,
@@ -207,15 +243,24 @@ impl Euphony {
             shade: Id::new(),
             stars: Stars::default(),
             themes,
+            wall,
+            style,
+            choices,
+            shortcuts: shortcuts::load().0,
+            learner: None,
+            cycle_held: Held::default(),
+            plugged: is_plugged(),
             gallery: Gallery::default(),
             x11,
             xwayland_shell_state: XWaylandShellState::new::<Self>(&dh),
             guard: Guard::default(),
             lock: Lock::new(&dh),
             idle: Idle::new(&dh),
+            anchor: Anchor::default(),
+            night: Night::default(),
             looks: Looks::default(),
             doors: Doors::default(),
-            titles: Titles::default(),
+            titles,
             settings: Settings::prepare()
                 .inspect_err(|error| eprintln!("applications keep their own buttons: {error}"))
                 .ok(),
@@ -223,6 +268,8 @@ impl Euphony {
             launching: None,
             super_alone: false,
             photos: Vec::new(),
+            film: None,
+            used_stock: None,
             capture_sessions: Vec::new(),
             watchers: Watchers::default(),
             popups: PopupManager::default(),
@@ -240,6 +287,7 @@ impl Euphony {
             captures: ImageCopyCaptureState::new_with_filter::<Self, _>(&dh, is_trusted),
             _viewporter: ViewporterState::new::<Self>(&dh),
             _single_pixels: SinglePixelBufferState::new::<Self>(&dh),
+            _alpha: AlphaModifierState::new::<Self>(&dh),
             _remote: remote,
             xdg_shell_state: XdgShellState::new_with_capabilities::<Self>(
                 &dh,
@@ -270,7 +318,15 @@ impl Euphony {
         self.choose_x11_screen();
         self.settle_hold();
         self.keep_locked();
+        self.anchor_memory();
         self.develop_photos();
+        self.go_on_filming();
+        if self.night.is_dark() {
+            self.darken_screens();
+        }
+        if self.night.has_just_fallen() && self.choices.lock_when_off {
+            self.lock_screen();
+        }
         self.inform_watchers();
         if let Err(error) = self.display.flush_clients() {
             eprintln!("cannot send to applications: {error}");
@@ -292,14 +348,19 @@ impl Euphony {
             )
             .stdin(Stdio::null())
             .stdout(Stdio::null());
+        step_down(&mut command);
         command
     }
 
     pub fn launch(&self, command: &str) {
+        self.launch_with(&format!("{command} &"), &[]);
+    }
+
+    pub fn launch_with(&self, command: &str, words: &[&str]) {
         let child = self
             .command("sh")
-            .arg("-c")
-            .arg(format!("{command} &"))
+            .args(["-c", command])
+            .args(words)
             .status();
         if let Err(error) = child {
             eprintln!("cannot start {command}: {error}");
@@ -324,19 +385,23 @@ impl Euphony {
         self.advance_parallax();
         self.doors.advance(now);
         self.advance_theme();
+        self.advance_wallpaper();
         self.titles.advance(now);
         self.advance_lock();
+        self.night.advance(now);
     }
 
     pub fn animating(&self) -> bool {
         !self.motions.is_empty()
             || self.lock.moving()
+            || self.night.moving()
             || self.desks.sliding()
             || self.preview_moving()
             || self.stars.moving()
             || self.titles.moving()
             || self.doors.moving()
             || self.themes.moving()
+            || self.wall.moving()
             || self.parallax.as_ref().is_some_and(Parallax::moving)
     }
 
@@ -355,6 +420,7 @@ impl Euphony {
             preview: self.preview.as_ref(),
             stars: &self.stars,
             gallery: &self.gallery,
+            wall: &self.wall,
             menus: &self.x11.menus,
             looks: &self.looks,
             doors: &self.doors,
@@ -362,6 +428,7 @@ impl Euphony {
             parallax: self.parallax.as_ref(),
             shade: &self.shade,
             lock: &self.lock,
+            night: &self.night,
         }
     }
 
@@ -518,11 +585,13 @@ impl Euphony {
         self.motions.clear();
         let mut pointer = self.pointer_location();
         let mut moved = Vec::new();
+        let mut shifts = Vec::new();
         for (output, corner) in layout {
             let Some(before) = self.space.output_geometry(output) else {
                 continue;
             };
             let shift = *corner - before.loc;
+            shifts.push((before, shift));
             if before.to_f64().contains(self.pointer_location()) {
                 pointer += shift.to_f64();
             }
@@ -533,6 +602,9 @@ impl Euphony {
                     moved.push((window.clone(), place + shift));
                 }
             }
+        }
+        for window in self.every_window() {
+            shift_memory(&window, &shifts);
         }
         for (output, corner) in layout {
             output.change_current_state(None, None, None, Some(*corner));
@@ -562,6 +634,7 @@ impl Euphony {
                 }
             }
         }
+        self.screen_lost(output);
         self.close_panels(output);
         output.leave_all();
         self.space.unmap_output(output);
