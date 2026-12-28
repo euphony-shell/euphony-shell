@@ -1,5 +1,6 @@
 use std::{
     ffi::{c_char, c_int, c_long},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,6 +31,8 @@ const MONTHS: [&str; 12] = [
 
 const DAY: i64 = 86_400;
 
+static TWELVE_HOUR: AtomicBool = AtomicBool::new(false);
+
 #[repr(C)]
 struct Tm {
     sec: c_int,
@@ -47,6 +50,10 @@ struct Tm {
 
 unsafe extern "C" {
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+}
+
+pub fn count_to_twelve(twelve: bool) {
+    TWELVE_HOUR.store(twelve, Relaxed);
 }
 
 fn now() -> Option<i64> {
@@ -119,7 +126,24 @@ impl LocalTime {
     }
 
     pub fn time_label(&self) -> String {
-        format!("{:02}:{:02}", self.hour, self.minute)
+        let (time, half) = self.time_parts();
+        match half {
+            "" => time,
+            _ => format!("{time} {half}"),
+        }
+    }
+
+    pub fn time_parts(&self) -> (String, &'static str) {
+        self.told(TWELVE_HOUR.load(Relaxed))
+    }
+
+    fn told(&self, twelve: bool) -> (String, &'static str) {
+        if !twelve {
+            return (format!("{:02}:{:02}", self.hour, self.minute), "");
+        }
+        let half = if self.hour < 12 { "AM" } else { "PM" };
+        let hour = (self.hour + 11) % 12 + 1;
+        (format!("{hour}:{:02}", self.minute), half)
     }
 
     pub fn weekday_name(&self) -> &'static str {
@@ -181,6 +205,22 @@ mod tests {
             hour: 9,
             minute: 5,
         }
+    }
+
+    #[test]
+    fn twelve_hours_know_noon_and_midnight() {
+        let told = |hour| {
+            let time = LocalTime {
+                hour,
+                ..date(2026, 11, 27, 6)
+            };
+            let (time, half) = time.told(true);
+            format!("{} {half}", time.split(':').next().unwrap())
+        };
+        assert_eq!([0, 1, 11].map(told), ["12 AM", "1 AM", "11 AM"]);
+        assert_eq!([12, 13, 23].map(told), ["12 PM", "1 PM", "11 PM"]);
+        let time = date(2026, 11, 27, 6);
+        assert_eq!(time.told(false).1, "");
     }
 
     #[test]

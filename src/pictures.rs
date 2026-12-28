@@ -25,6 +25,8 @@ use crate::{
 const ENDINGS: [&str; 8] = ["jpg", "jpeg", "png", "webp", "avif", "jxl", "bmp", "tiff"];
 const PAINTERS: usize = 4;
 
+type Job = (PathBuf, Option<PathBuf>, (u32, u32));
+
 pub enum Heard {
     Shelf(Vec<PathBuf>),
     Tile(PathBuf, Picture),
@@ -38,7 +40,7 @@ pub struct Pictures {
     wake: Waker,
     left: Arc<AtomicBool>,
     busy: bool,
-    next: Option<(Option<PathBuf>, (u32, u32))>,
+    waiting: Vec<Job>,
     picker: Option<Child>,
 }
 
@@ -85,9 +87,14 @@ pub fn let_go(file: &Path, picture: &Path) -> io::Result<()> {
     rewrite(file, &kept)
 }
 
-fn shelf(kept: Vec<PathBuf>, worn: Option<PathBuf>) -> Vec<PathBuf> {
-    let worn = worn.filter(|worn| !kept.contains(worn));
-    let mut shelf: Vec<PathBuf> = worn.into_iter().chain(kept).collect();
+fn shelf(kept: Vec<PathBuf>, worn: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut shelf: Vec<PathBuf> = Vec::new();
+    for worn in worn {
+        if !kept.contains(&worn) && !shelf.contains(&worn) {
+            shelf.push(worn);
+        }
+    }
+    shelf.extend(kept);
     shelf.retain(|path| path.is_file());
     shelf
 }
@@ -111,12 +118,12 @@ impl Pictures {
             wake,
             left: Arc::default(),
             busy: false,
-            next: None,
+            waiting: Vec::new(),
             picker: None,
         }
     }
 
-    pub fn look(&mut self, kept: Vec<PathBuf>, worn: Option<PathBuf>, known: HashSet<PathBuf>) {
+    pub fn look(&mut self, kept: Vec<PathBuf>, worn: Vec<PathBuf>, known: HashSet<PathBuf>) {
         self.left.store(true, Ordering::Relaxed);
         self.left = Arc::default();
         let (tell, wake, left) = (self.tell.clone(), self.wake.clone(), self.left.clone());
@@ -150,7 +157,8 @@ impl Pictures {
 
     pub fn hang(&mut self, picture: Option<PathBuf>, size: (u32, u32), file: &Path) {
         if self.busy {
-            self.next = Some((picture, size));
+            self.waiting.retain(|(waiting, ..)| waiting != file);
+            self.waiting.push((file.to_owned(), picture, size));
             return;
         }
         self.busy = true;
@@ -197,7 +205,7 @@ impl Pictures {
         }
     }
 
-    pub fn news(&mut self, file: &Path) -> Option<Heard> {
+    pub fn news(&mut self) -> Option<Heard> {
         loop {
             let heard = self.heard.try_recv().ok()?;
             if matches!(heard, Heard::Picked(_)) {
@@ -205,8 +213,9 @@ impl Pictures {
             }
             if matches!(heard, Heard::Hung(_)) {
                 self.busy = false;
-                if let Some((picture, size)) = self.next.take() {
-                    self.hang(picture, size, file);
+                if !self.waiting.is_empty() {
+                    let (file, picture, size) = self.waiting.remove(0);
+                    self.hang(picture, size, &file);
                     continue;
                 }
             }
@@ -259,12 +268,12 @@ mod tests {
         fs::write(&two, "").unwrap();
         let kept = vec![one.clone(), lost.clone()];
         let both = [two.clone(), one.clone()];
-        assert_eq!(shelf(kept.clone(), Some(two)), both);
+        assert_eq!(shelf(kept.clone(), vec![two.clone(), two]), both);
         assert_eq!(
-            shelf(kept.clone(), Some(one.clone())),
+            shelf(kept.clone(), vec![one.clone()]),
             std::slice::from_ref(&one)
         );
-        assert_eq!(shelf(kept, Some(lost)), [one]);
+        assert_eq!(shelf(kept, vec![lost]), [one]);
         fs::remove_dir_all(folder).unwrap();
     }
 }

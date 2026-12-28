@@ -14,6 +14,7 @@ use std::{
 use crate::{apps::data_folders, image::Image, paths::address, pngs};
 
 const SIDE: u32 = 128;
+const LARGEST: u32 = 512;
 const FOLDERS: [&str; 3] = ["normal", "large", "x-large"];
 const PNG: &str = "image/png";
 const QUICK: u64 = 256 << 10;
@@ -55,8 +56,8 @@ impl Thumbs {
 
     pub fn find(&self, path: &Path, changed: i64, kind: &str) -> Option<Image> {
         let address = address(path);
-        let name = format!("{}.png", hex(md5(address.as_bytes())));
-        if let Some(image) = self.recall(&name, &changed.to_string()) {
+        let name = name_of(&address);
+        if let Some(image) = self.recall(&FOLDERS, &name, changed, SIDE) {
             return Some(image);
         }
         let image = self.make(path, kind, SIDE)?;
@@ -68,6 +69,12 @@ impl Thumbs {
             eprintln!("cannot keep a thumbnail: {error}");
         }
         Some(image)
+    }
+
+    pub fn glance(&self, path: &Path, changed: i64) -> Option<Image> {
+        let mut folders = FOLDERS;
+        folders.reverse();
+        self.recall(&folders, &name_of(&address(path)), changed, LARGEST)
     }
 
     pub fn make(&self, path: &Path, kind: &str, side: u32) -> Option<Image> {
@@ -102,13 +109,13 @@ impl Thumbs {
         image
     }
 
-    fn recall(&self, name: &str, changed: &str) -> Option<Image> {
-        FOLDERS.iter().find_map(|folder| {
+    fn recall(&self, folders: &[&str], name: &str, changed: i64, side: u32) -> Option<Image> {
+        folders.iter().find_map(|folder| {
             let source = pngs::open(&self.kept.join(folder).join(name))?;
-            if pngs::note(&source, "Thumb::MTime")? != changed {
+            if pngs::note(&source, "Thumb::MTime")? != changed.to_string() {
                 return None;
             }
-            pngs::shrink(source, (SIDE as f32, SIDE as f32))
+            pngs::shrink(source, (side as f32, side as f32))
         })
     }
 
@@ -140,6 +147,10 @@ impl Thumbs {
         }
         Ok(())
     }
+}
+
+fn name_of(address: &str) -> String {
+    format!("{}.png", hex(md5(address.as_bytes())))
 }
 
 fn draft() -> io::Result<PathBuf> {

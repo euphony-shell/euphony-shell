@@ -19,6 +19,10 @@ pub fn locate(file: &str) -> Option<PathBuf> {
         .map(|directory| directory.join(file))
 }
 
+pub fn runtime(file: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(file))
+}
+
 pub fn read_from(path: &Path) -> Option<Vec<String>> {
     let content = fs::read_to_string(path).ok()?;
     let ids = content.lines().map(str::trim).filter(|id| !id.is_empty());

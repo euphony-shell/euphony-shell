@@ -1,6 +1,7 @@
 use std::{io, ops::RangeInclusive, str::FromStr};
 
 use crate::{
+    clock,
     config::{
         FARTHEST_SCREEN, IDLE_MINUTES, POINTER_SPEEDS, REPEAT_DELAYS, REPEAT_RATES, SETTINGS_FILE,
         WHEEL_SPEEDS,
@@ -16,6 +17,7 @@ pub type Layout = Vec<(String, (i32, i32))>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choices {
     pub screens: Vec<Layout>,
+    pub main_screen: Option<String>,
     pub mode: Mode,
     pub battery_mode: Mode,
     pub screens_off: Option<u32>,
@@ -29,12 +31,14 @@ pub struct Choices {
     pub tap_to_click: bool,
     pub repeat_delay: u32,
     pub repeat_rate: u32,
+    pub twelve_hour: bool,
 }
 
 impl Default for Choices {
     fn default() -> Self {
         Self {
             screens: Vec::new(),
+            main_screen: None,
             mode: Mode::Balanced,
             battery_mode: Mode::Balanced,
             screens_off: Some(10),
@@ -48,6 +52,7 @@ impl Default for Choices {
             tap_to_click: true,
             repeat_delay: 600,
             repeat_rate: 25,
+            twelve_hour: false,
         }
     }
 }
@@ -59,6 +64,18 @@ pub fn load() -> Choices {
         eprintln!("the settings ignore {problem:?}");
     }
     choices
+}
+
+pub fn follow_clock() {
+    clock::count_to_twelve(load().twelve_hour);
+}
+
+fn hours(value: &str) -> Option<bool> {
+    match value {
+        "12" => Some(true),
+        "24" => Some(false),
+        _ => None,
+    }
 }
 
 fn switch(value: &str) -> Option<bool> {
@@ -92,6 +109,12 @@ fn layout(value: &str) -> Option<Layout> {
         layout.push((name.to_owned(), (place(x)?, place(y)?)));
     }
     (!layout.is_empty()).then_some(layout)
+}
+
+fn word(value: &str) -> Option<String> {
+    let mut words = value.split_whitespace();
+    let first = words.next()?;
+    words.next().is_none().then(|| first.to_owned())
 }
 
 fn is_for(layout: &Layout, screens: &[&str]) -> bool {
@@ -145,6 +168,7 @@ impl Choices {
         let value = value.trim();
         match name.trim() {
             "screens" => self.remember_screens(layout(value)?),
+            "main-screen" => self.main_screen = Some(word(value)?),
             "mode" => self.mode = Mode::named(value)?,
             "battery-mode" => self.battery_mode = Mode::named(value)?,
             "screens-off" => self.screens_off = wait(value)?,
@@ -158,6 +182,7 @@ impl Choices {
             "tap-to-click" => self.tap_to_click = switch(value)?,
             "repeat-delay" => self.repeat_delay = within(value, &REPEAT_DELAYS)?,
             "repeat-rate" => self.repeat_rate = within(value, &REPEAT_RATES)?,
+            "clock" => self.twelve_hour = hours(value)?,
             _ => return None,
         }
         Some(())
@@ -178,6 +203,8 @@ impl Choices {
                 format!("screens ={}", places.collect::<String>())
             })
             .collect();
+        let main = self.main_screen.iter();
+        lines.extend(main.map(|name| format!("main-screen = {name}")));
         lines.extend([
             format!("mode = {}", self.mode.name()),
             format!("battery-mode = {}", self.battery_mode.name()),
@@ -192,6 +219,7 @@ impl Choices {
             format!("tap-to-click = {}", switch(self.tap_to_click)),
             format!("repeat-delay = {}", self.repeat_delay),
             format!("repeat-rate = {}", self.repeat_rate),
+            format!("clock = {}", if self.twelve_hour { "12" } else { "24" }),
         ]);
         lines
     }
@@ -213,6 +241,7 @@ mod tests {
                 vec![("eDP-1".into(), (0, 0))],
                 vec![("HDMI-A-1".into(), (0, 0)), ("eDP-1".into(), (-300, 1080))],
             ],
+            main_screen: Some("HDMI-A-1".into()),
             mode: Mode::Maximum,
             battery_mode: Mode::Saver,
             screens_off: None,
@@ -226,6 +255,7 @@ mod tests {
             tap_to_click: false,
             repeat_delay: 250,
             repeat_rate: 40,
+            twelve_hour: true,
         }
     }
 
@@ -267,7 +297,10 @@ mod tests {
             "tap-to-click = 1",
             "repeat-delay = 99999999999",
             "repeat-rate = 0",
+            "clock = 13",
             "screens =",
+            "main-screen =",
+            "main-screen = HDMI-A-1 eDP-1",
             "screens = HDMI-A-1",
             "screens = HDMI-A-1 0",
             "screens = HDMI-A-1 0,0 HDMI-A-1 1920,0",

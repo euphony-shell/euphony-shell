@@ -11,7 +11,7 @@ use cosmic_text::Weight;
 use crate::{
     app::{App, Hand, Key, Point, Screen, Turn, Waker},
     config::{INK_CHOSEN, PHOTO_DETAIL, PHOTO_ROOM, PHOTO_STEP, PHOTO_ZOOM},
-    darkroom::{self, Darkroom, Print},
+    darkroom::{self, Darkroom, Grade, Print},
     facts::sides,
     folder::natural,
     form::{Form, Kind, Place},
@@ -87,6 +87,9 @@ struct View {
 pub struct Photo {
     paths: Vec<PathBuf>,
     at: usize,
+    seen: Option<usize>,
+    drafted: bool,
+    sharpening: bool,
     way: f32,
     room: Darkroom,
     size: (f32, f32),
@@ -175,6 +178,9 @@ impl Photo {
         let mut photo = Self {
             paths,
             at,
+            seen: None,
+            drafted: false,
+            sharpening: false,
             way: 1.0,
             room: Darkroom::new(wake.clone()),
             size: (0.0, 0.0),
@@ -232,9 +238,13 @@ impl Photo {
         self.title = Some(name.to_string_lossy().into_owned());
         self.pending = true;
         self.room.want(path, self.limit);
-        let next = self.at.checked_add_signed(self.way as isize);
-        self.room
-            .expect(next.and_then(|next| self.paths.get(next)), self.limit);
+        let way = if self.way < 0.0 { -1 } else { 1 };
+        let near = [way, -way].map(|step| {
+            let at = self.at.checked_add_signed(step);
+            at.and_then(|at| self.paths.get(at))
+        });
+        let near: Vec<&Path> = near.into_iter().flatten().map(PathBuf::as_path).collect();
+        self.room.expect(&near, self.limit);
     }
 
     fn go_to(&mut self, at: usize) {
@@ -263,17 +273,80 @@ impl Photo {
         }
     }
 
+    fn is_on_the_way(&self, path: &Path) -> Option<usize> {
+        let seen = self.seen?;
+        let (low, high) = (seen.min(self.at), seen.max(self.at));
+        let between =
+            (low + 1..high).find(|at| self.paths.get(*at).is_some_and(|it| it == path))?;
+        (!self.quiet && self.steps.is_empty()).then_some(between)
+    }
+
+    fn pass(&mut self, at: usize, print: Print) {
+        self.seen = Some(at);
+        self.drafted = false;
+        self.turn_to(View {
+            size: print.size,
+            picture: print.picture,
+            first: None,
+        });
+    }
+
+    fn turn_to(&mut self, view: View) {
+        let begins = self.view.is_none();
+        let turned = self.turned.value.clamp(0.0, 1.0);
+        if begins || self.old.is_none() || turned > 0.5 {
+            self.old = self.view.replace(view);
+            self.turned.jump(0.0);
+        } else {
+            self.view = Some(view);
+        }
+        self.sharpening = false;
+        self.fine = None;
+        self.spin.jump(0.0);
+        self.mirror.iter_mut().for_each(|it| it.jump(1.0));
+        self.reflect();
+        self.seam = None;
+        self.turned.set_target(1.0);
+        if begins {
+            self.way = 0.0;
+        }
+        self.zoom.jump(1.0);
+        self.pan.iter_mut().for_each(|pan| pan.jump(0.0));
+    }
+
+    fn sharpen(&mut self, view: View) {
+        if self.old.is_none() {
+            self.old = self.view.replace(view);
+            self.sharpening = true;
+            self.turned.jump(0.0);
+            self.turned.set_target(1.0);
+        } else {
+            self.view = Some(view);
+        }
+        self.reflect();
+    }
+
     fn receive(&mut self, print: Print) {
-        let current = self.paths.get(self.at) == Some(&print.path);
-        if !current {
+        if self.paths.get(self.at) != Some(&print.path) {
+            let passed = self.is_on_the_way(&print.path);
+            if let Some(at) = passed.filter(|_| print.grade != Grade::Fine) {
+                self.pass(at, print);
+            }
             return;
         }
-        if print.fine {
+        if print.grade == Grade::Fine {
             if self.zoom.target() > 1.0 || has_cut(&self.steps) {
                 let picture = print.picture.map(|picture| bake(picture, &self.steps));
                 self.fine = picture;
                 self.refined.jump(0.0);
                 self.refined.set_target(1.0);
+            }
+            return;
+        }
+        if print.grade == Grade::Draft {
+            if self.pending && self.seen != Some(self.at) && !self.quiet {
+                self.pass(self.at, print);
+                self.drafted = true;
             }
             return;
         }
@@ -289,24 +362,18 @@ impl Photo {
             first,
         };
         if std::mem::take(&mut self.quiet) {
+            self.seen = Some(self.at);
+            self.drafted = false;
             self.view = Some(view);
             self.reflect();
             return;
         }
-        let begins = self.view.is_none();
-        self.old = self.view.replace(view);
-        self.fine = None;
-        self.spin.jump(0.0);
-        self.mirror.iter_mut().for_each(|it| it.jump(1.0));
-        self.reflect();
-        self.seam = None;
-        self.turned.jump(0.0);
-        self.turned.set_target(1.0);
-        if begins {
-            self.way = 0.0;
+        let drafted = std::mem::take(&mut self.drafted);
+        if self.seen.replace(self.at) == Some(self.at) && drafted {
+            self.sharpen(view);
+        } else {
+            self.turn_to(view);
         }
-        self.zoom.jump(1.0);
-        self.pan.iter_mut().for_each(|pan| pan.jump(0.0));
     }
 
     fn whole(&self) -> Frame {
@@ -929,10 +996,18 @@ impl App for Photo {
         sheet.panel(self.whole(), 0.0, ground(self.awake.value), 1.0);
         let turned = self.turned.value.clamp(0.0, 1.0);
         if let Some(old) = self.old.as_ref().filter(|_| turned < 1.0) {
-            self.draw_view(sheet, old, -self.way * TURN * turned, 1.0 - turned);
+            if self.sharpening {
+                self.draw_view(sheet, old, 0.0, 1.0);
+            } else {
+                self.draw_view(sheet, old, -self.way * TURN * turned, 1.0 - turned);
+            }
         }
         if let Some(view) = &self.view {
-            let slide = self.way * TURN * (1.0 - turned);
+            let slide = if self.sharpening {
+                0.0
+            } else {
+                self.way * TURN * (1.0 - turned)
+            };
             self.draw_view(sheet, view, slide, turned);
         } else if self.paths.is_empty() {
             let look = style(14.0, Weight::MEDIUM, theme().muted, Align::Center);
@@ -1300,6 +1375,50 @@ mod tests {
         assert!(!album.desk.app.closed());
         album.desk.keys(&[Key::Close]);
         assert!(album.desk.app.closed());
+    }
+
+    #[test]
+    fn flipping_quickly_shows_the_pictures_on_the_way_and_ends_at_the_last() {
+        let mut album = Album::new("flip", "pic 1.png");
+        let first = quarters(&album.folder, "page 01.jpg");
+        let large = album.folder.join("large.jpg");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-i"])
+            .args([&first])
+            .args(["-vf", "scale=4000:2000"])
+            .args([&large])
+            .status();
+        assert!(made.unwrap().success());
+        for page in 1..=30 {
+            fs::copy(&large, album.folder.join(format!("page {page:02}.jpg"))).unwrap();
+        }
+        fs::remove_file(large).unwrap();
+        album.desk = Desk::new(Photo::new(Arc::new(|| {}), &first));
+        album.sees("page 01.jpg", (4000, 2000));
+        let from = album.desk.app.at;
+        let mut passed = Vec::new();
+        for _ in 0..29 {
+            album.desk.app.key(Key::Right);
+            for _ in 0..6 {
+                album.desk.app.woken();
+                album.desk.frame();
+                thread::sleep(Duration::from_millis(7));
+            }
+            let seen = album.desk.app.seen.unwrap();
+            if passed.last() != Some(&seen) {
+                passed.push(seen);
+            }
+        }
+        let begun = Instant::now();
+        album.until(|photo| !photo.pending);
+        println!("passed {passed:?}, then {:?}", begun.elapsed());
+        assert!(passed.is_sorted() && passed.len() >= 2, "{passed:?}");
+        assert_eq!(album.desk.app.seen, Some(from + 29));
+        for key in [Key::Left, Key::Right, Key::Left] {
+            album.desk.app.key(key);
+            album.desk.app.woken();
+        }
+        album.until(|photo| !photo.pending && photo.seen == Some(from + 28));
     }
 
     #[test]

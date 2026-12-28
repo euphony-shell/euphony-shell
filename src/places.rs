@@ -56,6 +56,19 @@ impl Area {
     }
 }
 
+pub fn is_built_in(name: &str) -> bool {
+    ["eDP", "LVDS", "DSI"]
+        .iter()
+        .any(|kind| name.starts_with(kind))
+}
+
+pub fn main_screen<T: AsRef<str>>(wanted: Option<&str>, names: &[T]) -> Option<usize> {
+    let mut each = names.iter().map(AsRef::as_ref);
+    let chosen = wanted.and_then(|wanted| each.position(|name| name == wanted));
+    let laptop = || names.iter().position(|name| is_built_in(name.as_ref()));
+    chosen.or_else(laptop).or((!names.is_empty()).then_some(0))
+}
+
 fn along(at: i32, length: i32, (start, other): (i32, i32), pull: i32) -> i32 {
     let far = start + other - length;
     let line = [start, far, start + (other - length) / 2]
@@ -136,6 +149,17 @@ pub fn arrange(saved: &[Layout], screens: &[(String, (i32, i32))]) -> Vec<Area> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_laptop_stands_in_for_a_missing_main_screen() {
+        let both = ["HDMI-A-1", "eDP-1"];
+        assert_eq!(main_screen(Some("HDMI-A-1"), &both), Some(0));
+        assert_eq!(main_screen(Some("eDP-1"), &both), Some(1));
+        assert_eq!(main_screen(None, &both), Some(1));
+        assert_eq!(main_screen(Some("HDMI-A-1"), &["DP-2", "eDP-1"]), Some(1));
+        assert_eq!(main_screen(Some("HDMI-A-1"), &["DP-2", "DP-3"]), Some(0));
+        assert_eq!(main_screen::<&str>(Some("eDP-1"), &[]), None);
+    }
 
     const FULL: (i32, i32) = (1920, 1080);
 

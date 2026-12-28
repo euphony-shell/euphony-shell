@@ -230,6 +230,9 @@ impl Euphony {
                     return FilterResult::Intercept(Some(Shortcut::StopCycling));
                 }
                 let allowed = |action: &Shortcut| {
+                    if state.login.is_some() {
+                        return matches!(action, Shortcut::Quit | Shortcut::Terminal(_));
+                    }
                     !commanded
                         || matches!(
                             action,

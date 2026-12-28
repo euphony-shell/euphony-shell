@@ -1,0 +1,37 @@
+#!/bin/bash
+here=$(dirname "$(realpath "$0")")
+patience=${EUPHONY_LOGIN_PATIENCE:-10}
+export PATH=$here:$PATH
+export XDG_CONFIG_HOME=${EUPHONY_LOGIN_DATA:-/var/lib/euphony-login}
+export EUPHONY_HEALTH_MARK=/dev/stdout
+EUPHONY_LOGIN_ACCOUNT=$(cat "$here/account") || exit 1
+export EUPHONY_LOGIN_ACCOUNT
+exec 2> >(exec logger -t euphony-login)
+
+stop() {
+    kill "$wm" 2> /dev/null
+    for _ in {1..30}; do
+        kill -0 "$wm" 2> /dev/null || return
+        sleep 0.1
+    done
+    kill -9 "$wm"
+}
+
+trap 'stop; exit 0' TERM INT HUP
+
+give_up() {
+    echo "$1, COSMIC takes over" >&2
+    stop
+    timeout 3 euphony-ui login cancel
+    exit 1
+}
+
+exec 3< <(exec setpriv --pdeathsig TERM "$here/euphony-shell" login)
+wm=$!
+word=
+read -r -t "$patience" -u 3 word
+[ "$word" = ready ] || give_up "the login screen did not open"
+while read -r -u 3 word; do :; done
+wait "$wm"
+status=$?
+[ "$status" = 0 ] || give_up "the login screen ended with $status"

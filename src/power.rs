@@ -9,7 +9,7 @@ use crate::{
 
 const EDGE: f32 = 32.0;
 const GAP: f32 = 10.0;
-const SURE: &str = "Click again";
+pub const SURE: &str = "Click again";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Power {
@@ -26,7 +26,7 @@ impl Power {
         matches!(self, Self::Restart | Self::ShutDown)
     }
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Lock => "Lock",
             Self::Suspend => "Suspend",

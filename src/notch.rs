@@ -1,13 +1,13 @@
 use cosmic_text::Weight;
-use tiny_skia::{Path, PathBuilder};
+use tiny_skia::{Path, PathBuilder, Transform};
 
 use crate::{
     canvas::Canvas,
     clock::LocalTime,
     config::{
-        CHOOSING_WIDTH, COLLAPSED, DOT_RADIUS, DOT_STEP, DOTS_AWAY, DOTS_VISIBLE, EXPANDED,
-        FILM_COLOR, LEVEL_SIZE, NOTE_ICON, NOTE_LINES, NOTE_RADIUS, NOTE_WIDTH, PAGE_SLIDE, Rgba,
-        SWELL, Shape, TILE_SIZE, TITLE_LEFT,
+        CHOOSING_WIDTH, COLLAPSED, DOT_RADIUS, DOT_STEP, DOTS_AWAY, DOTS_AWAY_FROM_HALF,
+        DOTS_VISIBLE, EXPANDED, FILM_COLOR, GREETING_WIDTH, LEVEL_SIZE, NOTE_ICON, NOTE_LINES,
+        NOTE_RADIUS, NOTE_WIDTH, PAGE_SLIDE, Rgba, SWELL, Shape, TITLE_LEFT,
     },
     controls::{self, Lights},
     gate,
@@ -65,6 +65,7 @@ pub struct Look<'a> {
     pub share: f32,
     pub film: Film<'a>,
     pub live: Live<'a>,
+    pub lock: [f32; 3],
 }
 
 pub struct Film<'a> {
@@ -114,6 +115,21 @@ pub fn shape_at(progress: f32) -> Shape {
     }
 }
 
+pub fn padlock((x, y): (f32, f32), shackle: f32) -> ([f32; 4], Option<Path>) {
+    let mut path = PathBuilder::new();
+    path.move_to(x - 4.0, y - 0.5);
+    path.line_to(x - 4.0, y - 4.0);
+    path.cubic_to(x - 4.0, y - 9.3, x + 4.0, y - 9.3, x + 4.0, y - 4.0);
+    path.line_to(x + 4.0, y - 0.5);
+    let ring = path
+        .finish()
+        .and_then(|path| {
+            path.transform(Transform::from_rotate_at(28.0 * shackle, x + 4.0, y - 1.0))
+        })
+        .and_then(|path| path.transform(Transform::from_translate(0.0, -1.6 * shackle)));
+    ([x - 6.0, y - 1.0, 12.0, 8.5], ring)
+}
+
 pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) {
     let top = -look.away * (COLLAPSED.height + HIDING);
     let lean = look.side * (1.0 - look.wide.clamp(0.0, 1.0));
@@ -131,9 +147,13 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         panel.radius += (NOTE_RADIUS - panel.radius) * noted;
     }
     let tiled = look.live.tiles.iter().sum::<f32>() * (1.0 - look.open.clamp(0.0, 1.0));
-    panel.width += (TILE_SIZE.0 - panel.width) * tiled;
-    panel.height += (TILE_SIZE.1 - panel.height) * tiled;
+    let (across, down) = look.live.tile_size();
+    panel.width += (across - panel.width) * tiled;
+    panel.height += (down - panel.height) * tiled;
     panel.radius += (NOTE_RADIUS - panel.radius) * tiled;
+    let [pad, greet, shackle] = look.lock;
+    let closed_now = 1.0 - (look.open + tiled + noted).clamp(0.0, 1.0);
+    panel.width += (GREETING_WIDTH - panel.width) * greet * closed_now;
     let measuring = look.measuring * (1.0 - look.open.clamp(0.0, 1.0));
     if look.level.is_some() {
         let (width, height) = LEVEL_SIZE;
@@ -179,20 +199,41 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         let position = (center, top + COLLAPSED.height / 2.0);
         text.draw(canvas, look.title, position, style, choosing);
     }
-    let collapsed = (1.0 - look.open * 3.0).clamp(0.0, 1.0)
+    let bare = (1.0 - look.open * 3.0).clamp(0.0, 1.0)
         * (1.0 - choosing)
         * (1.0 - noted * 3.0).clamp(0.0, 1.0)
-        * (1.0 - tiled * 3.0).clamp(0.0, 1.0)
         * calm;
+    let unlocked = (1.0 - pad * 1.6).clamp(0.0, 1.0);
+    let quiet = (1.0 - tiled * 3.0).clamp(0.0, 1.0);
+    let collapsed = bare * unlocked * quiet;
+    let locked = (pad * 1.4 - 0.3).clamp(0.0, 1.0) * bare * quiet;
+    if locked > 0.0 {
+        let x = center + (left + 27.0 - center) * greet;
+        let middle = top + COLLAPSED.height / 2.0;
+        let ink = theme().text;
+        let (body, ring) = padlock((x, middle), shackle);
+        canvas.panel(body, 2.2, ink, locked);
+        if let Some(ring) = ring {
+            canvas.stroke(&ring, 1.8, ink, locked);
+        }
+        let style = style(14.0, Weight::SEMIBOLD, ink, Align::Start);
+        let place = (left + 46.0 + 12.0 * (1.0 - greet), middle);
+        let shown = (greet * 2.5 - 1.5).clamp(0.0, 1.0) * locked;
+        text.draw(canvas, "Welcome back", place, style, shown);
+    }
     if collapsed > 0.0 {
         let style = style(14.0, Weight::SEMIBOLD, theme().text, Align::Center);
         let position = (center, top + panel.height / 2.0);
         text.draw(canvas, &now.time_label(), position, style, collapsed);
-        draw_desks(canvas, look, (center - DOTS_AWAY, position.1), collapsed);
+        let away = match now.time_parts().1 {
+            "" => DOTS_AWAY,
+            _ => DOTS_AWAY_FROM_HALF,
+        };
+        draw_desks(canvas, look, (center - away, position.1), collapsed);
         for dot in 0..DOTS_VISIBLE {
             let shown = (look.stars - dot as f32).clamp(0.0, 1.0);
             if shown > 0.0 {
-                let place = (center + DOTS_AWAY + dot as f32 * DOT_STEP, position.1);
+                let place = (center + away + dot as f32 * DOT_STEP, position.1);
                 canvas.circle(place, DOT_RADIUS * shown, theme().accent, collapsed * shown);
             }
         }
@@ -204,6 +245,9 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     }
     let shown = calm * (1.0 - look.open * 3.0).clamp(0.0, 1.0);
     look.live.draw_tiles(canvas, text, (center, top), shown);
+    let place = (center, left, top);
+    let idle = bare * unlocked;
+    look.live.draw_music(canvas, text, place, idle, shown);
     let paged = tiled
         .min(1.0)
         .max(((look.open - 0.45) / 0.5).clamp(0.0, 1.0))
@@ -346,16 +390,14 @@ fn draw_desks(canvas: &mut Canvas, look: &Look, (right, y): (f32, f32), opacity:
 fn draw_clock(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, left: f32, opacity: f32) {
     let accent = style(14.0, Weight::SEMIBOLD, theme().accent, Align::Start);
     let time = style(68.0, Weight::SEMIBOLD, theme().text, Align::Start);
+    let small = style(20.0, Weight::SEMIBOLD, theme().muted, Align::Start);
     let muted = style(15.0, Weight::MEDIUM, theme().muted, Align::Start);
     let date = format!("{} {} {}", now.day, now.month_name(), now.year);
     text.draw(canvas, now.weekday_name(), (left, 62.0), accent, opacity);
-    text.draw(
-        canvas,
-        &now.time_label(),
-        (left - 4.0, 108.0),
-        time,
-        opacity,
-    );
+    let (hours, half) = now.time_parts();
+    text.draw(canvas, &hours, (left - 4.0, 108.0), time, opacity);
+    let beside = left + text.width(&hours, time) + 4.0;
+    text.draw(canvas, half, (beside, 124.0), small, opacity);
     text.draw(canvas, &date, (left, 156.0), muted, opacity);
 }
 

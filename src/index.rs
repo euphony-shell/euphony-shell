@@ -68,6 +68,7 @@ enum Spot {
     Forward,
     View,
     Details,
+    Empty,
     Search,
     Clear,
     Order(usize),
@@ -132,6 +133,7 @@ pub struct Index {
     facts: Phrase,
     counting: bool,
     void: Spring,
+    spacious: bool,
     void_words: String,
     view: Spring,
     star: Spring,
@@ -281,6 +283,7 @@ impl Index {
             facts: Phrase::default(),
             counting: false,
             void: Spring::default(),
+            spacious: false,
             void_words: String::new(),
             view: Spring::default(),
             star: Spring::default(),
@@ -730,6 +733,10 @@ impl Index {
                 self.form.leave();
                 self.perform(Act::Details);
             }
+            Spot::Empty => {
+                self.form.leave();
+                self.perform(Act::Empty);
+            }
             Spot::Search => self.seek(),
             Spot::Clear => {
                 self.search(String::new());
@@ -825,7 +832,9 @@ impl Index {
         self.wide.set_target(wide);
         let side = self.side(height, wide);
         let [left, _, across, _] = self.stage();
-        let bar = Bar::new((left, width), f32::from(sought), f32::from(self.roomy()));
+        let extras = [self.roomy(), self.can_empty()].map(f32::from);
+        let bar = Bar::new((left, width), f32::from(sought), extras);
+        self.spacious = bar.fits == 1.0;
         let places = Places::new(self.size);
         let round = |frame: Frame| Place::new(frame, frame[3] / 2.0).still();
         let drawn = |spot, place| (spot, Kind::Drawn, place);
@@ -839,6 +848,7 @@ impl Index {
             drawn(Spot::Back, round(bar.back)),
             drawn(Spot::Forward, round(bar.forward)),
             (Spot::View, Kind::Choice(&["", ""]), round(bar.view)),
+            drawn(Spot::Empty, round(bar.empty)),
             drawn(Spot::Details, round(bar.toggle)),
             drawn(Spot::Search, round(bar.search)),
             drawn(Spot::Clear, round(bar.clear)),
@@ -879,6 +889,7 @@ impl Index {
         let (stop, last) = (self.stop, self.trail.len());
         let (busy, roomy, detailed) = (self.changes.busy(), self.roomy(), self.detailed());
         let asked = !self.query.is_empty();
+        let full = self.spacious && self.can_empty();
         let able = [0, 1].map(|deed| self.details.deed(deed).is_some());
         let single = self.leaf.as_ref().is_some_and(|leaf| leaf.sum().count == 1);
         let usable = self.pick.is_some() && self.picked_picture().is_some();
@@ -888,6 +899,7 @@ impl Index {
             Spot::Back => stop > 0,
             Spot::Forward => stop + 1 < last,
             Spot::Details => roomy,
+            Spot::Empty => full,
             Spot::Clear => asked,
             Spot::Order(index) => labels[index],
             Spot::Grow => detailed && single,
@@ -1027,8 +1039,8 @@ impl App for Index {
         let (left, breadth) = self.breadth();
         let stage = [left, top, breadth, height];
         let view = self.view.value.clamp(0.0, 1.0);
-        let toggle = self.form.ready(Spot::Details);
-        let bar = Bar::new((left, self.size.0), self.seek.value, toggle);
+        let extras = [Spot::Details, Spot::Empty].map(|spot| self.form.ready(spot));
+        let bar = Bar::new((left, self.size.0), self.seek.value, extras);
         for leaf in self.leaving.iter().chain(&self.leaf) {
             sheet.opacity = leaf.opacity();
             if sheet.opacity > 0.0 {
@@ -1152,6 +1164,10 @@ impl App for Index {
 
     fn resize(&mut self, size: (f32, f32)) {
         self.size = size;
+        self.stale = true;
+    }
+
+    fn settings_changed(&mut self) {
         self.stale = true;
     }
 
@@ -2070,6 +2086,39 @@ mod tests {
         house.loses("berry.txt");
         assert!(!house.has(".Trash/files/berry.txt"));
         assert!(!house.has(".Trash/info/berry.txt.trashinfo"));
+    }
+
+    #[test]
+    fn a_button_empties_trash_after_asking() {
+        let mut house = House::new("empty");
+        let ready = |house: &House| house.desk.app.form.ready(Spot::Empty);
+        assert_eq!(ready(&house), 0.0);
+        house.choose("apple.txt");
+        house.keys(&[Key::Delete]);
+        house.loses("apple.txt");
+        house.choose("berry.txt");
+        house.keys(&[Key::Delete]);
+        house.loses("berry.txt");
+        assert_eq!(ready(&house), 0.0);
+
+        house.desk.app.visit(house.home.join(".Trash/files"));
+        house.reaches(".Trash/files");
+        assert_eq!(ready(&house), 1.0);
+        house.click_on(Spot::Empty);
+        house.keys(&[Key::Press]);
+        assert!(house.has(".Trash/files/apple.txt"));
+        assert!(house.has(".Trash/files/berry.txt"));
+
+        house.write("app");
+        assert_eq!(house.names(), ["apple.txt"]);
+        house.click_on(Spot::Empty);
+        house.keys(&[Key::Right, Key::Press]);
+        house.loses("apple.txt");
+        house.loses("berry.txt");
+        assert!(!house.has(".Trash/files/apple.txt"));
+        assert!(!house.has(".Trash/info/berry.txt.trashinfo"));
+        assert!(house.has("page 2.md"));
+        assert_eq!(ready(&house), 0.0);
     }
 
     #[test]

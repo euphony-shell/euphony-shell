@@ -1,6 +1,6 @@
 use crate::{icons, image::Image};
 
-const TALL: f32 = 256.0;
+pub const TALL: f32 = 256.0;
 const DIGITS: [&str; 10] = [
     "M0 40A40 40 0 0 1 80 40V180A40 40 0 0 1 0 180Z",
     "M4 50L46 6V237",
@@ -14,31 +14,33 @@ const DIGITS: [&str; 10] = [
     "M0 160V180A40 40 0 0 0 80 180V40A40 40 0 0 0 0 40V90A40 40 0 0 0 80 90",
 ];
 
-pub fn draw(time: &str, height: f32) -> Option<Image> {
-    let mut x = 20;
-    let mut shapes = String::new();
-    for letter in time.chars() {
-        let Some(digit) = letter.to_digit(10) else {
-            for y in [74, 158] {
-                let at = x + 4;
-                shapes += &format!(
-                    r#"<circle cx="{at}" cy="{y}" r="18" fill="url(#lit)" stroke="none"/>"#
-                );
-            }
-            x += 60;
-            continue;
-        };
-        let narrow = digit == 1;
-        let at = if narrow { x - 6 } else { x };
-        let shape = DIGITS[digit as usize];
-        shapes += &format!(r#"<path transform="translate({at} 0)" d="{shape}"/>"#);
-        x += if narrow { 92 } else { 132 };
-    }
-    let width = x - 14;
+pub const LEFT: f32 = 36.0;
+pub const WIDE: f32 = 154.0;
+pub const COLON: f32 = 60.0;
+pub const FOOT: f32 = 255.0;
+
+pub fn room(digit: u8) -> f32 {
+    if digit == 1 { 92.0 } else { 132.0 }
+}
+
+fn sketch(shape: &str, thick: u32, wide: f32, height: f32) -> Option<Image> {
+    let left = -LEFT;
     let drawing = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{TALL}" viewBox="0 -18 {width} {TALL}" fill="none" stroke="url(#lit)" stroke-width="34" stroke-miterlimit="8"><defs><linearGradient id="lit" gradientUnits="userSpaceOnUse" x1="0" y1="-18" x2="0" y2="238"><stop stop-color="#fff" stop-opacity=".62"/><stop offset="1" stop-color="#fff" stop-opacity=".88"/></linearGradient></defs>{shapes}</svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{wide}" height="{TALL}" viewBox="{left} -18 {wide} {TALL}" fill="none" stroke="url(#lit)" stroke-width="{thick}" stroke-miterlimit="8"><defs><linearGradient id="lit" gradientUnits="userSpaceOnUse" x1="0" y1="-18" x2="0" y2="238"><stop stop-color="#fff" stop-opacity=".62"/><stop offset="1" stop-color="#fff" stop-opacity=".88"/></linearGradient></defs>{shape}</svg>"##
     );
     icons::sketch(drawing.as_bytes(), height / TALL)
+}
+
+pub fn digit(digit: u8, height: f32) -> Option<Image> {
+    let at = if digit == 1 { -6 } else { 0 };
+    let shape = DIGITS[usize::from(digit)];
+    let shape = format!(r#"<path transform="translate({at} 0)" d="{shape}"/>"#);
+    sketch(&shape, 34, WIDE, height)
+}
+
+pub fn colon(height: f32) -> Option<Image> {
+    let dot = |y| format!(r#"<circle cx="4" cy="{y}" r="18" fill="url(#lit)" stroke="none"/>"#);
+    sketch(&(dot(74) + &dot(158)), 0, WIDE, height)
 }
 
 #[cfg(test)]
@@ -46,13 +48,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_time_can_be_drawn() {
-        for digit in 0..10 {
-            let image = draw(&format!("{digit}:{digit}"), 128.0).unwrap();
+    fn every_part_of_the_time_can_be_drawn() {
+        let inked = |image: &Image| image.pixels.iter().filter(|pixel| pixel[3] > 100).count();
+        for name in 0..10 {
+            let image = digit(name, 128.0).unwrap();
             assert_eq!(image.height, 128);
-            let inked = image.pixels.iter().filter(|pixel| pixel[3] > 100).count();
-            assert!(inked > 1500, "{digit} is nearly empty: {inked}");
+            assert!(inked(&image) > 700, "{name} is nearly empty");
+            let edges = image.pixels.chunks(image.width);
+            let cut = edges
+                .map(|row| row[0][3].max(row[image.width - 1][3]))
+                .max();
+            assert_eq!(cut, Some(0), "{name} is cut off");
         }
-        assert!(draw("21:17", 330.0).unwrap().width > draw("11:11", 330.0).unwrap().width);
+        assert!(inked(&colon(128.0).unwrap()) > 300);
     }
 }

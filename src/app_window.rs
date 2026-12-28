@@ -9,6 +9,7 @@ use crate::{
     frames::Frames,
     places::Area,
     remote::{News, Remote},
+    settings,
     sheet::{Lines, Mark, Sheet, Target, difference},
     spring::{FrameClock, Spring},
     style,
@@ -118,6 +119,7 @@ pub fn run<A: App + 'static>(
     }
     let theme = theme::load();
     theme::set(theme);
+    settings::follow_clock();
     let style = style::wear();
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<AppWindow> = events.handle();
@@ -205,7 +207,10 @@ impl AppWindow {
                     match news {
                         News::Theme => window.change_theme(),
                         News::Style => window.change_style(),
-                        News::Settings => window.app.settings_changed(),
+                        News::Settings => {
+                            settings::follow_clock();
+                            window.app.settings_changed();
+                        }
                         News::Shortcuts | News::Learned(_) | News::Turn(_) => {
                             window.app.told(&news);
                         }

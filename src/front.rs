@@ -1,6 +1,11 @@
+mod dial;
+mod field;
+mod pause;
+mod porch;
+
 use std::{
-    f32::consts::{PI, TAU},
-    time::Instant,
+    f32::consts::FRAC_PI_2,
+    time::{Duration, Instant},
 };
 
 use cosmic_text::Weight;
@@ -11,20 +16,33 @@ use crate::{
     app::Key,
     canvas::{Canvas, star},
     clock::LocalTime,
-    config::{LOCK_ALERTS, LOCK_HAZE, LOCK_HAZE_REACH, LOCK_SHADE, LOCK_STARS, Rgba},
-    digits,
+    config::{
+        LOCK_ALERTS, LOCK_FAREWELL, LOCK_HAZE, LOCK_HAZE_REACH, LOCK_PULL, LOCK_PULL_REST,
+        LOCK_SHADE, PLAYERS_VISIBLE, Rgba, SWAY_GLIDE,
+        lock_motion::{
+            ALERT, CARD_AWAY, CARD_IN, CHARGE, CHIPS, COVER_AWAY, COVER_BIG, DATE_AWAY, DATE_IN,
+            DIGITS_AWAY, DIGITS_IN, FACE, FIELD, HAZE, LEAVING, LINES, NAME, NOTCH, PICK, PULL,
+            Pace, Row, SHACKLE,
+        },
+    },
     image::{Image, Picture},
     music::{Track, Wish},
     notch,
     pam::Verdict,
+    power::Power,
     sheet::{Frame, Sheet},
     soft,
-    spring::{Ramp, Spring},
+    spring::Spring,
     text::{Align, Style, Text},
     theme::theme,
     wallpaper::Wallpaper,
     widgets::{circle, holds, outline, style},
 };
+
+use dial::{Dial, Pose};
+use field::Field;
+use pause::Pause;
+use porch::Porch;
 
 const INK: Rgba = [245, 245, 250, 255];
 const GROUND: Rgba = [12, 12, 16, 255];
@@ -39,11 +57,17 @@ const TIME_TOP: f32 = 148.0;
 const CLOCK_TOP: f32 = 92.0;
 const CLOCK_RISE: f32 = 26.0;
 const DAY: (f32, f32) = (33.7, 26.0);
-const ALERT: (f32, f32, f32) = (336.0, 62.0, 72.0);
-const FIELD: (f32, f32) = (290.0, 44.0);
-const STAR_STEP: f32 = 22.0;
-const SHAKE: (f32, f32) = (0.4, 11.0);
-const SPIN: f32 = 3.2;
+const ALERT_SIZE: (f32, f32, f32) = (336.0, 62.0, 72.0);
+const SONG: f32 = 46.0;
+const CHIP: (f32, f32, f32) = (118.0, 32.0, 24.0);
+const SIDE_LINES: usize = 9;
+const PULLED: (f32, f32) = (-0.12, 1.12);
+const PULL_WAKES: f32 = 0.3;
+const PULL_KEEPS: f32 = 0.7;
+const CHIPS_FROM: f32 = 0.6;
+const LEAN_STEPS: f32 = 8.0;
+const WISHES: [Wish; 3] = [Wish::Previous, Wish::Toggle, Wish::Next];
+const HINT_WORDS: &str = "Enter password";
 const GONE: f32 = 0.004;
 
 pub const CHECKING: &str = "Checking";
@@ -61,7 +85,16 @@ enum Stage {
 pub enum Spot {
     Cover,
     Button(Wish),
+    Player(u32),
+    Session(usize),
+    Power(Power),
     Elsewhere,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Music(Wish),
+    Power(Power),
 }
 
 struct Alert {
@@ -72,6 +105,11 @@ struct Alert {
     shown: Spring,
 }
 
+struct Song {
+    title: String,
+    artist: String,
+}
+
 struct Hint {
     now: String,
     before: String,
@@ -80,46 +118,67 @@ struct Hint {
 
 pub struct Front {
     name: String,
+    face: Option<Picture>,
     time: LocalTime,
     charge: Option<(u32, bool)>,
     track: Option<Track>,
     cover: Option<Picture>,
     old_cover: Option<Picture>,
     covered: Spring,
+    song: Option<Song>,
+    old_song: Option<Song>,
+    sung: Spring,
+    way: f32,
     alerts: Vec<Alert>,
     secret: Secret,
-    letters: usize,
     stage: Stage,
+    woken: bool,
+    settling: Option<f32>,
+    farewell: Option<f32>,
     caps: bool,
     complaint: Option<String>,
+    pause: Pause,
     hint: Hint,
     heat: [Spring; 3],
     hovered: Option<Spot>,
     shown: Spring,
-    awake: Spring,
+    pull: Spring,
     haze: Spring,
     music: Spring,
     big: Spring,
-    typed: Spring,
-    spread: Spring,
-    stars: [Spring; LOCK_STARS],
-    checking: Spring,
+    digits: [Spring; 4],
+    digits_away: [Spring; 4],
+    date: Spring,
+    date_away: Spring,
+    lines: [Spring; SIDE_LINES],
+    charged: Spring,
+    card_away: Spring,
+    cover_away: Spring,
+    picked: Spring,
+    chips: Spring,
+    face_in: Spring,
+    name_in: Spring,
+    field_in: Spring,
+    field: Field,
     shackle: Spring,
-    shake: Ramp,
-    spin: f32,
+    notch: Spring,
+    porch: Option<Porch>,
 }
 
 pub struct View {
     size: (f32, f32),
     unit: f32,
     pub here: Spring,
-    clocks: [Option<Picture>; 2],
+    dial: Dial,
+    sway: [Spring; 2],
     dates: [Option<Picture>; 2],
     turned: Spring,
     told: String,
+    date: String,
     pub haze: Option<Image>,
     player: Option<Picture>,
     plates: Vec<Picture>,
+    porch: [Option<Picture>; 2],
 }
 
 fn between(from: f32, to: f32, share: f32) -> f32 {
@@ -130,12 +189,34 @@ fn mix(from: Frame, to: Frame, share: f32) -> Frame {
     std::array::from_fn(|index| between(from[index], to[index], share))
 }
 
+fn clear(value: f32) -> f32 {
+    value.clamp(0.0, 1.0)
+}
+
 fn unit(spring: &Spring) -> f32 {
-    spring.value.clamp(0.0, 1.0)
+    clear(spring.value)
+}
+
+fn paced((response, damping): Pace) -> Spring {
+    Spring::tuned(response, damping)
+}
+
+fn staged((first, later, damping): Row, index: usize) -> Spring {
+    Spring::tuned(first + later * index as f32, damping)
+}
+
+fn shifted(sheet: &mut Sheet, (x, y): (f32, f32), draw: impl FnOnce(&mut Sheet)) {
+    let before = sheet.shift;
+    sheet.shift = (before.0 + x, before.1 + y);
+    draw(sheet);
+    sheet.shift = before;
 }
 
 fn ink(size: f32, weight: Weight, align: Align) -> Style {
-    style(size, weight, INK, align)
+    Style {
+        floating: true,
+        ..style(size, weight, INK, align)
+    }
 }
 
 pub fn since(then: Instant) -> String {
@@ -188,17 +269,22 @@ impl View {
     pub fn new(size: (u32, u32), paper: Option<&Wallpaper>) -> Self {
         let size = (size.0 as f32, size.1 as f32);
         let scale = (size.0 / SCREEN.0).min(size.1 / SCREEN.1);
+        let unit = scale.clamp(UNITS.0, UNITS.1);
+        let glide = || paced(SWAY_GLIDE);
         let mut view = Self {
             size,
-            unit: scale.clamp(UNITS.0, UNITS.1),
+            unit,
             here: Spring::default(),
-            clocks: [None, None],
+            dial: Dial::new(TIME_TALL * unit),
+            sway: [glide(), glide()],
             dates: [None, None],
             turned: Spring::default(),
             told: String::new(),
+            date: String::new(),
             haze: None,
             player: None,
             plates: Vec::new(),
+            porch: [None, None],
         };
         view.turned.jump(1.0);
         if let Some(paper) = paper {
@@ -228,6 +314,7 @@ impl View {
         self.plates = (0..LOCK_ALERTS)
             .filter_map(|index| plate(self.alert_frame(index as f32)))
             .collect();
+        self.porch = [false, true].map(|right| plate(self.porch_frame(2, right)));
         self.haze = Some(haze);
     }
 
@@ -260,11 +347,39 @@ impl View {
     fn alert_frame(&self, y: f32) -> Frame {
         let unit = self.unit;
         [
-            self.size.0 - (28.0 + ALERT.0) * unit,
-            (64.0 + ALERT.2 * y) * unit,
-            ALERT.0 * unit,
-            ALERT.1 * unit,
+            self.size.0 - (28.0 + ALERT_SIZE.0) * unit,
+            (64.0 + ALERT_SIZE.2 * y) * unit,
+            ALERT_SIZE.0 * unit,
+            ALERT_SIZE.1 * unit,
         ]
+    }
+
+    fn chip_frame(&self, index: usize, count: usize, awake: f32) -> Frame {
+        let unit = self.unit;
+        let [x, y, width, _] = self.player_frame(awake, 0.0);
+        let left = x + (width - CHIP.0 * count as f32 * unit) / 2.0;
+        [
+            left + CHIP.0 * index as f32 * unit,
+            y - (CHIP.1 + 12.0) * unit,
+            CHIP.0 * unit,
+            CHIP.1 * unit,
+        ]
+    }
+
+    pub fn point(&mut self, (x, y): (f32, f32)) {
+        let share = |at: f32, length: f32| (at / length.max(1.0) * 2.0 - 1.0).clamp(-1.0, 1.0);
+        self.sway[0].set_target(share(x, self.size.0));
+        self.sway[1].set_target(share(y, self.size.1));
+    }
+
+    pub fn sway(&self) -> (f32, f32) {
+        (self.sway[0].value, self.sway[1].value)
+    }
+
+    fn drift(&self, across: f32, down: f32) -> (f32, f32) {
+        let (x, y) = self.sway();
+        let placed = |away: f32| (away * self.unit * LEAN_STEPS).round() / LEAN_STEPS;
+        (placed(-x * across), placed(-y * down))
     }
 
     pub fn tell(&mut self, time: &LocalTime, text: &mut Text) {
@@ -279,23 +394,33 @@ impl View {
             return;
         }
         let first = std::mem::replace(&mut self.told, told).is_empty();
-        let clock = digits::draw(&time.time_label(), TIME_TALL * self.unit);
-        self.clocks[1] = std::mem::replace(&mut self.clocks[0], clock.map(Picture::new));
-        let look = ink(DATE.0 * self.unit, Weight::SEMIBOLD, Align::Center);
-        self.dates[1] = std::mem::replace(&mut self.dates[0], write(text, &date, look));
-        if !first {
-            self.turned.jump(0.0);
-            self.turned.set_target(1.0);
+        let (hours, half) = time.time_parts();
+        self.dial.tell(&hours, half, text);
+        if self.date != date {
+            let look = ink(DATE.0 * self.unit, Weight::SEMIBOLD, Align::Center);
+            self.dates[1] = std::mem::replace(&mut self.dates[0], write(text, &date, look));
+            self.date = date;
+            if !first {
+                self.turned.jump(0.0);
+                self.turned.set_target(1.0);
+            }
         }
     }
 
     pub fn step(&mut self, elapsed: f32) {
         self.here.step(elapsed);
         self.turned.step(elapsed);
+        self.dial.step(elapsed);
+        for sway in &mut self.sway {
+            sway.step(elapsed);
+        }
     }
 
     pub fn settled(&self) -> bool {
-        self.here.settled() && self.turned.settled()
+        self.here.settled()
+            && self.turned.settled()
+            && self.dial.settled()
+            && self.sway.iter().all(Spring::settled)
     }
 }
 
@@ -303,18 +428,26 @@ impl Front {
     pub fn new(name: String, time: LocalTime) -> Self {
         let mut front = Self {
             name,
+            face: None,
             time,
             charge: None,
             track: None,
             cover: None,
             old_cover: None,
             covered: Spring::default(),
+            song: None,
+            old_song: None,
+            sung: paced(PICK),
+            way: 1.0,
             alerts: Vec::new(),
             secret: Secret::default(),
-            letters: 0,
             stage: Stage::Asking,
+            woken: false,
+            settling: None,
+            farewell: None,
             caps: false,
             complaint: None,
+            pause: Pause::new(),
             hint: Hint {
                 now: String::new(),
                 before: String::new(),
@@ -322,28 +455,74 @@ impl Front {
             },
             heat: Default::default(),
             hovered: None,
-            shown: Spring::default(),
-            awake: Spring::default(),
-            haze: Spring::default(),
-            music: Spring::default(),
-            big: Spring::default(),
-            typed: Spring::default(),
-            spread: Spring::default(),
-            stars: Default::default(),
-            checking: Spring::default(),
-            shackle: Spring::default(),
-            shake: Ramp::new(SHAKE.0),
-            spin: 0.0,
+            shown: paced(LEAVING),
+            pull: paced(PULL),
+            haze: paced(HAZE),
+            music: paced(CARD_IN),
+            big: paced(COVER_BIG),
+            digits: std::array::from_fn(|index| staged(DIGITS_IN, index)),
+            digits_away: std::array::from_fn(|index| staged(DIGITS_AWAY, index)),
+            date: paced(DATE_IN),
+            date_away: paced(DATE_AWAY),
+            lines: std::array::from_fn(|index| staged(LINES, index)),
+            charged: paced(CHARGE),
+            card_away: paced(CARD_AWAY),
+            cover_away: paced(COVER_AWAY),
+            picked: paced(PICK),
+            chips: paced(CHIPS),
+            face_in: paced(FACE),
+            name_in: paced(NAME),
+            field_in: paced(FIELD),
+            field: Field::new(),
+            shackle: paced(SHACKLE),
+            notch: paced(NOTCH),
+            porch: None,
         };
-        front.shake.value = 1.0;
         front.hint.turned.jump(1.0);
         front.covered.jump(1.0);
-        front.shown.set_target(1.0);
+        front.sung.jump(1.0);
+        front.notch.jump(1.0);
+        front.notch.push(-9.0);
+        front.arrive(1.0);
         front
+    }
+
+    fn arrive(&mut self, here: f32) {
+        for spring in [&mut self.shown, &mut self.date, &mut self.charged]
+            .into_iter()
+            .chain(&mut self.digits)
+            .chain(&mut self.lines)
+        {
+            spring.set_target(here);
+        }
+    }
+
+    pub fn stand_guard(&mut self, sessions: Vec<String>, chosen: usize) {
+        self.porch = Some(Porch::new(sessions, chosen));
+    }
+
+    pub fn session(&self) -> usize {
+        self.porch.as_ref().map_or(0, Porch::chosen)
+    }
+
+    pub fn choose_next_session(&mut self) {
+        if let Some(porch) = self.porch.as_mut().filter(|_| self.stage == Stage::Asking) {
+            porch.choose_next();
+        }
+    }
+
+    pub fn complain(&mut self, words: &str) {
+        self.wake();
+        self.complaint = Some(words.into());
+        self.say();
     }
 
     pub fn time(&self) -> &LocalTime {
         &self.time
+    }
+
+    pub fn set_face(&mut self, face: Option<Picture>) {
+        self.face = face;
     }
 
     pub fn set_time(&mut self, time: LocalTime) {
@@ -356,12 +535,43 @@ impl Front {
 
     pub fn set_track(&mut self, track: Option<Track>) {
         self.music.set_target(f32::from(track.is_some()));
+        if let Some(track) = &track {
+            self.follow_song(track);
+        }
         if track.is_none() {
             self.big.set_target(0.0);
         }
         if track.is_some() {
             self.track = track;
         }
+    }
+
+    fn follow_song(&mut self, track: &Track) {
+        let index = |track: &Track| track.players.iter().position(|it| it.0 == track.key);
+        let (now, before) = (index(track), self.track.as_ref().and_then(index));
+        self.way = if now < before { -1.0 } else { 1.0 };
+        let spot = now.unwrap_or(0).min(PLAYERS_VISIBLE - 1) as f32;
+        if self.chips.value <= GONE {
+            self.picked.jump(spot);
+        }
+        self.picked.set_target(spot);
+        let (title, artist) = (&track.song.title, &track.song.artist);
+        let same = |song: &Song| song.title == *title && song.artist == *artist;
+        if self.song.as_ref().is_some_and(same) {
+            return;
+        }
+        let song = Song {
+            title: title.clone(),
+            artist: artist.clone(),
+        };
+        self.old_song = self.song.replace(song);
+        self.sung.jump(f32::from(self.old_song.is_none()));
+        self.sung.set_target(1.0);
+    }
+
+    fn players(&self) -> &[(u32, String)] {
+        let players = self.track.as_ref().map_or(&[][..], |track| &track.players);
+        &players[..players.len().min(PLAYERS_VISIBLE)]
     }
 
     pub fn set_cover(&mut self, cover: Option<Image>) {
@@ -387,7 +597,7 @@ impl Front {
                 count: 0,
                 since: Instant::now(),
                 y: Spring::default(),
-                shown: Spring::default(),
+                shown: paced(ALERT),
             },
             |index| self.alerts.remove(index),
         );
@@ -402,7 +612,7 @@ impl Front {
     }
 
     pub fn is_awake(&self) -> bool {
-        self.awake.target() > 0.0
+        self.woken
     }
 
     pub fn is_checking(&self) -> bool {
@@ -411,20 +621,36 @@ impl Front {
 
     pub fn wake(&mut self) {
         if self.stage != Stage::Open {
-            self.awake.set_target(1.0);
-            self.haze.set_target(1.0);
+            self.woken = true;
+            self.settling = None;
+            self.pull.set_target(1.0);
+            self.field.open(self.stage == Stage::Asking);
         }
     }
 
     pub fn rest(&mut self) {
         if self.stage == Stage::Asking {
             self.empty();
+            self.woken = false;
+            self.settling = None;
             self.complaint = None;
-            self.awake.set_target(0.0);
-            self.haze.set_target(0.0);
+            self.pull.set_target(0.0);
             self.big.set_target(0.0);
+            self.field.open(false);
             self.say();
         }
+    }
+
+    pub fn pull(&mut self, steps: f32) {
+        if self.stage == Stage::Asking {
+            let pulled = self.pull.target() + steps * LOCK_PULL;
+            self.pull.set_target(pulled.clamp(PULLED.0, PULLED.1));
+            self.settling = Some(LOCK_PULL_REST);
+        }
+    }
+
+    pub fn blink(&mut self) {
+        self.field.blink();
     }
 
     fn empty(&mut self) {
@@ -433,16 +659,7 @@ impl Front {
     }
 
     fn count(&mut self) {
-        self.letters = self.secret.letters();
-        for (index, star) in self.stars.iter_mut().enumerate() {
-            star.set_target(f32::from(index < self.letters));
-        }
-        self.typed.set_target(f32::from(self.letters > 0));
-        let seen = self.letters.min(LOCK_STARS) as f32;
-        if self.letters == 1 && self.spread.target() == 0.0 {
-            self.spread.jump(seen);
-        }
-        self.spread.set_target(seen);
+        self.field.count(self.secret.letters());
     }
 
     pub fn hold(&mut self, caps: bool) {
@@ -453,6 +670,7 @@ impl Front {
     fn say(&mut self) {
         let words = match (&self.stage, &self.complaint) {
             (Stage::Checking, _) => CHECKING,
+            (Stage::Asking, _) if self.pause.is_on() => pause::WORDS,
             (_, Some(complaint)) => complaint,
             _ if self.caps => CAPS,
             _ => "",
@@ -475,14 +693,16 @@ impl Front {
         }
         let woken = !self.is_awake();
         self.wake();
+        self.count_down(Instant::now());
         match key {
+            Key::Press if self.pause.is_on() => return None,
             Key::Letter(letter) => self.secret.push(letter.encode_utf8(&mut [0; 4])),
             Key::Space if !woken => self.secret.push(" "),
             Key::Erase => self.secret.erase(),
             Key::Control('u') => self.empty(),
             Key::Press if !self.secret.is_empty() => {
                 self.stage = Stage::Checking;
-                self.checking.set_target(1.0);
+                self.field.check();
                 self.complaint = None;
                 self.say();
                 return Some(std::mem::take(&mut self.secret));
@@ -496,30 +716,46 @@ impl Front {
     }
 
     pub fn answer(&mut self, verdict: Verdict) {
-        self.checking.set_target(0.0);
         match verdict {
             Verdict::Right => {
                 self.stage = Stage::Open;
                 self.complaint = None;
-                for spring in [&mut self.shown, &mut self.haze] {
-                    spring.set_target(0.0);
-                }
+                self.field.accept();
                 self.shackle.set_target(1.0);
+                self.notch.push(7.0);
+                self.farewell = Some(LOCK_FAREWELL);
             }
             Verdict::Wrong(word) => {
                 self.stage = Stage::Asking;
-                self.complaint = Some(word.unwrap_or_else(|| REFUSED.into()));
-                self.empty();
-                self.shake.value = 0.0;
+                self.pause.miss(Instant::now());
+                let plain = || (!self.pause.is_on()).then(|| REFUSED.into());
+                self.complaint = word.or_else(plain);
+                self.secret = Secret::default();
+                self.field.refuse();
             }
-            Verdict::Broken(_) => self.stage = Stage::Asking,
+            Verdict::Broken(_) => {
+                self.stage = Stage::Asking;
+                self.field.calm();
+            }
         }
+        self.say();
+    }
+
+    pub fn next_count(&self) -> Option<Duration> {
+        self.pause.next(Instant::now())
+    }
+
+    pub fn count_down(&mut self, now: Instant) {
+        self.pause.count(now);
         self.say();
     }
 
     pub fn is_gone(&self) -> bool {
         let gone = |spring: &Spring| spring.value < GONE;
-        self.stage == Stage::Open && gone(&self.shown) && gone(&self.haze)
+        self.stage == Stage::Open
+            && self.farewell.is_none()
+            && gone(&self.shown)
+            && gone(&self.haze)
     }
 
     pub fn haze(&self) -> f32 {
@@ -539,21 +775,46 @@ impl Front {
         [r, g, b, (self.haze() * LOCK_SHADE * 255.0).round() as u8]
     }
 
-    fn poses(&self) -> (f32, f32) {
-        (unit(&self.awake), unit(&self.big))
+    fn player_frame(&self, view: &View) -> Frame {
+        view.player_frame(self.card_away.value, self.big.value)
+    }
+
+    fn cover_frame(&self, view: &View) -> Frame {
+        view.cover_frame(self.cover_away.value, self.big.value)
+    }
+
+    fn button_place(&self, view: &View, index: usize) -> (f32, f32) {
+        view.button_place(index, self.card_away.value, self.big.value)
     }
 
     pub fn spot_at(&self, view: &View, at: (f32, f32)) -> Spot {
-        if self.music.target() == 0.0 || view.here.target() == 0.0 {
+        if view.here.target() == 0.0 {
             return Spot::Elsewhere;
         }
-        let (awake, big) = self.poses();
-        if self.cover.is_some() && holds(view.cover_frame(awake, big), at) {
+        if let Some(spot) = self
+            .porch
+            .as_ref()
+            .and_then(|porch| porch.spot_at(view, at))
+        {
+            return spot;
+        }
+        if self.music.target() == 0.0 {
+            return Spot::Elsewhere;
+        }
+        if self.cover.is_some() && holds(self.cover_frame(view), at) {
             return Spot::Cover;
         }
-        let wishes = [Wish::Previous, Wish::Toggle, Wish::Next];
-        for (index, wish) in wishes.into_iter().enumerate() {
-            let (x, y) = view.button_place(index, awake, big);
+        if self.chips.target() > 0.0 {
+            let players = self.players();
+            for (index, (key, _)) in players.iter().enumerate() {
+                let frame = view.chip_frame(index, players.len(), self.card_away.value);
+                if holds(frame, at) {
+                    return Spot::Player(*key);
+                }
+            }
+        }
+        for (index, wish) in WISHES.into_iter().enumerate() {
+            let (x, y) = self.button_place(view, index);
             let reach = 24.0 * view.unit;
             if holds([x - reach, y - reach, reach * 2.0, reach * 2.0], at) && self.can(wish) {
                 return Spot::Button(wish);
@@ -575,14 +836,16 @@ impl Front {
             return false;
         }
         self.hovered = spot;
-        let wishes = [Wish::Previous, Wish::Toggle, Wish::Next];
-        for (heat, wish) in self.heat.iter_mut().zip(wishes) {
+        for (heat, wish) in self.heat.iter_mut().zip(WISHES) {
             heat.set_target(f32::from(spot == Some(Spot::Button(wish))));
+        }
+        if let Some(porch) = &mut self.porch {
+            porch.point(spot);
         }
         true
     }
 
-    pub fn press(&mut self, spot: Spot) -> Option<Wish> {
+    pub fn press(&mut self, spot: Spot) -> Option<Order> {
         if self.stage == Stage::Open {
             return None;
         }
@@ -592,75 +855,163 @@ impl Front {
                 self.wake();
                 self.big.set_target(1.0 - self.big.target());
             }
-            Spot::Button(wish) => return Some(wish),
+            Spot::Button(wish) => return Some(Order::Music(wish)),
+            Spot::Player(key) => return Some(Order::Music(Wish::Pick(key))),
+            Spot::Session(_) | Spot::Power(_) if self.stage != Stage::Asking => {}
+            Spot::Session(index) => {
+                if let Some(porch) = &mut self.porch {
+                    porch.choose(index);
+                }
+            }
+            Spot::Power(power) => {
+                let sure = self.porch.as_mut().is_some_and(|porch| porch.press(power));
+                return sure.then_some(Order::Power(power));
+            }
         }
         None
     }
 
+    fn settle_pull(&mut self, elapsed: f32) {
+        if let Some(left) = &mut self.settling {
+            *left -= elapsed;
+            if *left <= 0.0 {
+                let enough = if self.woken { PULL_KEEPS } else { PULL_WAKES };
+                if self.pull.target() > enough {
+                    self.wake();
+                } else {
+                    self.rest();
+                }
+            }
+        }
+        if let Some(left) = &mut self.farewell {
+            *left -= elapsed;
+            if *left <= 0.0 {
+                self.farewell = None;
+                self.arrive(0.0);
+                self.haze.retune(LEAVING.0, LEAVING.1);
+                self.pull.set_target(0.0);
+                self.music.set_target(0.0);
+                self.big.set_target(0.0);
+            }
+        }
+    }
+
+    fn follow_pull(&mut self) {
+        let pulled = self.pull.value;
+        let leaving = self.stage == Stage::Open && self.farewell.is_none();
+        let away = if leaving {
+            0.0
+        } else {
+            pulled.clamp(-0.2, 1.2)
+        };
+        for spring in self.digits_away.iter_mut().chain([
+            &mut self.date_away,
+            &mut self.card_away,
+            &mut self.cover_away,
+        ]) {
+            spring.set_target(away);
+        }
+        let person = ((away - 0.12) / 0.88).clamp(0.0, 1.1);
+        for spring in [&mut self.face_in, &mut self.name_in, &mut self.field_in] {
+            spring.set_target(person);
+        }
+        self.haze.set_target(clear(away));
+        let crowd = self.players().len() > 1 && self.music.target() > 0.0;
+        let chosen = crowd && away > CHIPS_FROM && self.big.target() == 0.0;
+        self.chips.set_target(f32::from(chosen));
+    }
+
     pub fn step(&mut self, elapsed: f32) {
+        self.settle_pull(elapsed);
+        self.pull.step(elapsed);
+        self.follow_pull();
         for spring in self.springs_mut() {
             spring.step(elapsed);
         }
+        self.field.step(elapsed);
         for alert in &mut self.alerts {
             alert.y.step(elapsed);
             alert.shown.step(elapsed);
         }
         self.alerts
             .retain(|alert| alert.shown.target() > 0.0 || alert.shown.value > GONE);
-        self.shake.step(elapsed);
-        if !self.checking.rests_at(false) {
-            self.spin = (self.spin + SPIN * elapsed) % TAU;
-        } else {
-            self.spin = 0.0;
-        }
-        if self.music.rests_at(false) {
+        if self.music.rests_at(false) && self.stage != Stage::Open {
             self.track = None;
+            self.song = None;
+            self.old_song = None;
         }
     }
 
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
         [
             &mut self.covered,
+            &mut self.sung,
             &mut self.hint.turned,
             &mut self.shown,
-            &mut self.awake,
             &mut self.haze,
             &mut self.music,
             &mut self.big,
-            &mut self.typed,
-            &mut self.spread,
-            &mut self.checking,
+            &mut self.date,
+            &mut self.date_away,
+            &mut self.charged,
+            &mut self.card_away,
+            &mut self.cover_away,
+            &mut self.picked,
+            &mut self.chips,
+            &mut self.face_in,
+            &mut self.name_in,
+            &mut self.field_in,
             &mut self.shackle,
+            &mut self.notch,
         ]
         .into_iter()
-        .chain(&mut self.stars)
+        .chain(self.pause.springs_mut())
+        .chain(&mut self.digits)
+        .chain(&mut self.digits_away)
+        .chain(&mut self.lines)
         .chain(&mut self.heat)
+        .chain(self.porch.iter_mut().flat_map(Porch::springs_mut))
     }
 
     pub fn settled(&self) -> bool {
         let springs = [
             &self.covered,
+            &self.sung,
             &self.hint.turned,
             &self.shown,
-            &self.awake,
+            &self.pull,
             &self.haze,
             &self.music,
             &self.big,
-            &self.typed,
-            &self.spread,
+            &self.date,
+            &self.date_away,
+            &self.charged,
+            &self.card_away,
+            &self.cover_away,
+            &self.picked,
+            &self.chips,
+            &self.face_in,
+            &self.name_in,
+            &self.field_in,
             &self.shackle,
+            &self.notch,
         ];
         let alerts = self
             .alerts
             .iter()
             .flat_map(|alert| [&alert.y, &alert.shown]);
-        self.checking.rests_at(false)
-            && self.shake.settled()
+        self.settling.is_none()
+            && self.farewell.is_none()
+            && self.field.settled()
             && springs
                 .into_iter()
-                .chain(&self.stars)
+                .chain(self.pause.springs())
+                .chain(&self.digits)
+                .chain(&self.digits_away)
+                .chain(&self.lines)
                 .chain(&self.heat)
                 .chain(alerts)
+                .chain(self.porch.iter().flat_map(Porch::springs))
                 .all(Spring::settled)
     }
 
@@ -675,72 +1026,67 @@ impl Front {
             self.draw_alerts(sheet, view);
             self.draw_player(sheet, view);
             self.draw_person(sheet, view);
+            self.draw_porch(sheet, view);
         }
         sheet.opacity = 1.0;
     }
 
     fn draw_clock(&self, sheet: &mut Sheet, view: &View) {
-        let (awake, _) = self.poses();
-        let scale = between(1.0, 0.5, awake);
         let unit = view.unit;
-        let top = (CLOCK_TOP - CLOCK_RISE * awake) * unit;
-        let turned = view.turned.value.clamp(0.0, 1.0);
-        let shares = [turned, 1.0 - turned];
-        let parts = [
-            (&view.dates, (DATE.1 - CLOCK_TOP) * unit, 0.94),
-            (
-                &view.clocks,
-                (TIME_TOP - CLOCK_TOP + TIME_TALL / 2.0) * unit,
-                1.0,
-            ),
-        ];
-        for (pictures, middle, strength) in parts {
-            for (picture, share) in pictures.iter().zip(shares) {
-                let Some(picture) = picture else {
-                    continue;
-                };
+        let away = self.date_away.value;
+        let turned = clear(view.turned.value);
+        let scale = between(1.0, 0.62, away);
+        let middle = (DATE.1 - CLOCK_RISE * away - 34.0 * (1.0 - self.date.value)) * unit;
+        let (aside, _) = view.drift(4.0, 0.0);
+        for (picture, share) in view.dates.iter().zip([turned, 1.0 - turned]) {
+            if let Some(picture) = picture {
                 let width = picture.image.width as f32 * scale;
                 let height = picture.image.height as f32 * scale;
-                let left = (view.size.0 - width) / 2.0;
-                let above = top + middle * scale - height / 2.0;
-                let frame = if self.awake.settled() {
-                    [left.round(), above.round(), width, height]
-                } else {
-                    [left, above, width, height]
-                };
-                sheet.picture(picture, frame, 0.0, share * strength);
+                let left = (view.size.0 - width) / 2.0 + aside;
+                let frame = [left, middle - height / 2.0, width, height];
+                let shown = 0.94 * share * clear(self.date.value);
+                sheet.picture(picture, frame, 0.0, shown);
             }
         }
+        let (aside, _) = view.drift(6.0, 0.0);
+        let pose = Pose {
+            center: view.size.0 / 2.0 + aside,
+            top: (CLOCK_TOP - CLOCK_RISE * away) * unit,
+            gap: (TIME_TOP - CLOCK_TOP) * unit,
+            unit,
+        };
+        view.dial
+            .draw(sheet, &pose, &self.digits, &self.digits_away);
     }
 
     fn draw_notch(&self, sheet: &mut Sheet, view: &View) {
         let center = (view.size.0 / 2.0, 0.0);
-        sheet.path(notch::resting(center.0), None, theme().panel, 1.0);
-        sheet.panel([center.0 - 6.0, 15.0, 12.0, 8.5], 2.2, INK, 1.0);
-        let mut path = PathBuilder::new();
-        path.move_to(center.0 - 4.0, 15.5);
-        path.line_to(center.0 - 4.0, 12.0);
-        path.cubic_to(
-            center.0 - 4.0,
-            6.7,
-            center.0 + 4.0,
-            6.7,
-            center.0 + 4.0,
-            12.0,
-        );
-        path.line_to(center.0 + 4.0, 15.5);
-        let turn = 28.0 * unit(&self.shackle);
-        let shackle = path
-            .finish()
-            .and_then(|path| path.transform(Transform::from_rotate_at(turn, center.0 + 4.0, 15.0)));
+        let swell = self.notch.value;
+        let grown = Transform::from_translate(-center.0, 0.0)
+            .post_scale(swell, 1.0 + (swell - 1.0) * 0.5)
+            .post_translate(center.0, 0.0);
+        let shape = notch::resting(center.0).and_then(|path| path.transform(grown));
+        sheet.path(shape, None, theme().panel, 1.0);
+        let (body, shackle) = notch::padlock((center.0, 16.0), self.shackle.value);
+        sheet.panel(body, 2.2, INK, 1.0);
         sheet.path(shackle, Some(1.8), INK, 1.0);
     }
 
     fn draw_side(&self, sheet: &mut Sheet, view: &View) {
         let unit = view.unit;
         let (left, top) = (64.0 * unit, 84.0 * unit);
+        let before = sheet.opacity;
+        let line = |sheet: &mut Sheet, index: usize, draw: &dyn Fn(&mut Sheet)| {
+            let shown = self.lines[index.min(SIDE_LINES - 1)].value;
+            let (x, y) = view.drift(3.0, 2.0);
+            sheet.opacity = before * clear(shown * 1.2 - 0.1);
+            shifted(sheet, (x - 70.0 * (1.0 - shown) * unit, y), draw);
+            sheet.opacity = before;
+        };
         let look = ink(15.0 * unit, Weight::SEMIBOLD, Align::Start);
-        sheet.text(self.time.month_name(), (left, top + 9.0 * unit), look, 1.0);
+        line(sheet, 0, &|sheet| {
+            sheet.text(self.time.month_name(), (left, top + 9.0 * unit), look, 1.0);
+        });
         let place = |index: u32| {
             let (column, row) = ((index % 7) as f32, (index / 7) as f32);
             (
@@ -749,20 +1095,30 @@ impl Front {
             )
         };
         let look = ink(14.0 * unit, Weight::MEDIUM, Align::Center);
-        for (index, letter) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
-            sheet.text(letter, place(index as u32), look, 0.5);
-        }
+        line(sheet, 1, &|sheet| {
+            for (index, letter) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+                sheet.text(letter, place(index as u32), look, 0.5);
+            }
+        });
         let first = 7 + self.time.first_weekday();
         let days = self.time.days_in_month();
-        for day in 1..=days {
-            let at = place(first + day - 1);
-            let look = if day == self.time.day {
-                sheet.path(circle(at, 13.0 * unit), None, INK, 1.0);
-                style(14.0 * unit, Weight::SEMIBOLD, GLASS, Align::Center)
-            } else {
-                look
-            };
-            sheet.text(&day.to_string(), at, look, 1.0);
+        for week in 1..=(first + days - 1) / 7 {
+            line(sheet, 1 + week as usize, &|sheet| {
+                for spot in (week * 7).max(first)..(week * 7 + 7).min(first + days) {
+                    let (day, at) = (spot + 1 - first, place(spot));
+                    let look = if day == self.time.day {
+                        sheet.path(circle(at, 13.0 * unit), None, INK, 1.0);
+                        Style {
+                            weight: Weight::SEMIBOLD,
+                            color: GLASS,
+                            ..look
+                        }
+                    } else {
+                        look
+                    };
+                    sheet.text(&day.to_string(), at, look, 1.0);
+                }
+            });
         }
         let Some((percent, plugged)) = self.charge else {
             return;
@@ -775,19 +1131,23 @@ impl Front {
             format!("Laptop {percent}%")
         };
         let look = ink(15.0 * unit, Weight::SEMIBOLD, Align::Start);
-        sheet.text(&words, (left, y), look, 1.0);
-        let line = [left, y + 17.0 * unit, 236.0 * unit, 5.0 * unit];
-        bar(sheet, line, percent as f32 / 100.0);
+        line(sheet, SIDE_LINES - 1, &|sheet| {
+            sheet.text(&words, (left, y), look, 1.0);
+            let line = [left, y + 17.0 * unit, 236.0 * unit, 5.0 * unit];
+            bar(sheet, line, percent as f32 / 100.0 * self.charged.value);
+        });
     }
 
     fn draw_alerts(&self, sheet: &mut Sheet, view: &View) {
         let unit = view.unit;
         let before = sheet.opacity;
         for alert in &self.alerts {
-            let shown = alert.shown.value.clamp(0.0, 1.0);
-            sheet.opacity = before * shown;
+            let shown = alert.shown.value;
+            sheet.opacity = before * clear(shown * 1.2 - 0.1);
             let mut frame = view.alert_frame(alert.y.value);
-            frame[0] += (1.0 - shown) * 24.0 * unit;
+            let (x, y) = view.drift(3.0, 2.0);
+            frame[0] += x + (1.0 - shown) * 110.0 * unit;
+            frame[1] += y;
             let slot = (alert.y.value.round().max(0.0) as usize).min(LOCK_ALERTS - 1);
             self.glass(sheet, frame, 17.0 * unit, view.plates.get(slot));
             let [x, y, width, height] = frame;
@@ -834,13 +1194,51 @@ impl Front {
             return;
         };
         let before = sheet.opacity;
-        sheet.opacity *= unit(&self.music);
-        let (awake, big) = self.poses();
+        let arrived = self.music.value;
+        let rise = (1.0 - arrived) * 150.0 * view.unit;
+        sheet.opacity *= clear(arrived * 1.2 - 0.1);
+        let (x, y) = view.drift(5.0, 3.0);
+        shifted(sheet, (x, y + rise), |sheet| {
+            self.draw_chips(sheet, view);
+            self.draw_card(sheet, view, track);
+            self.draw_cover(sheet, view);
+        });
+        sheet.opacity = before;
+    }
+
+    fn draw_chips(&self, sheet: &mut Sheet, view: &View) {
+        let (shown, players) = (self.chips.value, self.players());
+        if shown <= 0.0 || players.is_empty() {
+            return;
+        }
+        let before = sheet.opacity;
         let scale = view.unit;
-        let frame = view.player_frame(awake, big);
-        let cover = view.cover_frame(awake, big);
-        let round = between(10.0, 24.0, big) * scale;
-        sheet.cast(cover, round, (26.0 * scale, 60.0 * scale), 0.4 * big);
+        sheet.opacity *= clear(shown * 1.2 - 0.1);
+        let count = players.len();
+        let place = |index| view.chip_frame(index, count, self.card_away.value);
+        let [x, y, width, height] = place(0);
+        let y = y + (1.0 - shown) * 20.0 * scale;
+        let whole = [x, y, width * count as f32, height];
+        self.glass(sheet, whole, height / 2.0, None);
+        let gap = (CHIP.1 - CHIP.2) / 2.0 * scale;
+        let left = x + width * self.picked.value + gap;
+        let pill = [left, y + gap, width - gap * 2.0, CHIP.2 * scale];
+        sheet.panel(pill, CHIP.2 / 2.0 * scale, INK, 0.2);
+        let look = ink(13.0 * scale, Weight::SEMIBOLD, Align::Center);
+        for (index, (key, app)) in players.iter().enumerate() {
+            let near = clear(1.0 - (index as f32 - self.picked.value).abs());
+            let heat = f32::from(self.hovered == Some(Spot::Player(*key)));
+            let at = (x + width * (index as f32 + 0.5), y + height / 2.0);
+            let room = width - 24.0 * scale;
+            let strength = between(0.6 + 0.2 * heat, 1.0, near);
+            sheet.text_within(app, at, look, room, strength);
+        }
+        sheet.opacity = before;
+    }
+
+    fn draw_card(&self, sheet: &mut Sheet, view: &View, track: &Track) {
+        let (scale, big) = (view.unit, self.big.value);
+        let frame = self.player_frame(view);
         self.glass(sheet, frame, 24.0 * scale, view.player.as_ref());
         let [x, y, width, _] = frame;
         let covered = self.cover.is_some() || self.old_cover.is_some();
@@ -852,21 +1250,31 @@ impl Front {
         let top = y + between(35.0, 27.0, big) * scale;
         let room = width - (start + 20.0) * scale;
         let start = x + start * scale;
-        let look = ink(16.0 * scale, Weight::SEMIBOLD, Align::Start);
-        sheet.text_within(&track.song.title, (start, top), look, room, 1.0);
-        let look = ink(15.0 * scale, Weight::MEDIUM, Align::Start);
-        let below = (start, top + 22.0 * scale);
-        sheet.text_within(&track.song.artist, below, look, room, 0.7);
+        let sung = self.sung.value;
+        let words = [start - 4.0 * scale, y, room + 8.0 * scale, 74.0 * scale];
+        sheet.within(words, |sheet| {
+            for (song, away) in [(&self.old_song, -sung), (&self.song, 1.0 - sung)] {
+                let shown = clear(1.0 - away.abs() * 1.8);
+                let (Some(song), true) = (song, shown > 0.0) else {
+                    continue;
+                };
+                let start = start + away * self.way * SONG * scale;
+                let look = ink(16.0 * scale, Weight::SEMIBOLD, Align::Start);
+                sheet.text_within(&song.title, (start, top), look, room, shown);
+                let look = ink(15.0 * scale, Weight::MEDIUM, Align::Start);
+                let below = (start, top + 22.0 * scale);
+                sheet.text_within(&song.artist, below, look, room, 0.7 * shown);
+            }
+        });
         let line = y + between(92.0, 76.0, big) * scale;
         let line = [x + 22.0 * scale, line, width - 44.0 * scale, 5.0 * scale];
         let length = track.length.filter(|length| !length.is_zero());
         if let Some((passed, length)) = track.passed().zip(length) {
             bar(sheet, line, passed.as_secs_f32() / length.as_secs_f32());
         }
-        let wishes = [Wish::Previous, Wish::Toggle, Wish::Next];
-        for (index, wish) in wishes.into_iter().enumerate() {
-            let at = view.button_place(index, awake, big);
-            let heat = self.heat[index].value.clamp(0.0, 1.0);
+        for (index, wish) in WISHES.into_iter().enumerate() {
+            let at = self.button_place(view, index);
+            let heat = clear(self.heat[index].value);
             sheet.path(circle(at, 21.0 * scale), None, INK, 0.12 * heat);
             let strength = if self.can(wish) { 1.0 } else { 0.35 };
             let reach = scale * (1.0 + 0.06 * heat);
@@ -887,63 +1295,105 @@ impl Front {
                 _ => sheet.path(play(at, reach), None, INK, 1.0),
             }
         }
-        let fresh = self.covered.value.clamp(0.0, 1.0);
-        for (picture, share) in [(&self.old_cover, 1.0 - fresh), (&self.cover, fresh)] {
-            if let Some(picture) = picture {
-                sheet.picture(picture, cover, round, share);
+    }
+
+    fn draw_cover(&self, sheet: &mut Sheet, view: &View) {
+        let (scale, big) = (view.unit, self.big.value);
+        let cover = self.cover_frame(view);
+        let round = between(10.0, 24.0, big) * scale;
+        sheet.cast(cover, round, (26.0 * scale, 60.0 * scale), 0.4 * clear(big));
+        let fresh = clear(self.covered.value);
+        let [x, y, width, height] = cover;
+        sheet.within(cover, |sheet| {
+            for (picture, away) in [(&self.old_cover, -fresh), (&self.cover, 1.0 - fresh)] {
+                if let Some(picture) = picture {
+                    let small = 0.06 * away.abs();
+                    let frame = [
+                        x + (away * self.way * 0.7 + small) * width,
+                        y + small * height,
+                        width * (1.0 - small * 2.0),
+                        height * (1.0 - small * 2.0),
+                    ];
+                    let shown = clear(1.0 - away.abs() * 1.15);
+                    sheet.picture(picture, frame, round, shown);
+                }
             }
-        }
+        });
+    }
+
+    fn draw_porch(&self, sheet: &mut Sheet, view: &View) {
+        let Some(porch) = &self.porch else {
+            return;
+        };
+        let before = sheet.opacity;
+        let shown = self.lines[SIDE_LINES - 1].value;
+        sheet.opacity = before * clear(shown * 1.2 - 0.1);
+        shifted(sheet, (0.0, 40.0 * (1.0 - shown) * view.unit), |sheet| {
+            porch.draw(sheet, view, |sheet, frame, side| {
+                self.glass(sheet, frame, frame[3] / 2.0, view.porch[side].as_ref());
+            });
+        });
         sheet.opacity = before;
     }
 
     fn draw_person(&self, sheet: &mut Sheet, view: &View) {
-        let (awake, big) = self.poses();
-        if awake <= 0.0 {
+        let arrived = [&self.face_in, &self.name_in, &self.field_in];
+        if arrived.iter().all(|spring| spring.value <= 0.0) {
             return;
         }
         let before = sheet.opacity;
-        sheet.opacity *= awake;
-        let scale = view.unit;
-        let top = 830.0 + 12.0 * big + 26.0 * (1.0 - awake);
+        let (scale, done) = (view.unit, self.field.accepted());
+        let top = 830.0 + 12.0 * self.big.value;
         let [x, y, ..] = view.middle([SCREEN.0 / 2.0, top, 0.0, 0.0]);
-        let face = (x, y + 38.0 * scale);
-        sheet.path(circle(face, 38.0 * scale), None, GROUND, 1.0);
-        sheet.path(circle(face, 37.5 * scale), Some(1.0), INK, 0.18);
-        let mark = star(face, 18.0 * scale, 0.0);
-        sheet.path(mark, None, theme().accent, 1.0);
+
+        let come = self.face_in.value;
+        sheet.opacity = before * clear(come * 1.3 - 0.2);
+        let reach = scale * between(0.5, 1.0, come) * (1.0 + 0.12 * done);
+        let face = (x, y + (38.0 + 70.0 * (1.0 - come)) * scale);
+        sheet.path(circle(face, 38.0 * reach), None, GROUND, 1.0);
+        sheet.path(circle(face, 37.5 * reach), Some(1.0), INK, 0.18);
+        if let Some(picture) = &self.face {
+            let round = 37.0 * reach;
+            let frame = [face.0 - round, face.1 - round, round * 2.0, round * 2.0];
+            sheet.picture(picture, frame, round, 1.0);
+        } else {
+            let mark = star(face, 18.0 * reach * (1.0 + 0.35 * done), done * FRAC_PI_2);
+            sheet.path(mark, None, theme().accent, 1.0);
+        }
+
+        let come = self.name_in.value;
+        sheet.opacity = before * clear(come * 1.3 - 0.3);
         let look = ink(18.0 * scale, Weight::SEMIBOLD, Align::Center);
         let room = 400.0 * scale;
-        sheet.text_within(&self.name, (x, y + 98.0 * scale), look, room, 1.0);
-        let shake = self.shake.value.clamp(0.0, 1.0);
-        let shaken = (shake * PI * 4.0).sin() * (1.0 - shake) * SHAKE.1 * scale;
-        let (width, height) = (FIELD.0 * scale, FIELD.1 * scale);
-        let field = [x - width / 2.0 + shaken, y + 122.0 * scale, width, height];
-        self.glass(sheet, field, height / 2.0, None);
-        let middle = field[1] + height / 2.0;
-        let typed = unit(&self.typed);
-        let look = ink(15.0 * scale, Weight::MEDIUM, Align::Center);
-        let hint = 0.66 * (1.0 - typed);
-        sheet.text("Enter password", (x + shaken, middle), look, hint);
-        let step = STAR_STEP * scale;
-        let first = x + shaken - (self.spread.value - 1.0) * step / 2.0;
-        for (index, pop) in self.stars.iter().enumerate() {
-            let pop = pop.value.clamp(0.0, 1.0);
-            if pop > 0.0 {
-                let at = (first + index as f32 * step, middle);
-                let turn = (1.0 - pop) * -0.7 + self.spin;
-                let shape = star(at, 7.5 * scale * (0.6 + 0.4 * pop), turn);
-                sheet.path(shape, None, INK, pop);
-            }
-        }
+        let at = (x, y + (98.0 + 56.0 * (1.0 - come)) * scale);
+        sheet.text_within(&self.name, at, look, room, 1.0);
+
+        let come = self.field_in.value;
+        sheet.opacity = before * clear(come * 1.4 - 0.3);
+        let above = y + (122.0 + 46.0 * (1.0 - come)) * scale;
+        let frame = self.field.frame(x, above, scale, come);
+        let round = frame[3] / 2.0;
+        self.glass(sheet, frame, round, None);
+        let (color, strength) = self.field.edge(come);
+        let [left, high, width, height] = frame;
+        let inside = [left + 0.5, high + 0.5, width - 1.0, height - 1.0];
+        sheet.path(outline(inside, round), Some(1.0), color, strength);
+        self.field.draw(sheet, (x, high + height / 2.0), scale);
+
         let look = ink(14.0 * scale, Weight::MEDIUM, Align::Center);
         let turned = unit(&self.hint.turned) * 2.0;
-        let below = (x, field[1] + height + 20.0 * scale);
+        let below = above + (field::SIZE.1 + 20.0) * scale;
         for (words, share) in [
             (&self.hint.before, 1.0 - turned),
             (&self.hint.now, turned - 1.0),
         ] {
             if share > 0.0 {
-                sheet.text_within(words, below, look, room, 0.8 * share);
+                let at = (x, below - 8.0 * (1.0 - share) * scale);
+                if words == pause::WORDS {
+                    self.pause.draw(sheet, at, scale, 0.8 * share);
+                    continue;
+                }
+                sheet.text_within(words, at, look, room, 0.8 * share);
             }
         }
         sheet.opacity = before;
@@ -995,13 +1445,13 @@ mod tests {
         rest(&mut front);
         assert!(!front.is_awake());
         assert!(front.key(Key::Space).is_none());
-        assert!(front.is_awake() && front.letters == 0);
+        assert!(front.is_awake() && front.field.letters() == 0);
         front.rest();
         write(&mut front, "abc");
         assert!(front.is_awake());
         let secret = front.key(Key::Press).unwrap();
         assert_eq!(secret.words(), "abc");
-        assert!(front.is_checking() && front.letters == 3);
+        assert!(front.is_checking() && front.field.letters() == 3);
         assert!(front.key(Key::Letter('d')).is_none());
         assert!(front.key(Key::Press).is_none());
     }
@@ -1013,7 +1463,7 @@ mod tests {
         front.key(Key::Press).unwrap();
         front.answer(Verdict::Wrong(None));
         rest(&mut front);
-        assert!(!front.is_gone() && front.letters == 0);
+        assert!(!front.is_gone() && front.field.letters() == 0);
         assert_eq!(front.hint.now, REFUSED);
         assert!(front.key(Key::Press).is_none());
         write(&mut front, "x");
@@ -1032,11 +1482,140 @@ mod tests {
     }
 
     #[test]
+    fn many_wrong_answers_only_make_it_wait() {
+        let mut front = front();
+        for miss in 1..=5 {
+            write(&mut front, "abc");
+            assert!(front.key(Key::Press).is_some(), "it stops at {miss}");
+            front.answer(Verdict::Wrong(None));
+        }
+        assert_eq!(front.hint.now, pause::WORDS);
+        write(&mut front, "right");
+        assert!(front.key(Key::Press).is_none());
+        assert_eq!(front.hint.now, pause::WORDS);
+        front.count_down(Instant::now() + Duration::from_secs(6));
+        assert!(front.hint.now.is_empty() && front.next_count().is_none());
+        rest(&mut front);
+        let secret = front.key(Key::Press).unwrap();
+        assert_eq!(secret.words(), "right");
+        front.answer(Verdict::Broken("broken".into()));
+        assert!(front.next_count().is_none());
+    }
+
+    #[test]
+    fn a_pull_opens_and_shuts_it() {
+        let mut front = front();
+        rest(&mut front);
+        front.pull(0.5);
+        front.step(STEP);
+        assert!(!front.settled() && front.haze() > 0.0);
+        rest(&mut front);
+        assert!(!front.is_awake() && front.haze() == 0.0);
+        front.pull(1.0);
+        let mut before = 0.0;
+        for _ in 0..600 {
+            front.step(STEP);
+            assert!((front.haze() - before).abs() < 0.2, "it jumps");
+            before = front.haze();
+        }
+        assert!(front.settled() && front.is_awake() && front.haze() == 1.0);
+        write(&mut front, "abc");
+        front.pull(-1.0);
+        rest(&mut front);
+        assert!(!front.is_awake() && front.secret.is_empty());
+        front.pull(9.0);
+        assert_eq!(front.pull.target(), PULLED.1);
+        write(&mut front, "abc");
+        front.key(Key::Press).unwrap();
+        front.pull(-1.0);
+        rest_while_checking(&mut front);
+        assert!(front.is_awake());
+    }
+
+    fn rest_while_checking(front: &mut Front) {
+        for _ in 0..600 {
+            front.step(STEP);
+        }
+        assert!(front.is_checking() && front.pull.settled());
+    }
+
+    #[test]
+    fn another_player_can_be_picked_only_while_it_is_awake() {
+        let mut front = front();
+        let view = View::new((1920, 1080), None);
+        let track = |key: u32, title: &str| Track {
+            key,
+            players: vec![(4, "Songs".into()), (7, "Films".into())],
+            song: crate::music::Song {
+                title: title.into(),
+                ..Default::default()
+            },
+            art: None,
+            playing: true,
+            goes_back: true,
+            goes_on: true,
+            length: None,
+            place: None,
+        };
+        let mut view = view;
+        view.here.jump(1.0);
+        front.set_track(Some(track(4, "One")));
+        rest(&mut front);
+        let at = |view: &View, index| {
+            let [x, y, width, height] = view.chip_frame(index, 2, 1.0);
+            (x + width / 2.0, y + height / 2.0)
+        };
+        assert_eq!(front.spot_at(&view, at(&view, 1)), Spot::Elsewhere);
+        front.wake();
+        rest(&mut front);
+        let spot = front.spot_at(&view, at(&view, 1));
+        assert_eq!(spot, Spot::Player(7));
+        assert_eq!(front.press(spot), Some(Order::Music(Wish::Pick(7))));
+        front.set_track(Some(track(7, "Two")));
+        assert_eq!((front.sung.value, front.picked.target()), (0.0, 1.0));
+        assert_eq!(front.old_song.as_ref().unwrap().title, "One");
+        rest(&mut front);
+        front.press(Spot::Cover);
+        rest(&mut front);
+        assert_eq!(front.chips.value, 0.0);
+    }
+
+    #[test]
+    fn a_session_is_chosen_and_power_is_asked_twice() {
+        let mut front = front();
+        let mut view = View::new((1920, 1080), None);
+        view.here.jump(1.0);
+        let left = (64.0 + 118.0 * 1.5, 1080.0 - 66.0);
+        let right = (1920.0 - 64.0 - 59.0, 1080.0 - 66.0);
+        assert_eq!(front.spot_at(&view, left), Spot::Elsewhere);
+        front.stand_guard(vec!["Euphony".into(), "COSMIC".into()], 0);
+        assert_eq!(front.spot_at(&view, left), Spot::Session(1));
+        assert_eq!(front.press(Spot::Session(1)), None);
+        assert_eq!((front.session(), front.is_awake()), (1, false));
+        front.choose_next_session();
+        assert_eq!(front.session(), 0);
+        let off = front.spot_at(&view, right);
+        assert_eq!(off, Spot::Power(Power::ShutDown));
+        front.point(Some(off));
+        assert_eq!(front.press(off), None);
+        front.point(None);
+        front.point(Some(off));
+        assert_eq!(front.press(off), None);
+        assert_eq!(front.press(off), Some(Order::Power(Power::ShutDown)));
+        write(&mut front, "abc");
+        front.key(Key::Press).unwrap();
+        front.press(Spot::Session(1));
+        front.choose_next_session();
+        assert_eq!(front.session(), 0);
+        assert_eq!((front.press(off), front.press(off)), (None, None));
+    }
+
+    #[test]
     fn escape_forgets_what_was_typed() {
         let mut front = front();
         write(&mut front, "secret");
         front.key(Key::Close);
-        assert!(!front.is_awake() && front.secret.is_empty() && front.letters == 0);
+        assert!(!front.is_awake() && front.secret.is_empty() && front.field.letters() == 0);
         front.hold(true);
         assert_eq!(front.hint.now, CAPS);
     }

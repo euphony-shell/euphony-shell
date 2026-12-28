@@ -8,7 +8,7 @@ use std::{
 };
 
 use crate::{
-    config::{WALLPAPER_FILE, WALLPAPER_LARGEST, WALLPAPER_LEAST},
+    config::{LOCK_WALLPAPER_FILE, WALLPAPER_FILE, WALLPAPER_LARGEST, WALLPAPER_LEAST},
     lists,
     places::Area,
     thumbs::CAREFULLY,
@@ -18,7 +18,7 @@ const MARK: &str = "euphony wallpaper 1";
 const LONGEST_HEAD: u64 = 64;
 const LONGEST_PATH: u64 = 4096;
 
-const FINE: &str = "lanczos+accurate_rnd+full_chroma_int";
+pub const FINE: &str = "lanczos+accurate_rnd+full_chroma_int";
 pub const QUICK: &str = "area";
 
 pub struct Wallpaper {
@@ -29,6 +29,14 @@ pub struct Wallpaper {
 
 pub fn place() -> Option<PathBuf> {
     lists::locate(WALLPAPER_FILE)
+}
+
+pub fn lock_own() -> Option<PathBuf> {
+    lists::locate(LOCK_WALLPAPER_FILE).filter(|file| file.exists())
+}
+
+pub fn lock_place() -> Option<PathBuf> {
+    lock_own().or_else(place)
 }
 
 pub fn size_for(screens: impl Iterator<Item = Area>) -> (u32, u32) {

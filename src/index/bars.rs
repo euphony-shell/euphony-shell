@@ -22,6 +22,7 @@ const RADIUS: f32 = TALL / 2.0;
 const NAV: f32 = 62.0;
 const VIEW: f32 = 72.0;
 const TOGGLE: f32 = 36.0;
+const EMPTY: f32 = 108.0;
 const SEARCH: (f32, f32) = (36.0, 176.0);
 const APART: f32 = 8.0;
 const TITLE_APART: f32 = 14.0;
@@ -37,6 +38,8 @@ pub(super) struct Bar {
     pub forward: Frame,
     pub view: Frame,
     pub toggle: Frame,
+    pub empty: Frame,
+    pub fits: f32,
     pub search: Frame,
     pub clear: Frame,
     title: (f32, f32),
@@ -52,7 +55,7 @@ pub(super) struct Crumb {
 }
 
 impl Bar {
-    pub fn new((left, width): (f32, f32), seek: f32, toggle: f32) -> Self {
+    pub fn new((left, width): (f32, f32), seek: f32, [toggle, empty]: [f32; 2]) -> Self {
         let (left, right) = (left + EDGE, width - EDGE);
         let top = (BAR - TALL) / 2.0;
         let across = SEARCH.0 + (SEARCH.1 - SEARCH.0) * seek;
@@ -60,14 +63,19 @@ impl Bar {
         let toggled = search - (TOGGLE + APART) * toggle;
         let view = toggled - APART - VIEW;
         let title = left + NAV + TITLE_APART;
+        let emptied = view - APART - EMPTY;
+        let fits = ((emptied - left - NAV - APART) / 24.0).clamp(0.0, 1.0);
+        let until = view - (EMPTY + APART) * empty * fits;
         Self {
             back: [left, top, NAV / 2.0, TALL],
             forward: [left + NAV / 2.0, top, NAV / 2.0, TALL],
             view: [view, top, VIEW, TALL],
             toggle: [toggled, top, TOGGLE, TALL],
+            empty: [emptied, top, EMPTY, TALL],
+            fits,
             search: [search, top, across, TALL],
             clear: [right - QUERY_RIGHT, top + 4.0, TALL - 8.0, TALL - 8.0],
-            title: (title, (view - TITLE_APART - title).max(1.0)),
+            title: (title, (until - TITLE_APART - title).max(1.0)),
         }
     }
 }
@@ -258,6 +266,7 @@ impl Index {
             self.draw_tool(sheet, spot, frame, (drawing, lit));
         }
         self.draw_view(sheet, bar.view);
+        self.draw_empty(sheet, bar);
         let ready = self.form.ready(Spot::Details);
         if ready > 0.0 {
             sheet.opacity = ready;
@@ -290,6 +299,18 @@ impl Index {
             let size = 0.9 - 0.08 * near * self.form.depth(Spot::View);
             icon_sized(sheet, drawing, center, size, (color, 1.0));
         }
+    }
+
+    fn draw_empty(&self, sheet: &mut Sheet, bar: &Bar) {
+        let frame = bar.empty;
+        let ready = self.form.ready(Spot::Empty) * bar.fits;
+        let theme = theme();
+        let (heat, depth) = (self.form.heat(Spot::Empty), self.form.depth(Spot::Empty));
+        let warm = INK_REST + INK_HEAT * (heat + depth);
+        sheet.panel(frame, RADIUS, theme.text, warm * ready);
+        let color = shade(self.ground(), theme.text, 0.75 + 0.25 * heat);
+        let look = style(13.0, Weight::MEDIUM, color, Align::Center);
+        sheet.text_within("Empty Trash", middle(frame), look, EMPTY - 16.0, ready);
     }
 
     fn draw_search(&self, sheet: &mut Sheet, bar: &Bar) {
@@ -417,18 +438,25 @@ mod tests {
         side::Side,
     };
 
-    fn bar(width: i32, seek: f32) -> Bar {
+    fn bar(width: i32, seek: f32, empty: f32) -> Bar {
         let width = width as f32;
         let left = Side::across(f32::from(width >= WIDE));
         let roomy = f32::from(width >= ROOMY);
-        Bar::new((left, width), seek.max(roomy), roomy)
+        Bar::new((left, width), seek.max(roomy), [roomy, empty])
     }
 
     #[test]
     fn nothing_in_the_bar_overlaps_in_any_window() {
         for width in 480..=2000 {
             for seek in [0.0, 0.5, 1.0] {
-                let bar = bar(width, seek);
+                let full = bar(width, seek, 1.0);
+                let past = full.empty[0] > full.forward[0] + full.forward[2];
+                assert!(past || full.fits == 0.0, "{width}");
+                assert!(full.fits == 1.0 || seek > 0.0, "{width}");
+                assert!(full.empty[0] + EMPTY < full.view[0]);
+                let ends = full.title.0 + full.title.1;
+                assert!(full.fits < 1.0 || full.title.1 <= 1.0 || ends < full.empty[0]);
+                let bar = bar(width, seek, 0.0);
                 let (left, room) = bar.title;
                 assert!(left > bar.forward[0] + bar.forward[2]);
                 assert!(left + room < bar.view[0], "{width}");
@@ -438,7 +466,7 @@ mod tests {
                 }
                 assert_eq!(bar.search[0] + bar.search[2], width as f32 - EDGE);
             }
-            let title = bar(width, 0.0).title;
+            let title = bar(width, 0.0, 0.0).title;
             assert!(title.1 >= 120.0, "{width} {title:?}");
         }
     }

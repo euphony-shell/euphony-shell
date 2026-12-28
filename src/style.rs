@@ -10,6 +10,7 @@ use crate::{
     mono::Family,
 };
 
+const SWAYS: [&str; 2] = ["wallpaper-moves", "lock-moves"];
 pub const SIDES: [&str; 3] = ["Left", "Middle", "Right"];
 
 static PACE: AtomicU32 = AtomicU32::new(USUAL_PACE as u32);
@@ -19,6 +20,7 @@ pub struct Style {
     pub side: usize,
     pub pace: u8,
     pub font: Option<Family>,
+    pub sway: [bool; 2],
 }
 
 impl Default for Style {
@@ -27,6 +29,7 @@ impl Default for Style {
             side: 1,
             pace: USUAL_PACE,
             font: None,
+            sway: [false, true],
         }
     }
 }
@@ -70,6 +73,9 @@ impl Style {
             format!("notch = {}", SIDES[self.side].to_lowercase()),
             format!("pace = {}", self.pace),
         ];
+        for (name, sways) in SWAYS.iter().zip(self.sway) {
+            lines.push(format!("{name} = {}", if sways { "yes" } else { "no" }));
+        }
         if let Some(font) = &self.font {
             lines.push(format!("font = {}", font.name));
             let files = font.files.iter();
@@ -92,6 +98,14 @@ impl Style {
                     "pace" => {
                         let pace = value.parse().ok();
                         style.pace = pace.filter(|pace| PACES.contains(pace))?;
+                    }
+                    name if SWAYS.contains(&name) => {
+                        let place = SWAYS.iter().position(|known| *known == name)?;
+                        style.sway[place] = match value {
+                            "yes" => true,
+                            "no" => false,
+                            _ => return None,
+                        };
                     }
                     "font" if !value.is_empty() => name = Some(value.to_owned()),
                     "font-file" if value.starts_with('/') => files.push(PathBuf::from(value)),
@@ -126,6 +140,7 @@ mod tests {
                 name: "Some = Font".into(),
                 files: vec!["/a b/one.ttf".into(), "/two.ttf".into()],
             }),
+            sway: [true, false],
         };
         style.save(&file).unwrap();
         assert_eq!(Style::read(&file), style);
@@ -142,10 +157,11 @@ mod tests {
             "font =",
             "font-file = here.ttf",
             "colour = red",
+            "lock-moves = maybe",
         ]
         .map(String::from);
         let (style, problems) = Style::parse(&lines);
-        assert_eq!((style, problems.len()), (Style::default(), 6));
+        assert_eq!((style, problems.len()), (Style::default(), 7));
         let lines = ["font = Alone".to_owned()];
         assert_eq!(Style::parse(&lines).0.font, None);
     }

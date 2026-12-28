@@ -1,16 +1,21 @@
 use std::{
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{self, ErrorKind, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
 };
 
 use crate::{
     app::Waker,
-    config::{PHOTO_LARGEST, PHOTO_ROOM, PHOTO_SAVING},
+    config::{PHOTO_KEPT, PHOTO_LARGEST, PHOTO_ROOM, PHOTO_SAVING, PHOTO_WORKERS},
     facts,
     image::{Image, Picture},
     kinds::Kinds,
@@ -26,69 +31,181 @@ enum Need {
     Fine,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Order {
     path: PathBuf,
+    changed: i64,
     limit: (u32, u32),
-    need: Need,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grade {
+    Draft,
+    Whole,
+    Fine,
+}
+
+#[derive(Clone)]
 pub struct Print {
     pub path: PathBuf,
     pub picture: Option<Picture>,
     pub size: (u32, u32),
-    pub fine: bool,
+    pub grade: Grade,
+}
+
+#[derive(Default)]
+struct Desk {
+    wanted: Option<Order>,
+    sketch: Option<Order>,
+    waiting: Vec<(Order, Need)>,
+    busy: Vec<Order>,
+    kept: VecDeque<(Order, Print)>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Bench {
+    desk: Mutex<Desk>,
+    changed: Condvar,
 }
 
 pub struct Darkroom {
-    orders: Sender<Order>,
+    bench: Arc<Bench>,
     prints: Receiver<Print>,
+    shelf: Sender<Print>,
+    wake: Waker,
 }
 
+#[derive(Clone)]
 struct Worker {
-    orders: Receiver<Order>,
+    bench: Arc<Bench>,
     prints: Sender<Print>,
     wake: Waker,
-    thumbs: Option<Thumbs>,
-    kinds: Option<Kinds>,
-    ahead: Option<(Order, Print)>,
+    thumbs: Arc<Option<Thumbs>>,
+    kinds: Arc<OnceLock<Kinds>>,
+}
+
+impl Order {
+    fn new(path: &Path, limit: (u32, u32)) -> Self {
+        let changed = fs::metadata(path).map_or(0, |facts| facts.mtime());
+        Self {
+            path: path.to_owned(),
+            changed,
+            limit,
+        }
+    }
+}
+
+impl Desk {
+    fn next(&mut self) -> Option<(Order, Need)> {
+        let first = |need: Need| self.waiting.iter().position(|(_, other)| *other == need);
+        let index = [Need::Show, Need::Fine, Need::Ahead]
+            .into_iter()
+            .find_map(first)?;
+        let (order, need) = self.waiting.remove(index);
+        self.busy.push(order.clone());
+        Some((order, need))
+    }
+
+    fn keep(&mut self, order: Order, print: Print) {
+        self.kept.retain(|(known, _)| *known != order);
+        self.kept.push_back((order, print));
+        if self.kept.len() > PHOTO_KEPT {
+            self.kept.pop_front();
+        }
+    }
+}
+
+impl Bench {
+    fn take<T>(&self, mut pick: impl FnMut(&mut Desk) -> Option<T>) -> Option<T> {
+        let mut desk = self.desk.lock().unwrap();
+        loop {
+            if desk.closed {
+                return None;
+            }
+            if let Some(found) = pick(&mut desk) {
+                return Some(found);
+            }
+            desk = self.changed.wait(desk).unwrap();
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Desk)) {
+        change(&mut self.desk.lock().unwrap());
+        self.changed.notify_all();
+    }
+}
+
+impl Drop for Darkroom {
+    fn drop(&mut self) {
+        self.bench.change(|desk| desk.closed = true);
+    }
 }
 
 impl Darkroom {
     pub fn new(wake: Waker) -> Self {
-        let (orders, ordered) = mpsc::channel();
-        let (prints, printed) = mpsc::channel();
+        let (shelf, prints) = mpsc::channel();
         let worker = Worker {
-            orders: ordered,
-            prints,
-            wake,
-            thumbs: Thumbs::new(),
-            kinds: None,
-            ahead: None,
+            bench: Arc::default(),
+            prints: shelf.clone(),
+            wake: wake.clone(),
+            thumbs: Arc::new(Thumbs::new()),
+            kinds: Arc::default(),
         };
-        thread::spawn(move || worker.work());
-        Self {
-            orders,
-            prints: printed,
+        for _ in 0..PHOTO_WORKERS {
+            let worker = worker.clone();
+            thread::spawn(move || worker.develop_all());
         }
-    }
-
-    fn ask(&self, path: &Path, limit: (u32, u32), need: Need) {
-        let path = path.to_owned();
-        let _ = self.orders.send(Order { path, limit, need });
+        let bench = worker.bench.clone();
+        thread::spawn(move || worker.sketch_all());
+        Self {
+            bench,
+            prints,
+            shelf,
+            wake,
+        }
     }
 
     pub fn want(&self, path: &Path, limit: (u32, u32)) {
-        self.ask(path, limit, Need::Show);
-    }
-
-    pub fn expect(&self, path: Option<&PathBuf>, limit: (u32, u32)) {
-        if let Some(path) = path {
-            self.ask(path, limit, Need::Ahead);
+        let order = Order::new(path, limit);
+        let mut ready = None;
+        self.bench.change(|desk| {
+            desk.waiting.clear();
+            desk.wanted = Some(order.clone());
+            if let Some(index) = desk.kept.iter().position(|(known, _)| *known == order)
+                && let Some((known, print)) = desk.kept.remove(index)
+            {
+                ready = Some(print.clone());
+                desk.kept.push_back((known, print));
+                desk.sketch = None;
+                return;
+            }
+            if !desk.busy.contains(&order) {
+                desk.waiting.push((order.clone(), Need::Show));
+            }
+            desk.sketch = Some(order);
+        });
+        if let Some(print) = ready {
+            let _ = self.shelf.send(print);
+            (self.wake)();
         }
     }
 
+    pub fn expect(&self, paths: &[&Path], limit: (u32, u32)) {
+        self.bench.change(|desk| {
+            for order in paths.iter().map(|path| Order::new(path, limit)) {
+                let known = desk.kept.iter().any(|(known, _)| *known == order);
+                if !known && !desk.busy.contains(&order) {
+                    desk.waiting.push((order, Need::Ahead));
+                }
+            }
+        });
+    }
+
     pub fn refine(&self, path: &Path, limit: (u32, u32)) {
-        self.ask(path, limit, Need::Fine);
+        let order = Order::new(path, limit);
+        self.bench
+            .change(|desk| desk.waiting.push((order, Need::Fine)));
     }
 
     pub fn news(&self) -> Option<Print> {
@@ -97,57 +214,81 @@ impl Darkroom {
 }
 
 impl Worker {
-    fn work(mut self) {
-        let mut waiting: Vec<Order> = Vec::new();
-        loop {
-            if waiting.is_empty() {
-                match self.orders.recv() {
-                    Ok(order) => waiting.push(order),
-                    Err(_) => return,
+    fn develop_all(&self) {
+        while let Some((order, need)) = self.bench.take(Desk::next) {
+            let grade = if need == Need::Fine {
+                Grade::Fine
+            } else {
+                Grade::Whole
+            };
+            let print = self.develop(&order, grade);
+            let mut told = need != Need::Ahead;
+            self.bench.change(|desk| {
+                desk.busy.retain(|other| *other != order);
+                told |= desk.wanted.as_ref() == Some(&order);
+                if grade == Grade::Whole {
+                    desk.keep(order, print.clone());
                 }
-            }
-            waiting.extend(self.orders.try_iter());
-            let newest = waiting.iter().rposition(|order| order.need == Need::Show);
-            waiting.drain(..newest.unwrap_or(0));
-            let order = waiting.remove(0);
-            if order.need == Need::Ahead {
-                let print = self.develop(&order);
-                self.ahead = Some((order, print));
-                continue;
-            }
-            let known = self.ahead.take_if(|(known, _)| {
-                order.need == Need::Show && (&known.path, known.limit) == (&order.path, order.limit)
             });
-            let print = known.map_or_else(|| self.develop(&order), |(_, print)| print);
-            if self.prints.send(print).is_err() {
+            if told && !self.tell(print) {
                 return;
             }
-            (self.wake)();
         }
     }
 
-    fn develop(&mut self, order: &Order) -> Print {
+    fn sketch_all(&self) {
+        while let Some(order) = self.bench.take(|desk| desk.sketch.take()) {
+            let thumb = self.thumbs.as_ref().as_ref();
+            let thumb = thumb.and_then(|thumbs| thumbs.glance(&order.path, order.changed));
+            let Some((image, size)) = thumb.zip(facts::sides(&order.path)) else {
+                continue;
+            };
+            let print = Print {
+                path: order.path,
+                size: upright(size, (image.width, image.height)),
+                picture: Some(Picture::new(image)),
+                grade: Grade::Draft,
+            };
+            if !self.tell(print) {
+                return;
+            }
+        }
+    }
+
+    fn tell(&self, print: Print) -> bool {
+        let told = self.prints.send(print).is_ok();
+        (self.wake)();
+        told
+    }
+
+    fn develop(&self, order: &Order, grade: Grade) -> Print {
         let image = contain(&order.path, order.limit).ok();
         let image = image.or_else(|| self.borrow(&order.path));
         let shown = image.as_ref().map(|image| (image.width, image.height));
-        let (width, height) = shown.map_or((0, 0), |(width, height)| (width as u32, height as u32));
-        let size = match facts::sides(&order.path) {
-            Some((across, down)) if (across > down) != (width > height) => (down, across),
-            Some(size) => size,
-            None => (width, height),
-        };
+        let shown = shown.unwrap_or((0, 0));
+        let least = (shown.0 as u32, shown.1 as u32);
+        let size = facts::sides(&order.path).map_or(least, |size| upright(size, shown));
         Print {
             path: order.path.clone(),
             picture: image.map(Picture::new),
-            size: (size.0.max(width), size.1.max(height)),
-            fine: order.need == Need::Fine,
+            size: (size.0.max(least.0), size.1.max(least.1)),
+            grade,
         }
     }
 
-    fn borrow(&mut self, path: &Path) -> Option<Image> {
-        let kinds = self.kinds.get_or_insert_with(Kinds::load);
+    fn borrow(&self, path: &Path) -> Option<Image> {
+        let kinds = self.kinds.get_or_init(Kinds::load);
         let kind = kinds.of(&path.file_name()?.to_string_lossy());
-        self.thumbs.as_ref()?.make(path, kind.name, PHOTO_ROOM.0)
+        let thumbs = self.thumbs.as_ref().as_ref()?;
+        thumbs.make(path, kind.name, PHOTO_ROOM.0)
+    }
+}
+
+fn upright((across, down): (u32, u32), (width, height): (usize, usize)) -> (u32, u32) {
+    if (across > down) == (width > height) {
+        (across, down)
+    } else {
+        (down, across)
     }
 }
 
@@ -298,16 +439,16 @@ mod tests {
         let room = Darkroom::new(Arc::new(|| {}));
         let print = || room.prints.recv_timeout(Duration::from_secs(20)).unwrap();
         room.want(&folder.join("wide.ppm"), (200, 200));
-        room.expect(Some(&folder.join("small.ppm")), (200, 200));
+        room.expect(&[&folder.join("small.ppm")], (200, 200));
         let wide = print();
         let size = |print: &Print| {
             let picture = print.picture.as_ref().unwrap();
             (picture.image.width, picture.image.height)
         };
-        assert_eq!((size(&wide), wide.fine), ((200, 50), false));
+        assert_eq!((size(&wide), wide.grade), ((200, 50), Grade::Whole));
         room.refine(&folder.join("wide.ppm"), (4000, 4000));
         let fine = print();
-        assert_eq!((size(&fine), fine.fine), ((400, 100), true));
+        assert_eq!((size(&fine), fine.grade), ((400, 100), Grade::Fine));
         room.want(&folder.join("small.ppm"), (200, 200));
         assert_eq!(size(&print()), (20, 30));
         room.want(&folder.join("broken.png"), (200, 200));

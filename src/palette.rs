@@ -11,7 +11,8 @@ use crate::{
     book::{Book, Draft, LINE, Layer, Names, PAD, Paint, Sketch, Spot, Tone},
     canvas::{STAR_TURN, star},
     config::{
-        CORNERS, LOOKS_FOLDER, OPACITIES, PACES, Rgba, STYLE_FILE, THEME_FILE, WALLPAPER_FILE,
+        CORNERS, LOCK_WALLPAPER_FILE, LOOKS_FOLDER, OPACITIES, PACES, Rgba, STYLE_FILE, THEME_FILE,
+        WALLPAPER_FILE,
     },
     desktop::Desktop,
     form::{Kind, Place},
@@ -76,6 +77,8 @@ pub enum Id {
     Corners,
     Side,
     Pace,
+    Place,
+    Sway,
     Wall(usize),
     LetGo(usize),
     Choose,
@@ -85,7 +88,7 @@ pub enum Id {
 enum Step {
     Look(Choices),
     Style(Style),
-    Wall(Option<PathBuf>),
+    Wall(usize, Option<PathBuf>),
 }
 
 struct Look {
@@ -184,7 +187,7 @@ impl Palette {
         let locate = |name| lists::locate(name).unwrap_or_default();
         let shelf = Shelf::new(locate(LOOKS_FOLDER));
         let pictures = Pictures::new(wake.clone());
-        let walls = Walls::new(pictures, locate(WALLPAPER_FILE));
+        let walls = Walls::new(pictures, [WALLPAPER_FILE, LOCK_WALLPAPER_FILE].map(locate));
         Self::open((locate(THEME_FILE), locate(STYLE_FILE)), shelf, walls, wake)
     }
 
@@ -267,7 +270,12 @@ impl Palette {
         ];
         let paces = f32::from(PACES.end() - PACES.start());
         let pace = f32::from(self.style.pace - PACES.start()) / paces;
-        values.extend([(Id::Side, self.style.side as f32), (Id::Pace, pace)]);
+        let sways = f32::from(self.style.sway[self.walls.place]);
+        values.extend([
+            (Id::Side, self.style.side as f32),
+            (Id::Pace, pace),
+            (Id::Sway, sways),
+        ]);
         values.extend(self.walls.values());
         values.extend(self.font_values());
         let now = self.choices.colors();
@@ -309,7 +317,7 @@ impl Palette {
             Id::Fix => page == COLORS && faint,
             Id::Role | Id::Code | Id::Hue | Id::Strength | Id::Light => page == COLORS,
             Id::Opacity | Id::Corners | Id::Side | Id::Pace => page == SHAPE,
-            Id::Wall(_) | Id::Choose => page == WALLS,
+            Id::Place | Id::Sway | Id::Wall(_) | Id::Choose => page == WALLS,
             Id::LetGo(index) => page == WALLS && walls.lets_go(index),
             Id::Font(_) => page == FONTS,
         });
@@ -387,7 +395,7 @@ impl Palette {
         match before {
             Step::Look(choices) => self.wear(choices),
             Step::Style(style) => self.wear_style(style),
-            Step::Wall(wall) => self.wear_wall(wall),
+            Step::Wall(place, wall) => self.wear_wall(place, wall),
         }
     }
 
@@ -480,13 +488,18 @@ impl Palette {
             Id::Fix => choices.text = readable(choices.text, choices.base, CLEAR),
             Id::Opacity => choices.opacity = pick(value, &OPACITIES),
             Id::Corners => choices.corners = pick(value, &CORNERS),
+            Id::Place => {
+                self.walls.turn_to(value as usize);
+                return self.refresh();
+            }
             Id::Wall(index) => return self.choose_wall(index),
             Id::LetGo(index) => return self.let_go_of_wall(index),
             Id::Choose => return self.pick_wall(),
-            Id::Side | Id::Pace | Id::Font(_) => {
+            Id::Side | Id::Pace | Id::Font(_) | Id::Sway => {
                 let mut style = self.style.clone();
                 match id {
                     Id::Side => style.side = value as usize,
+                    Id::Sway => style.sway[self.walls.place] = value > 0.5,
                     Id::Pace => {
                         style.pace = (pick(value, &PACES) + PACE_STEP / 2) / PACE_STEP * PACE_STEP
                     }
@@ -1090,7 +1103,10 @@ mod tests {
         fn desk(&self) -> Desk<Palette> {
             let shelf = Shelf::new(self.0.join("themes"));
             let wake: Waker = std::sync::Arc::new(|| {});
-            let walls = Walls::new(Pictures::new(wake.clone()), self.0.join("wallpaper"));
+            let walls = Walls::new(
+                Pictures::new(wake.clone()),
+                ["wallpaper", "wallpaper-lock"].map(|name| self.0.join(name)),
+            );
             let files = (self.file(), self.0.join("style"));
             Desk::new(Palette::open(files, shelf, walls, wake))
         }
@@ -1196,7 +1212,7 @@ mod tests {
             has(app, 1) && !app.walls.pictures.is_busy()
         });
         assert_eq!(marks(&desk.app, 1), 1.0);
-        let hung = wallpaper::source_of(&desk.app.walls.file);
+        let hung = wallpaper::source_of(&desk.app.walls.files[0]);
         assert_eq!(hung, Some(picture("two.png")));
         click(&mut desk, Id::LetGo(1));
         assert!(has(&desk.app, 1));
@@ -1204,12 +1220,12 @@ mod tests {
         until(&mut desk, |app| !app.walls.pictures.is_busy());
         click(&mut desk, Id::LetGo(1));
         until(&mut desk, |app| !has(app, 1));
-        pictures::keep(&desk.app.walls.file, &picture("two.png")).unwrap();
-        pictures::keep(&desk.app.walls.file, &picture("one.png")).unwrap();
+        pictures::keep(&desk.app.walls.files[0], &picture("two.png")).unwrap();
+        pictures::keep(&desk.app.walls.files[0], &picture("one.png")).unwrap();
         desk.app.activate(true);
         until(&mut desk, |app| has(app, 2));
         assert_eq!(desk.app.book.form.shown(Spot::Own(Id::Wall(0))), 1.0);
-        let worn = |app: &Palette| wallpaper::source_of(&app.walls.file);
+        let worn = |app: &Palette| wallpaper::source_of(&app.walls.files[0]);
         click(&mut desk, Id::Wall(1));
         assert_eq!(desk.app.book.form.shown(Spot::Own(Id::Wall(1))), 1.0);
         until(&mut desk, |app| !app.walls.pictures.is_busy());
@@ -1238,6 +1254,57 @@ mod tests {
         click(&mut desk, Id::Wall(spoiled.unwrap()));
         until(&mut desk, |app| !app.walls.pictures.is_busy());
         assert_eq!(desk.app.book.form.shown(Spot::Own(Id::Wall(0))), 1.0);
+    }
+
+    #[test]
+    fn the_lock_has_a_picture_of_its_own_only_when_it_is_picked() {
+        let room = Room::new();
+        let picture = |name: &str| room.0.join("pictures").join(name);
+        paint(&picture("one.png"), [200, 40, 40, 255]);
+        paint(&picture("two.png"), [40, 40, 200, 255]);
+        let mut desk = room.desk();
+        desk.app.walls.size = (64, 40);
+        open(&mut desk, WALLS);
+        let rest = |desk: &mut Desk<Palette>, count: usize| {
+            until(desk, |app| {
+                let spot = Spot::Own(Id::Wall(count));
+                app.book.form.frame(spot).is_some() && !app.walls.pictures.is_busy()
+            });
+        };
+        let worn = |app: &Palette| {
+            [0, 1].map(|place| {
+                let from = wallpaper::source_of(&app.walls.files[place])?;
+                Some(from.file_name()?.to_string_lossy().into_owned())
+            })
+        };
+        let some = |name: &str| Some(name.to_owned());
+        desk.app.keep_wall(picture("one.png"));
+        rest(&mut desk, 1);
+        assert_eq!(worn(&desk.app), [some("one.png"), None]);
+        desk.app.act(Some((Spot::Own(Id::Place), 1.0)));
+        desk.rest();
+        assert_eq!(desk.app.book.form.shown(Spot::Own(Id::Wall(0))), 1.0);
+        desk.app.keep_wall(picture("two.png"));
+        rest(&mut desk, 2);
+        assert_eq!(worn(&desk.app), [some("one.png"), some("two.png")]);
+        assert!((1..=2).all(|index| !desk.app.walls.lets_go(index)));
+        desk.app.act(Some((Spot::Own(Id::Place), 0.0)));
+        desk.rest();
+        click(&mut desk, Id::Wall(0));
+        desk.app.act(Some((Spot::Own(Id::Place), 1.0)));
+        click(&mut desk, Id::Wall(0));
+        rest(&mut desk, 0);
+        assert_eq!(worn(&desk.app), [None, None]);
+        click(&mut desk, Id::Undo(WALLS));
+        rest(&mut desk, 0);
+        assert_eq!(
+            (worn(&desk.app), desk.app.walls.place),
+            ([None, some("two.png")], 1)
+        );
+        click(&mut desk, Id::Undo(WALLS));
+        rest(&mut desk, 0);
+        let both = [some("one.png"), some("two.png")];
+        assert_eq!((worn(&desk.app), desk.app.walls.place), (both, 0));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use std::{env, error::Error, path};
 
 use euphony_ui::{
     app_window::{self, Shape},
-    finder,
+    dress, finder,
+    greeter::Greeter,
     index::Index,
     momento::Purpose,
     palette::Palette,
@@ -74,7 +75,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     match env::args().nth(1).as_deref() {
         None => notch_window::run(),
         Some("orbit") => orbit_window::run(),
-        Some("lock") => lock_window::run(),
+        Some("lock") => lock_window::lock(),
+        Some("login") => match env::args().nth(2).as_deref() {
+            None => lock_window::login(),
+            Some("cancel") => Ok(Greeter::open()?.cancel()?),
+            Some("dress") => Ok(dress::run()?),
+            Some(_) => Err("usage: euphony-ui login [cancel | dress]".into()),
+        },
         Some("unlock") => Ok(euphony_ui::remote::Remote::unlock()?),
         Some("momento") => {
             let words: Vec<String> = env::args().skip(2).collect();

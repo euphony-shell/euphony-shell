@@ -1,3 +1,5 @@
+use std::f32::consts::TAU;
+
 use crate::{
     config::{MAX_FRAME_STEP, SPRING_DAMPING, SPRING_STIFFNESS},
     style::pace,
@@ -23,14 +25,39 @@ impl FrameClock {
     }
 }
 
-#[derive(Default)]
 pub struct Spring {
     pub value: f32,
     velocity: f32,
     target: f32,
+    stiffness: f32,
+    damping: f32,
+}
+
+impl Default for Spring {
+    fn default() -> Self {
+        Self {
+            value: 0.0,
+            velocity: 0.0,
+            target: 0.0,
+            stiffness: SPRING_STIFFNESS,
+            damping: SPRING_DAMPING,
+        }
+    }
 }
 
 impl Spring {
+    pub fn tuned(response: f32, damping: f32) -> Self {
+        let mut spring = Self::default();
+        spring.retune(response, damping);
+        spring
+    }
+
+    pub fn retune(&mut self, response: f32, damping: f32) {
+        let speed = TAU / response;
+        self.stiffness = speed * speed;
+        self.damping = 2.0 * speed * damping;
+    }
+
     pub fn jump(&mut self, value: f32) {
         self.value = value;
         self.target = value;
@@ -78,8 +105,7 @@ impl Spring {
         let mut remaining = elapsed.min(MAX_FRAME_STEP) * pace();
         while remaining > 0.0 {
             let dt = remaining.min(SUBSTEP);
-            let force =
-                (self.target - self.value) * SPRING_STIFFNESS - self.velocity * SPRING_DAMPING;
+            let force = (self.target - self.value) * self.stiffness - self.velocity * self.damping;
             self.velocity += force * dt;
             self.value += self.velocity * dt;
             remaining -= dt;

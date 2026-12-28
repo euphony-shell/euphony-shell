@@ -14,9 +14,10 @@ use zbus::{
 };
 
 use crate::{
-    config::{ART_PIXELS, PLAYER_PATIENCE},
+    config::{ART_PIXELS, PLAYER_FILE, PLAYER_PATIENCE},
     image::Image,
-    paths,
+    lists, paths,
+    text::capitalized,
     wallpaper::{self, QUICK},
 };
 
@@ -36,6 +37,7 @@ pub enum Wish {
     Toggle,
     Next,
     Look,
+    Pick(u32),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -47,6 +49,8 @@ pub struct Song {
 
 #[derive(Clone)]
 pub struct Track {
+    pub key: u32,
+    pub players: Vec<(u32, String)>,
     pub song: Song,
     pub art: Option<Image>,
     pub playing: bool,
@@ -67,6 +71,8 @@ enum Heard {
 
 #[derive(Default)]
 struct Player {
+    key: u32,
+    app: String,
     name: String,
     owner: String,
     song: Song,
@@ -80,6 +86,8 @@ struct Player {
 struct Desk {
     connection: Connection,
     players: Vec<Player>,
+    met: u32,
+    current: Option<u32>,
     art: (Option<PathBuf>, Option<Image>),
 }
 
@@ -102,7 +110,7 @@ impl Wish {
             Self::Previous => Some("Previous"),
             Self::Toggle => Some("PlayPause"),
             Self::Next => Some("Next"),
-            Self::Look => None,
+            Self::Look | Self::Pick(_) => None,
         }
     }
 }
@@ -284,6 +292,8 @@ impl Desk {
         Ok(Self {
             connection,
             players: Vec::new(),
+            met: 0,
+            current: None,
             art: (None, None),
         })
     }
@@ -295,6 +305,7 @@ impl Desk {
                     Heard::Ready => self.meet_everyone(),
                     Heard::Owner(name, owner) => self.meet(name, owner),
                     Heard::Changed(owner, changed) => self.learn(&owner, changed),
+                    Heard::Wish(Wish::Pick(key)) => self.pick(key),
                     Heard::Wish(wish) => self.carry_out(wish),
                     Heard::Moved => {}
                     Heard::Lost => {
@@ -303,8 +314,14 @@ impl Desk {
                     }
                 }
             }
+            self.settle();
             report(self.track());
         }
+    }
+
+    fn settle(&mut self) {
+        let picked = picked();
+        self.current = choose(&self.players, picked.as_deref(), self.current);
     }
 
     fn meet_everyone(&mut self) {
@@ -344,7 +361,10 @@ impl Desk {
             "GetAll",
             &PLAYER,
         ));
+        self.met += 1;
         let mut player = Player {
+            key: self.met,
+            app: self.app_name(&name, &owner),
             name,
             owner,
             ..Player::default()
@@ -371,11 +391,36 @@ impl Desk {
         }
     }
 
+    fn app_name(&self, name: &str, owner: &str) -> String {
+        let answer = zbus::block_on(self.connection.call_method(
+            Some(owner),
+            PATH,
+            Some(PROPERTIES),
+            "Get",
+            &(PLAYERS, "Identity"),
+        ));
+        let told = answer.and_then(|answer| answer.body().deserialize::<OwnedVariant>());
+        let told = told.ok().and_then(|told| String::try_from(told).ok());
+        let told = told.map(|told| told.split_whitespace().collect::<Vec<_>>().join(" "));
+        told.filter(|told| !told.is_empty())
+            .unwrap_or_else(|| short_name(name))
+    }
+
     fn chosen(&self) -> Option<&Player> {
-        let shown = || self.players.iter().rev().filter(|it| it.is_worth_showing());
-        shown()
-            .find(|player| player.playing)
-            .or_else(|| shown().next())
+        self.players
+            .iter()
+            .find(|player| Some(player.key) == self.current && player.is_worth_showing())
+    }
+
+    fn pick(&mut self, key: u32) {
+        let Some(player) = self.players.iter().find(|player| player.key == key) else {
+            return;
+        };
+        if let Some(file) = lists::runtime(PLAYER_FILE)
+            && let Err(error) = lists::write_to(&file, std::slice::from_ref(&player.name))
+        {
+            eprintln!("the picked player cannot be remembered: {error}");
+        }
     }
 
     fn carry_out(&self, wish: Wish) {
@@ -412,7 +457,12 @@ impl Desk {
         let place = self.position(player).map(|place| (place, Instant::now()));
         let art =
             (player.song.art != self.art.0).then(|| player.song.art.as_deref().and_then(draw_art));
+        let shown = self.players.iter().filter(|it| it.is_worth_showing());
+        let mut players: Vec<(u32, String)> = shown.map(|it| (it.key, it.app.clone())).collect();
+        players.sort_unstable_by_key(|(key, _)| *key);
         let mut track = Track {
+            key: player.key,
+            players,
             song: player.song.clone(),
             art: None,
             playing: player.playing,
@@ -427,6 +477,30 @@ impl Desk {
         track.art = self.art.1.clone();
         Some(track)
     }
+}
+
+fn picked() -> Option<String> {
+    lists::read_from(&lists::runtime(PLAYER_FILE)?)?
+        .into_iter()
+        .next()
+}
+
+fn choose(players: &[Player], picked: Option<&str>, current: Option<u32>) -> Option<u32> {
+    let shown = || players.iter().rev().filter(|it| it.is_worth_showing());
+    let current = || shown().find(|player| Some(player.key) == current);
+    shown()
+        .find(|player| Some(player.name.as_str()) == picked)
+        .or_else(|| current().filter(|player| player.playing))
+        .or_else(|| shown().find(|player| player.playing))
+        .or_else(current)
+        .or_else(|| shown().next())
+        .map(|player| player.key)
+}
+
+fn short_name(name: &str) -> String {
+    let rest = name.strip_prefix(PLAYERS).unwrap_or(name);
+    let rest = rest.trim_start_matches('.');
+    capitalized(rest.split('.').next().unwrap_or(rest))
 }
 
 fn draw_art(path: &std::path::Path) -> Option<Image> {
@@ -491,8 +565,43 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_player_stays_until_it_ends() {
+        let player = |key: u32, name: &str, playing| Player {
+            key,
+            name: name.into(),
+            playing,
+            song: Song {
+                title: "Song".into(),
+                ..Song::default()
+            },
+            ..Player::default()
+        };
+        let mut players = vec![player(1, "spotify", true), player(2, "brave", true)];
+        assert_eq!(choose(&players, None, None), Some(2));
+        assert_eq!(choose(&players, None, Some(1)), Some(1));
+        assert_eq!(choose(&players, Some("spotify"), Some(2)), Some(1));
+        players[0].playing = false;
+        assert_eq!(choose(&players, None, Some(1)), Some(2));
+        assert_eq!(choose(&players, Some("spotify"), Some(1)), Some(1));
+        players[0].stopped = true;
+        assert_eq!(choose(&players, Some("spotify"), Some(1)), Some(2));
+        players[1].playing = false;
+        assert_eq!(choose(&players, None, Some(2)), Some(2));
+        assert_eq!(choose(&[], Some("spotify"), Some(2)), None);
+    }
+
+    #[test]
+    fn a_player_without_a_name_is_told_by_its_address() {
+        assert_eq!(short_name("org.mpris.MediaPlayer2.vlc"), "Vlc");
+        let long = "org.mpris.MediaPlayer2.brave.instance12";
+        assert_eq!(short_name(long), "Brave");
+    }
+
+    #[test]
     fn a_paused_song_stands_still_and_never_passes_its_end() {
         let mut track = Track {
+            key: 1,
+            players: Vec::new(),
             song: Song::default(),
             art: None,
             playing: false,

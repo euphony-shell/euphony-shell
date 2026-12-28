@@ -299,11 +299,15 @@ impl<Id: Copy> Sketch<'_, Id> {
     }
 
     pub fn fact(&mut self, name: &str, words: &str, first: bool) {
+        self.fact_with(name, words, first, 0.62);
+    }
+
+    pub fn fact_with(&mut self, name: &str, words: &str, first: bool, share: f32) {
         if !first {
             self.rule();
         }
         let middle = self.y + FACT / 2.0;
-        self.pair(name, words, middle, 0.62, Layer::Always);
+        self.pair(name, words, middle, share, Layer::Always);
         self.y += FACT;
     }
 

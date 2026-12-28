@@ -21,6 +21,7 @@ pub mod hold;
 pub mod idle;
 pub mod input;
 pub mod lock;
+pub mod login;
 pub mod looks;
 #[cfg(feature = "measure")]
 pub mod measure;
@@ -31,6 +32,7 @@ pub mod previews;
 pub mod rank;
 pub mod remote;
 pub mod retry;
+pub mod routes;
 #[cfg(feature = "sabotage")]
 pub mod sabotage;
 pub mod settings;
@@ -39,6 +41,7 @@ pub mod snap;
 pub mod sprites;
 pub mod stars;
 pub mod state;
+pub mod sway;
 pub mod switcher;
 pub mod themes;
 pub mod titles;

@@ -37,6 +37,9 @@ impl Euphony {
     }
 
     pub fn follow_mode(&mut self) {
+        if self.login.is_some() {
+            return;
+        }
         self.launch(FOLLOW_MODE);
         self.sleep_when_idle(self.sleep_limit());
     }

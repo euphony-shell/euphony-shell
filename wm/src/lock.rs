@@ -30,9 +30,10 @@ use euphony_ui::{
 };
 
 use crate::{
-    config::{LOCK_FONT, LOCK_PATIENCE, LOCK_STATE},
+    config::{LOCK_FONT, LOCK_PATIENCE, LOCK_SINK, LOCK_STATE},
     frame::backdrop,
     guard::Ward,
+    login::Login,
     motion::Slide,
     state::Euphony,
 };
@@ -59,6 +60,7 @@ pub struct Lock {
     veil: Slide,
     before_sleep: bool,
     awaited: bool,
+    clearing: bool,
     id: Id,
 }
 
@@ -74,8 +76,16 @@ impl Lock {
             veil: Slide::default(),
             before_sleep: false,
             awaited: false,
+            clearing: false,
             id: Id::new(),
         }
+    }
+
+    pub fn shut(display: &DisplayHandle) -> Self {
+        let mut lock = Self::new(display);
+        lock.on = true;
+        lock.veil.jump(1.0);
+        lock
     }
 
     pub fn is_on(&self) -> bool {
@@ -95,13 +105,14 @@ impl Lock {
     }
 
     pub fn hides_everything(&self) -> bool {
-        self.on && self.veil.rests_at(1.0)
+        self.on && !self.clearing && self.veil.rests_at(1.0)
     }
 
     pub fn moving(&self) -> bool {
         !self.veil.rests_at(f64::from(u8::from(self.on)))
             || self.pending.is_some()
             || self.before_sleep
+            || self.clearing
     }
 
     pub fn sleep_cancelled(&mut self) {
@@ -117,6 +128,18 @@ impl Lock {
             .iter()
             .find(|(other, surface)| other == output && surface.alive())
             .map(|(_, surface)| surface.wl_surface())
+    }
+
+    pub fn sunk(&self, rect: Rectangle<f64, Logical>) -> Rectangle<f64, Logical> {
+        let alpha = f64::from(self.alpha());
+        let (sink, down) = LOCK_SINK;
+        let share = 1.0 - sink * alpha;
+        let size = (rect.size.w * share, rect.size.h * share);
+        let corner = (
+            rect.loc.x + (rect.size.w - size.0) / 2.0,
+            rect.loc.y + (rect.size.h - size.1) / 2.0 + down * alpha,
+        );
+        Rectangle::new(corner.into(), size.into())
     }
 
     pub fn alpha(&self) -> f32 {
@@ -157,8 +180,12 @@ impl SessionLockHandler for Euphony {
         self.lock.covered.clear();
         self.lock.on = true;
         tell_session(true);
+        self.watchers.tell("locked\n");
         if self.night.is_dark() {
             self.lock.veil.jump(1.0);
+        } else {
+            self.fly_for_lock(true);
+            self.lock.clearing = self.stars.clears_for_lock();
         }
         self.lock.veil.wake(self.clock.now().into());
         self.let_go_of_everything();
@@ -174,7 +201,11 @@ impl SessionLockHandler for Euphony {
     }
 
     fn unlock(&mut self) {
-        self.lock.on = false;
+        if let Some(login) = &mut self.login {
+            login.release();
+            return;
+        }
+        let covered = std::mem::take(&mut self.lock.on);
         self.lock.awaited = false;
         self.lock.before_sleep = false;
         tell_session(false);
@@ -184,6 +215,11 @@ impl SessionLockHandler for Euphony {
         self.lock.veil.wake(self.clock.now().into());
         self.guard.calm(Ward::Locker);
         self.cursor = CursorImageStatus::default_named();
+        if covered {
+            self.watchers.tell("opened\n");
+            self.fly_for_lock(false);
+            self.lock.clearing = self.stars.clears_for_lock();
+        }
         self.refresh_keyboard();
         self.refresh_pointer();
         self.redraw_all();
@@ -217,6 +253,7 @@ impl Euphony {
             self.guard.calm(Ward::Locker);
         }
         self.lock.awaited = true;
+        self.mantle.look();
         self.start(Ward::Locker);
     }
 
@@ -238,9 +275,10 @@ impl Euphony {
         if !self.lock.on {
             self.lock.on = true;
             tell_session(true);
+            self.watchers.tell("locked\n");
             self.let_go_of_everything();
         }
-        self.lock.veil.jump(1.0);
+        self.hide_at_once();
         let timer = Timer::from_duration(LOCK_PATIENCE);
         let waiting = self.handle.insert_source(timer, |_, _, state| {
             state.sleep_when_covered();
@@ -277,14 +315,22 @@ impl Euphony {
 
     fn confirm_lock(&mut self) {
         if let Some(confirmation) = self.lock.pending.take() {
-            self.lock.veil.jump(1.0);
+            self.hide_at_once();
             confirmation.lock();
             self.redraw_all();
         }
     }
 
+    fn hide_at_once(&mut self) {
+        self.stars.land();
+        self.lock.clearing = false;
+        self.lock.veil.jump(1.0);
+    }
+
     pub fn advance_lock(&mut self) {
-        let goal = f64::from(u8::from(self.lock.on));
+        self.lock.clearing &= self.stars.clears_for_lock();
+        let covers = self.lock.on && (self.lock.alpha() > 0.0 || self.stars.left_for_lock());
+        let goal = f64::from(u8::from(covers));
         self.lock.veil.advance(goal, self.clock.now().into());
     }
 
@@ -315,13 +361,14 @@ impl Euphony {
     }
 
     pub fn keep_locked(&mut self) {
-        if !self.lock.on {
+        if !self.lock.on || self.login.as_ref().is_some_and(Login::is_leaving) {
             return;
         }
         self.lock.surfaces.retain(|(_, surface)| surface.alive());
         if !self.lock.is_owned() && self.guard.is_idle(Ward::Locker) {
             self.start(Ward::Locker);
         }
+        self.refresh_keyboard();
         let under = self.lock_under(self.pointer_location());
         let pointer = self.seat.get_pointer();
         if pointer
@@ -342,9 +389,8 @@ impl Euphony {
     }
 
     pub fn lock_target(&self) -> Option<WlSurface> {
-        let active = self.active_output();
-        active
-            .and_then(|output| self.lock.surface_on(&output))
+        let main = self.main_output();
+        main.and_then(|output| self.lock.surface_on(&output))
             .or_else(|| {
                 let mut surfaces = self.lock.surfaces.iter();
                 let (_, surface) = surfaces.find(|(_, surface)| surface.alive())?;

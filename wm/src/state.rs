@@ -54,10 +54,12 @@ use smithay::{
 };
 
 use euphony_ui::{
+    places,
     settings::{self, Choices},
     shortcuts::{self, Held, Shortcuts},
     style::{self, Style},
     vitals::is_plugged,
+    wallpaper,
 };
 
 use crate::{
@@ -76,6 +78,7 @@ use crate::{
     hardware::Hardware,
     idle::Idle,
     lock::Lock,
+    login::{Login, Purpose},
     looks::Looks,
     motion::Motions,
     night::Night,
@@ -87,6 +90,7 @@ use crate::{
     snap::Preview,
     sprites::Gallery,
     stars::Stars,
+    sway::Sway,
     switcher::{Parallax, Recent},
     themes::Themes,
     titles::{Hit, Titles, below_title},
@@ -125,12 +129,16 @@ pub struct Euphony {
     pub x11: X11,
     pub guard: Guard,
     pub lock: Lock,
+    pub login: Option<Login>,
+    pub dressing: Option<RegistrationToken>,
     pub idle: Idle,
     pub anchor: Anchor,
     pub night: Night,
     pub xwayland_shell_state: XWaylandShellState,
     pub themes: Themes,
     pub wall: Wall,
+    pub mantle: Wall,
+    pub sway: Sway,
     pub style: Style,
     pub choices: Choices,
     pub shortcuts: Shortcuts,
@@ -194,6 +202,7 @@ impl Euphony {
     pub fn new(
         event_loop: &EventLoop<'static, Self>,
         seat_name: &str,
+        purpose: Purpose,
     ) -> Result<Self, Box<dyn Error>> {
         let display = Display::<Self>::new()?;
         let dh = display.handle();
@@ -213,15 +222,22 @@ impl Euphony {
 
         let socket = listen(&handle, display)?;
         let remote = Remote::listen(&handle, &socket)?;
-        let x11 = X11::new(&handle);
+        let desktop = purpose == Purpose::Desktop;
+        let x11 = if desktop {
+            X11::new(&handle)
+        } else {
+            X11::absent()
+        };
         let themes = Themes::new();
-        let wall = Wall::listen(&handle);
+        let mut wall = Wall::listen(&handle, wallpaper::place, |state| &mut state.wall);
+        wall.look();
+        let mantle = Wall::listen(&handle, wallpaper::lock_own, |state| &mut state.mantle);
         let style = style::wear();
         let mut titles = Titles::default();
         if style.font.is_some() {
             titles.write_with(style.font.as_ref());
         }
-        if let Err(error) = choices::watch(&handle) {
+        if let Err(error) = choices::watch(&handle, purpose) {
             eprintln!("theme and settings changes need a restart: {error}");
         }
         Ok(Self {
@@ -244,6 +260,8 @@ impl Euphony {
             stars: Stars::default(),
             themes,
             wall,
+            mantle,
+            sway: Sway::default(),
             style,
             choices,
             shortcuts: shortcuts::load().0,
@@ -254,16 +272,25 @@ impl Euphony {
             x11,
             xwayland_shell_state: XWaylandShellState::new::<Self>(&dh),
             guard: Guard::default(),
-            lock: Lock::new(&dh),
+            lock: if desktop {
+                Lock::new(&dh)
+            } else {
+                Lock::shut(&dh)
+            },
+            login: (!desktop).then(Login::new),
+            dressing: None,
             idle: Idle::new(&dh),
             anchor: Anchor::default(),
             night: Night::default(),
             looks: Looks::default(),
             doors: Doors::default(),
             titles,
-            settings: Settings::prepare()
-                .inspect_err(|error| eprintln!("applications keep their own buttons: {error}"))
-                .ok(),
+            settings: desktop.then(Settings::prepare).and_then(|made| {
+                made.inspect_err(|error| {
+                    eprintln!("applications keep their own buttons: {error}");
+                })
+                .ok()
+            }),
             focused: None,
             launching: None,
             super_alone: false,
@@ -273,7 +300,11 @@ impl Euphony {
             capture_sessions: Vec::new(),
             watchers: Watchers::default(),
             popups: PopupManager::default(),
-            cursor: CursorImageStatus::default_named(),
+            cursor: if desktop {
+                CursorImageStatus::default_named()
+            } else {
+                CursorImageStatus::Hidden
+            },
             arrow: cursor::arrow(),
             held_shortcuts: Vec::new(),
             repeating: None,
@@ -318,6 +349,7 @@ impl Euphony {
         self.choose_x11_screen();
         self.settle_hold();
         self.keep_locked();
+        self.finish_login();
         self.anchor_memory();
         self.develop_photos();
         self.go_on_filming();
@@ -388,12 +420,15 @@ impl Euphony {
         self.advance_wallpaper();
         self.titles.advance(now);
         self.advance_lock();
+        self.advance_login();
+        self.advance_sway();
         self.night.advance(now);
     }
 
     pub fn animating(&self) -> bool {
         !self.motions.is_empty()
             || self.lock.moving()
+            || self.login.as_ref().is_some_and(Login::moving)
             || self.night.moving()
             || self.desks.sliding()
             || self.preview_moving()
@@ -402,6 +437,8 @@ impl Euphony {
             || self.doors.moving()
             || self.themes.moving()
             || self.wall.moving()
+            || self.mantle.moving()
+            || self.sway.moving()
             || self.parallax.as_ref().is_some_and(Parallax::moving)
     }
 
@@ -421,6 +458,8 @@ impl Euphony {
             stars: &self.stars,
             gallery: &self.gallery,
             wall: &self.wall,
+            mantle: &self.mantle,
+            sway: &self.sway,
             menus: &self.x11.menus,
             looks: &self.looks,
             doors: &self.doors,
@@ -429,6 +468,7 @@ impl Euphony {
             shade: &self.shade,
             lock: &self.lock,
             night: &self.night,
+            login: self.login.as_ref(),
         }
     }
 
@@ -571,6 +611,13 @@ impl Euphony {
             .clone()
             .filter(|output| self.space.outputs().any(|other| other == output))
             .or_else(|| self.output_under_pointer())
+    }
+
+    pub fn main_output(&self) -> Option<Output> {
+        let outputs: Vec<_> = self.space.outputs().collect();
+        let names: Vec<_> = outputs.iter().map(|output| output.name()).collect();
+        let main = places::main_screen(self.choices.main_screen.as_deref(), &names)?;
+        outputs.get(main).map(|output| (*output).clone())
     }
 
     pub fn output_under_pointer(&self) -> Option<Output> {

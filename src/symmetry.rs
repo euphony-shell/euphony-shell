@@ -11,12 +11,15 @@ use crate::{
     form::{Kind, Place},
     keyring::{Keyring, Part},
     modes::{self, Mode},
+    person::{self, Person},
+    profile::Profile,
     radios::{self, Band, Radios},
     remote::News,
     rows::{MODE_NAMES, Row},
     screens::Stage,
     settings::{self, Choices, Layout},
     sheet::{Frame, Sheet},
+    specs::{self, Specs},
     spring::Spring,
     text::{Text, capitalized},
     theme::theme,
@@ -32,6 +35,7 @@ const PAGES: Names = &[
     ("Power", Icon::Moon),
     ("Input", Icon::Mouse),
     ("Shortcuts", Icon::Keys),
+    ("Profile", Icon::Person),
     ("About", Icon::Planet),
 ];
 const SCREENS: usize = 0;
@@ -40,9 +44,11 @@ const BLUETOOTH: usize = 2;
 const POWER: usize = 3;
 const INPUT: usize = 4;
 const KEYS: usize = 5;
-const ABOUT: usize = 6;
+const PROFILE: usize = 6;
+const ABOUT: usize = 7;
 
-const DOORS: [(&str, usize); 3] = [
+const DOORS: [(&str, usize); 4] = [
+    ("profile", PROFILE),
     ("shortcuts", KEYS),
     ("wifi", WIFI),
     ("bluetooth", BLUETOOTH),
@@ -51,6 +57,9 @@ const DOORS: [(&str, usize); 3] = [
 const MARK: f32 = 5.0;
 const STAGE: (f32, f32) = (210.0, 330.0);
 const SPIN: f32 = 3.2;
+const SPEC_NAMES: f32 = 0.34;
+const MAIN_ROOM: f32 = 150.0;
+const SEATS: [&str; 4] = [""; 4];
 
 struct Card {
     title: &'static str,
@@ -90,15 +99,23 @@ const INPUT_CARDS: [Card; 3] = [
     },
 ];
 
+const PROFILE_CARDS: [Card; 1] = [Card {
+    title: "Time",
+    rows: &[Row::Clock],
+}];
+const FORMS: [usize; 3] = [POWER, INPUT, PROFILE];
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Id {
     Reset(usize),
     Row(Row),
     Screen(u32),
+    Main,
     Undo,
     Check,
     Keys(Part),
     Radio(radios::Id),
+    Person(person::Part),
 }
 
 enum Found {
@@ -106,6 +123,7 @@ enum Found {
     Modes(Vec<Mode>),
     Report(Result<Report, String>),
     Apps(Vec<apps::App>),
+    Specs(Specs),
 }
 
 struct Support {
@@ -147,6 +165,8 @@ pub struct Symmetry {
     resets: [Spring; PAGES.len()],
     keys: Keyring,
     radios: Radios,
+    person: Person,
+    specs: Specs,
     pasting: bool,
     knows_apps: bool,
     undo: Spring,
@@ -170,6 +190,7 @@ fn cards_of(page: usize) -> &'static [Card] {
     match page {
         POWER => &POWER_CARDS,
         INPUT => &INPUT_CARDS,
+        PROFILE => &PROFILE_CARDS,
         _ => &[],
     }
 }
@@ -219,6 +240,8 @@ impl Symmetry {
             resets: Default::default(),
             keys: Keyring::load(),
             radios: Radios::new(wake.clone()),
+            person: Person::new(Profile::ours(), wake.clone()),
+            specs: Specs::new(),
             pasting: false,
             knows_apps: false,
             undo: Spring::default(),
@@ -238,12 +261,17 @@ impl Symmetry {
             found,
         };
         symmetry.search(|| Found::Facts(about::gather()));
+        symmetry.search(|| Found::Specs(specs::gather()));
         symmetry.search(|| Found::Modes(modes::offered()));
         if let Some(page) = page.and_then(page_named) {
             symmetry.book.start_at(page);
             symmetry.radios.look_at(band_of(page));
         }
         symmetry
+    }
+
+    fn all_rows(&self) -> impl Iterator<Item = Row> {
+        FORMS.into_iter().flat_map(|page| self.rows(page))
     }
 
     fn rows(&self, page: usize) -> impl Iterator<Item = Row> {
@@ -269,14 +297,17 @@ impl Symmetry {
         let resets: [bool; PAGES.len()] = std::array::from_fn(|page| self.can_reset(page));
         let (undo, checking) = (self.stage.can_undo(), self.checking);
         let rows: Vec<Row> = self.rows(page).collect();
-        let (keys, radios) = (&self.keys, &self.radios);
+        let (keys, radios, person) = (&self.keys, &self.radios, &self.person);
+        let many = self.stage.tiles().count() > 1;
         self.book.open(|id| match id {
             Id::Reset(other) => other == page && resets[other],
             Id::Row(row) => rows.contains(&row),
             Id::Screen(_) => page == SCREENS,
+            Id::Main => page == SCREENS && many,
             Id::Undo => page == SCREENS && undo,
             Id::Check => page == ABOUT && !checking,
             Id::Keys(part) => page == KEYS && keys.is_open(part),
+            Id::Person(part) => page == PROFILE && person.is_open(part),
             Id::Radio(id) => {
                 let (radios::Id::Switch(band) | radios::Id::Part(band, _)) = id;
                 band_of(page) == Some(band) && radios.is_open(id)
@@ -305,6 +336,7 @@ impl Symmetry {
             let layout = self.stage.layout();
             let names: Vec<&str> = layout.iter().map(|(name, _)| &**name).collect();
             choices.forget_screens(&names);
+            choices.main_screen = None;
         }
         choices
     }
@@ -314,6 +346,8 @@ impl Symmetry {
             return;
         }
         self.keys.leave();
+        self.person.leave();
+        self.hear_person();
         self.radios.look_at(band_of(page));
         if page == ABOUT {
             self.search(|| Found::Facts(about::gather()));
@@ -334,11 +368,21 @@ impl Symmetry {
     }
 
     fn show_choices(&mut self) {
-        let rows: Vec<Row> = self.rows(POWER).chain(self.rows(INPUT)).collect();
+        let rows: Vec<Row> = self.all_rows().collect();
         for row in rows {
             let value = row.read(&self.choices);
             self.book.form.set(Spot::Own(Id::Row(row)), value);
         }
+        self.show_main();
+    }
+
+    fn main(&self) -> f32 {
+        self.stage.main(self.choices.main_screen.as_deref()) as f32
+    }
+
+    fn show_main(&mut self) {
+        let main = self.main();
+        self.book.form.set(Spot::Own(Id::Main), main);
     }
 
     fn adopt(&mut self, mut choices: Choices) {
@@ -378,7 +422,17 @@ impl Symmetry {
     }
 
     fn hear_keys(&mut self) {
-        match self.keys.notice.take() {
+        let notice = self.keys.notice.take();
+        self.hear(notice);
+    }
+
+    fn hear_person(&mut self) {
+        let notice = self.person.notice.take();
+        self.hear(notice);
+    }
+
+    fn hear(&mut self, notice: Option<String>) {
+        match notice {
             Some(words) if words.is_empty() => self.book.hush(),
             Some(words) => self.book.tell(words),
             None => {}
@@ -408,6 +462,11 @@ impl Symmetry {
             Some((Spot::Page(page), _)) => self.turn_to(page),
             Some((Spot::Own(Id::Reset(page)), _)) => self.reset(page),
             Some((Spot::Own(Id::Row(row)), value)) => self.change(row, value),
+            Some((Spot::Own(Id::Main), value)) => {
+                let mut choices = self.choices.clone();
+                choices.main_screen = self.stage.name(value as usize);
+                self.apply(choices);
+            }
             Some((Spot::Own(Id::Undo), _)) => {
                 let layout = self.stage.undo();
                 self.place_screens(layout);
@@ -421,6 +480,11 @@ impl Symmetry {
                 self.radios.act(id, value);
                 self.book.spoil();
             }
+            Some((Spot::Own(Id::Person(part)), _)) => {
+                self.person.act(part);
+                self.hear_person();
+                self.reopen();
+            }
             Some((Spot::Own(Id::Screen(_)), _)) | None => {}
         }
     }
@@ -432,6 +496,7 @@ impl Symmetry {
             SCREENS => self.sketch_screens(&mut sketch),
             ABOUT => self.sketch_about(&mut sketch),
             KEYS => self.keys.sketch(&mut sketch),
+            PROFILE => self.sketch_profile(&mut sketch),
             _ if let Some(band) = band_of(page) => {
                 self.radios.sketch(&mut sketch, band, Id::Radio);
             }
@@ -445,6 +510,22 @@ impl Symmetry {
             sketch.corner_button(Id::Reset(page), "Reset");
         }
         sketch.done()
+    }
+
+    fn sketch_profile(&mut self, sketch: &mut Sketch<Id>) {
+        self.person.sketch(sketch, Id::Person);
+        for card in &PROFILE_CARDS {
+            self.sketch_rows(sketch, card);
+        }
+        if self.specs.is_empty() {
+            return;
+        }
+        sketch.heading("This computer");
+        sketch.card(|sketch| {
+            for (index, (name, words)) in self.specs.iter().enumerate() {
+                sketch.fact_with(name, words, index == 0, SPEC_NAMES);
+            }
+        });
     }
 
     fn sketch_rows(&self, sketch: &mut Sketch<Id>, card: &Card) {
@@ -467,11 +548,13 @@ impl Symmetry {
     }
 
     fn sketch_screens(&mut self, sketch: &mut Sketch<Id>) {
-        let left = self.book.size.1 - sketch.y - MARGIN - FOOT;
+        let many = self.stage.tiles().count();
+        let alone = many < 2;
+        let below = if alone { 0.0 } else { MAIN_ROOM };
+        let left = self.book.size.1 - sketch.y - MARGIN - FOOT - below;
         let height = left.clamp(STAGE.0, STAGE.1).round();
         let stage = [sketch.left, sketch.y, sketch.width, height];
         self.stage.resize(stage);
-        let alone = self.stage.tiles().count() < 2;
         sketch.card(|sketch| {
             sketch.y += height;
             for (key, frame) in self.stage.tiles() {
@@ -484,6 +567,16 @@ impl Symmetry {
                 "Drag a screen to where it stands on your desk."
             };
             sketch.offer(words, Id::Undo, "Undo");
+        });
+        if alone {
+            return;
+        }
+        sketch.heading("");
+        sketch.card(|sketch| {
+            let seats = Kind::Choice(&SEATS[..many.min(SEATS.len())]);
+            let hint = "The lock and login screens ask for the password here. \
+                        While it is unplugged, the laptop takes over.";
+            sketch.setting(Id::Main, seats, "Main screen", hint);
         });
     }
 
@@ -614,6 +707,13 @@ impl Paint for Symmetry {
     }
 
     fn control(&self, sheet: &mut Sheet, id: Id, _: Rgba) -> bool {
+        if id == Id::Main
+            && let Some(frame) = self.book.form.frame(Spot::Own(id))
+        {
+            let shown = self.book.form.shown(Spot::Own(id));
+            widgets::choice(sheet, frame, &self.stage.titles(), shown);
+            return true;
+        }
         if id == Id::Check
             && let Some([x, y, _, height]) = self.book.form.frame(Spot::Own(id))
         {
@@ -628,6 +728,9 @@ impl Paint for Symmetry {
     fn on_page(&self, sheet: &mut Sheet, page: usize, ground: Rgba, around: Rgba) {
         if page == KEYS {
             self.keys.draw(sheet, &self.book.form, around);
+        }
+        if page == PROFILE {
+            self.person.draw(sheet);
         }
         if let Some(band) = band_of(page) {
             let heat = |id| self.book.form.heat(Spot::Own(Id::Radio(id)));
@@ -648,6 +751,7 @@ impl Paint for Symmetry {
 impl App for Symmetry {
     fn arrange(&mut self, text: &mut Text) {
         self.keys.arrange(text, self.book.size);
+        self.person.arrange(text);
         if self.book.page == KEYS && !std::mem::replace(&mut self.knows_apps, true) {
             self.search(|| Found::Apps(apps::installed()));
         }
@@ -656,17 +760,20 @@ impl App for Symmetry {
         }
         let drafts = (0..PAGES.len()).map(|page| self.draft(page, text));
         let drafts = drafts.collect();
-        let rows = self.rows(POWER).chain(self.rows(INPUT));
+        let rows = self.all_rows();
         let spots = rows.map(|row| (Spot::Own(Id::Row(row)), row.read(&self.choices)));
         let switches = Band::ALL.into_iter().filter_map(|band| {
             let on = f32::from(self.radios.on(band)?);
             Some((Spot::Own(Id::Radio(radios::Id::Switch(band))), on))
         });
+        let main = [(Spot::Own(Id::Main), self.main())];
         let new: Vec<_> = spots
             .chain(switches)
+            .chain(main)
             .filter(|(spot, _)| self.book.form.frame(*spot).is_none())
             .collect();
         self.book.lay(drafts);
+        self.person.arrange(text);
         for (spot, value) in new {
             self.book.form.start(spot, value);
         }
@@ -691,6 +798,7 @@ impl App for Symmetry {
         self.stage.step(elapsed);
         self.keys.step(elapsed, &self.book.form);
         self.radios.step(elapsed);
+        self.person.step(elapsed);
         self.undo.step(elapsed);
         self.report_shown.step(elapsed);
         self.spinner.step(elapsed);
@@ -715,6 +823,7 @@ impl App for Symmetry {
             && self.stage.settled()
             && self.keys.settled()
             && self.radios.settled(band_of(self.book.page))
+            && self.person.settled()
             && self.undo.settled()
             && self.report_shown.settled()
             && self.next_report.is_none()
@@ -766,7 +875,16 @@ impl App for Symmetry {
                 return;
             }
         }
+        if self.book.page == PROFILE && self.person.press(self.on_page(at)) {
+            return;
+        }
         let did = self.book.form.press(at);
+        if self.person.is_writing()
+            && did.is_none_or(|(spot, _)| spot != Spot::Own(Id::Person(person::Part::Name)))
+        {
+            self.person.leave();
+            self.hear_person();
+        }
         if let Some((Spot::Own(Id::Screen(key)), _)) = did {
             self.stage.grab(key, self.on_page(at));
         }
@@ -803,6 +921,15 @@ impl App for Symmetry {
                 return;
             }
         }
+        if self.book.page == PROFILE && self.person.is_writing() {
+            if key == Key::Control('v') {
+                self.pasting = true;
+                return;
+            }
+            if self.person.key(key) {
+                return self.hear_person();
+            }
+        }
         if self.book.page == KEYS {
             if key == Key::Control('v') && self.keys.is_writing() {
                 self.pasting = true;
@@ -835,6 +962,7 @@ impl App for Symmetry {
 
     fn screens_changed(&mut self, screens: &[Screen]) {
         self.stage.update(screens);
+        self.show_main();
         self.book.spoil();
     }
 
@@ -850,6 +978,8 @@ impl App for Symmetry {
         if let Some((_, words)) = piece {
             if self.book.page == WIFI {
                 self.radios.write(words.trim_end_matches(['\r', '\n']));
+            } else if self.book.page == PROFILE {
+                self.person.write(&words);
             } else {
                 self.keys.paste(&words);
             }
@@ -883,10 +1013,17 @@ impl App for Symmetry {
             }
             self.book.spoil();
         }
+        if self.person.learn() {
+            self.hear_person();
+        }
         while let Ok(found) = self.found.try_recv() {
             match found {
                 Found::Facts(facts) => {
                     self.facts = facts;
+                    self.book.spoil();
+                }
+                Found::Specs(specs) => {
+                    self.specs = specs;
                     self.book.spoil();
                 }
                 Found::Modes(modes) => {
@@ -929,6 +1066,7 @@ mod tests {
     fn desk() -> Desk<Symmetry> {
         let mut symmetry = Symmetry::new(Arc::new(|| {}), None);
         symmetry.radios.still = true;
+        symmetry.person = Person::new(None, Arc::new(|| {}));
         symmetry.support = Support {
             battery: true,
             nvidia: true,
@@ -1107,6 +1245,82 @@ mod tests {
     }
 
     #[test]
+    fn the_main_screen_is_chosen_and_the_laptop_stands_in() {
+        let mut desk = desk();
+        let shown = |desk: &Desk<Symmetry>| desk.app.book.form.shown(Spot::Own(Id::Main));
+        assert_eq!((desk.app.main(), shown(&desk)), (1.0, 1.0));
+        let [x, y, width, height] = frame(&desk, Id::Main);
+        let up = desk.app.book.offset();
+        desk.click((x + width * 0.25, y + height / 2.0 - up));
+        assert_eq!(desk.app.choices.main_screen.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(shown(&desk), 0.0);
+        let screen = |name: &str, x| Screen {
+            name: name.into(),
+            area: Area::new((x, 0), (1920, 1080)),
+        };
+        desk.app.screens_changed(&[screen("eDP-1", 0)]);
+        desk.rest();
+        assert!(desk.app.book.form.frame(Spot::Own(Id::Main)).is_none());
+        assert_eq!(desk.app.choices.main_screen.as_deref(), Some("HDMI-A-1"));
+        let both = [screen("HDMI-A-1", 0), screen("eDP-1", 1920)];
+        desk.app.screens_changed(&both);
+        desk.rest();
+        assert_eq!(shown(&desk), 0.0);
+        click(&mut desk, Id::Reset(SCREENS));
+        assert_eq!(desk.app.choices.main_screen, None);
+        assert_eq!(shown(&desk), 1.0);
+    }
+
+    #[test]
+    fn a_name_is_changed_by_clicking_and_typing() {
+        let folder = std::env::temp_dir().join(format!("euphony-person-{}", std::process::id()));
+        let profile = Profile::within(folder.clone());
+        let mut desk = desk();
+        desk.app.person = Person::new(Some(profile.clone()), Arc::new(|| {}));
+        open(&mut desk, PROFILE);
+        let rename = Id::Person(person::Part::Name);
+        let write = |desk: &mut Desk<Symmetry>, words: &str| {
+            desk.keys(&[Key::Control('a')]);
+            let letters: Vec<Key> = words.chars().map(Key::Letter).collect();
+            desk.keys(&letters);
+        };
+        click(&mut desk, rename);
+        write(&mut desk, "Moon");
+        desk.keys(&[Key::Press]);
+        assert_eq!(profile.name().as_deref(), Some("Moon"));
+        click(&mut desk, rename);
+        write(&mut desk, "Sun");
+        desk.keys(&[Key::Close]);
+        assert_eq!(profile.name().as_deref(), Some("Moon"));
+        click(&mut desk, rename);
+        write(&mut desk, "Star");
+        click(&mut desk, rename);
+        assert_eq!(profile.name().as_deref(), Some("Star"));
+        click(&mut desk, rename);
+        write(&mut desk, "Comet");
+        desk.click((850.0, 550.0));
+        assert_eq!(profile.name().as_deref(), Some("Comet"));
+        click(&mut desk, rename);
+        write(&mut desk, "Nova");
+        open(&mut desk, ABOUT);
+        assert_eq!(profile.name().as_deref(), Some("Nova"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_clock_is_chosen_on_the_profile_page() {
+        let mut desk = desk();
+        open(&mut desk, PROFILE);
+        let row = Id::Row(Row::Clock);
+        let [x, y, width, height] = frame(&desk, row);
+        let up = desk.app.book.offset();
+        desk.click((x + width * 0.75, y + height / 2.0 - up));
+        assert!(desk.app.choices.twelve_hour && desk.app.can_reset(PROFILE));
+        desk.app.reset(PROFILE);
+        assert!(!desk.app.choices.twelve_hour);
+    }
+
+    #[test]
     fn a_resting_window_draws_nothing() {
         let mut desk = desk();
         for page in [ABOUT, POWER, SCREENS, INPUT] {
@@ -1128,7 +1342,7 @@ mod tests {
                 continue;
             }
             let side = desk.app.book.side();
-            for row in desk.app.rows(POWER).chain(desk.app.rows(INPUT)) {
+            for row in desk.app.all_rows() {
                 let [x, _, across, _] = frame(&desk, Id::Row(row));
                 assert!(x > side && x + across < width as f32, "{row:?} {width}");
             }

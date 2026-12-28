@@ -35,6 +35,7 @@ use crate::{
     desks::{Desks, Parked},
     doors::{Doors, Ghost, grown},
     lock::Lock,
+    login::Login,
     looks::Looks,
     motion::Motions,
     night::Night,
@@ -42,6 +43,7 @@ use crate::{
     snap::Preview,
     sprites::{Gallery, Picture},
     stars::{Spot, Stars},
+    sway::{self, Sway},
     switcher::Parallax,
     titles::{Title, Titles, title_place},
     wallpaper::Wall,
@@ -78,6 +80,8 @@ pub struct Scene<'a> {
     pub stars: &'a Stars,
     pub gallery: &'a Gallery,
     pub wall: &'a Wall,
+    pub mantle: &'a Wall,
+    pub sway: &'a Sway,
     pub menus: &'a [X11Surface],
     pub looks: &'a Looks,
     pub doors: &'a Doors,
@@ -86,6 +90,7 @@ pub struct Scene<'a> {
     pub shade: &'a Id,
     pub lock: &'a Lock,
     pub night: &'a Night,
+    pub login: Option<&'a Login>,
 }
 
 impl Scene<'_> {
@@ -99,7 +104,9 @@ impl Scene<'_> {
         };
         let scale = Scale::from(output.current_scale().fractional_scale());
         let size = area.size.to_physical_precise_round(scale);
-        let mut elements = Vec::from_iter(self.night.veil(size).map(Element::Tint));
+        let curtain = self.login.and_then(|login| login.curtain(size));
+        let mut elements = Vec::from_iter(curtain.map(Element::Tint));
+        elements.extend(self.night.veil(size).map(Element::Tint));
         if self.night.is_dark() {
             return elements;
         }
@@ -111,36 +118,11 @@ impl Scene<'_> {
                 &mut elements,
             );
         }
-        if let Some(surface) = self.lock.surface_on(output) {
-            elements.extend(render_elements_from_surface_tree::<R, Element<R>>(
-                renderer,
-                surface,
-                Point::default(),
-                scale,
-                self.lock.alpha(),
-                Kind::Unspecified,
-            ));
-        }
         let hidden = self.lock.hides_everything();
-        let paper = self.wall.veil(renderer, area.size, self.lock.alpha());
-        let bare = hidden || paper.is_none();
-        elements.extend(paper.map(Element::Effect));
-        if bare {
-            elements.extend(self.lock.veil(size).map(Element::Tint));
+        if !hidden {
+            self.gallery.hang(renderer);
         }
-        if hidden {
-            return elements;
-        }
-        self.gallery.hang(renderer);
         let corners = renderer.corners();
-        let desk = self.desks.on(output);
-        let layers = desk.map(|desk| desk.layers()).unwrap_or_default();
-        let carried = desk.and_then(|desk| desk.carried());
-        let height = f64::from(area.size.h);
-        let slid = layers
-            .iter()
-            .find(|layer| layer.parked.is_none())
-            .map(|layer| layer.shift * height);
         let mut view = View {
             area,
             scale,
@@ -150,11 +132,59 @@ impl Scene<'_> {
             gallery: self.gallery,
             corners,
         };
-        view.push_panels(output, ABOVE);
+        let covering = self.lock.is_on() || self.lock.moving();
+        if covering && !hidden {
+            self.push_stars(&mut view, output, true);
+        }
+        let opening = covering && !self.lock.is_on();
+        if opening {
+            view.push_panels(output, ABOVE);
+        }
+        if let Some(surface) = self.lock.surface_on(output) {
+            let surfaces = render_elements_from_surface_tree::<R, Element<R>>(
+                view.renderer,
+                surface,
+                Point::default(),
+                scale,
+                self.lock.alpha(),
+                Kind::Unspecified,
+            );
+            view.elements.extend(surfaces);
+        }
+        let drift = self.sway.drift(area, sway::LOCK);
+        let alpha = self.lock.alpha();
+        let mut papers = Vec::from_iter(self.mantle.veil(view.renderer, (area.size, drift), alpha));
+        if !self.mantle.covers() {
+            papers.extend(self.wall.veil(view.renderer, (area.size, drift), alpha));
+        }
+        if !papers.is_empty() {
+            self.sway.seen(sway::LOCK);
+        }
+        let bare = hidden || papers.is_empty();
+        view.elements
+            .extend(papers.into_iter().map(Element::Effect));
+        if bare {
+            view.elements
+                .extend(self.lock.veil(size).map(Element::Tint));
+        }
+        if hidden {
+            return view.elements;
+        }
+        let desk = self.desks.on(output);
+        let layers = desk.map(|desk| desk.layers()).unwrap_or_default();
+        let carried = desk.and_then(|desk| desk.carried());
+        let height = f64::from(area.size.h);
+        let slid = layers
+            .iter()
+            .find(|layer| layer.parked.is_none())
+            .map(|layer| layer.shift * height);
+        if !opening {
+            view.push_panels(output, ABOVE);
+        }
         for menu in self.menus.iter().rev() {
             view.push_menu(menu);
         }
-        self.push_stars(&mut view, output);
+        self.push_stars(&mut view, output, false);
         self.push_parallax(&mut view, output);
         for ghost in self.doors.ghosts.iter().rev() {
             view.push_ghost(ghost);
@@ -186,9 +216,13 @@ impl Scene<'_> {
             }
         }
         view.push_panels(output, BELOW);
-        let papers = self.wall.elements(view.renderer, area.size);
-        view.elements
-            .extend(papers.into_iter().map(Element::Effect));
+        if !view.hides(area) {
+            self.sway.seen(sway::DESKTOP);
+            let drift = self.sway.drift(area, sway::DESKTOP);
+            let papers = self.wall.elements(view.renderer, (area.size, drift));
+            view.elements
+                .extend(papers.into_iter().map(Element::Effect));
+        }
         view.elements
     }
 
@@ -244,6 +278,11 @@ impl Scene<'_> {
                 }
                 None => shown,
             };
+            let shown = if self.lock.alpha() > 0.0 {
+                Some(self.lock.sunk(shown.unwrap_or_else(|| place.to_f64())))
+            } else {
+                shown
+            };
             let alpha = presence.unwrap_or(1.0) as f32;
             view.push_framed(title, window, place, shown, alpha);
             self.looks.remember(&*view.renderer, window, place);
@@ -284,17 +323,17 @@ impl Scene<'_> {
         );
     }
 
-    fn push_stars<R>(&self, view: &mut View<'_, R>, output: &Output)
+    fn push_stars<R>(&self, view: &mut View<'_, R>, output: &Output, locking: bool)
     where
         R: Corners + ImportAll + ImportMem,
         R::TextureId: Texture + Clone + Send + 'static,
     {
-        for flight in self
+        let flights = self
             .stars
             .flights
             .iter()
-            .filter(|flight| flight.is_on(output))
-        {
+            .filter(|flight| flight.is_on(output) && flight.is_locking() == locking);
+        for flight in flights.clone() {
             if let Some(star) = flight.star() {
                 view.push_spot(Picture::Star, &star);
             }
@@ -302,23 +341,19 @@ impl Scene<'_> {
                 view.push_spot(Picture::Spark, &spark);
             }
         }
+        let covering = self.lock.is_on() || self.lock.moving();
         for wave in self
             .stars
             .waves
             .iter()
             .rev()
-            .filter(|wave| wave.is_on(output))
+            .filter(|wave| wave.is_on(output) && covering == locking)
         {
             for ring in wave.rings() {
                 view.push_spot(Picture::Bubble, &ring);
             }
         }
-        for flight in self
-            .stars
-            .flights
-            .iter()
-            .filter(|flight| flight.is_on(output))
-        {
+        for flight in flights.clone() {
             if let Some((rect, alpha)) = flight.body() {
                 let title = self.titles.of(&flight.window);
                 view.push_framed(title, &flight.window, flight.place, Some(rect), alpha);

@@ -13,15 +13,18 @@ use smithay::{
 use crate::{
     clients::{hide, is_filled, tell},
     config::{
-        FLIGHT_SECONDS, NOTCH_DEPTH, STAR_SIZE, TRAIL_LENGTH, TRAIL_SPACING, WAVE_COUNT,
-        WAVE_DELAY, WAVE_SECONDS, WAVE_SIZE,
+        FLIGHT_SECONDS, LOCK_FLIGHTS, LOCK_LAUNCHED, LOCK_ROUTE, LOCK_STAGGER, NOTCH_DEPTH,
+        STAR_SIZE, STAR_SPEED, TRAIL_LENGTH, TRAIL_SPACING, WAVE_COUNT, WAVE_DELAY, WAVE_SECONDS,
+        WAVE_SIZE,
     },
+    routes::{Dice, Kind, Route, between, smooth},
     state::Euphony,
 };
 
 const SHRUNK: f64 = 0.46;
 const LAUNCHED: f64 = 0.34;
 const SWALLOWED: f64 = 0.92;
+const LOCK_TRIES: usize = 8;
 
 pub struct Minimized {
     window: Window,
@@ -34,6 +37,8 @@ pub struct Flight {
     pub place: Rectangle<i32, Logical>,
     screen: String,
     notch: Point<f64, Logical>,
+    route: Route,
+    locking: bool,
     progress: f64,
     leaving: bool,
     at: Duration,
@@ -46,26 +51,18 @@ pub struct Wave {
     at: Duration,
 }
 
-#[derive(Default)]
 pub struct Stars {
     pub flights: Vec<Flight>,
     pub waves: Vec<Wave>,
     minimized: Vec<Minimized>,
+    dice: Dice,
+    last: Option<Kind>,
 }
 
 pub struct Spot {
     pub center: Point<f64, Logical>,
     pub size: f64,
     pub alpha: f32,
-}
-
-fn smooth(share: f64) -> f64 {
-    let share = share.clamp(0.0, 1.0);
-    share * share * (3.0 - 2.0 * share)
-}
-
-fn between(progress: f64, from: f64, to: f64) -> f64 {
-    ((progress - from) / (to - from)).clamp(0.0, 1.0)
 }
 
 fn middle(rect: Rectangle<i32, Logical>) -> Point<f64, Logical> {
@@ -79,6 +76,14 @@ impl Flight {
 
     pub fn progress(&self) -> f64 {
         self.progress
+    }
+
+    pub fn is_locking(&self) -> bool {
+        self.locking
+    }
+
+    fn rests(&self) -> bool {
+        self.progress == f64::from(self.leaving)
     }
 
     pub fn body(&self) -> Option<(Rectangle<f64, Logical>, f32)> {
@@ -98,20 +103,13 @@ impl Flight {
         Some((Rectangle::new(corner, (width, height).into()), alpha as f32))
     }
 
+    fn stretch(&self) -> f64 {
+        let usual = FLIGHT_SECONDS * (SWALLOWED - LAUNCHED);
+        (self.route.length() / STAR_SPEED / usual).max(1.0)
+    }
+
     fn path(&self, progress: f64) -> Point<f64, Logical> {
-        let share = between(progress, LAUNCHED, SWALLOWED);
-        let share = share * share * (1.6 - 0.6 * share);
-        let (from, to) = (middle(self.place), self.notch);
-        let side = if from.x < to.x { -1.0 } else { 1.0 };
-        let reach = (to.x - from.x).hypot(to.y - from.y);
-        let bend = Point::from((
-            (from.x + to.x) / 2.0 + side * reach * 0.28,
-            (from.y + to.y) / 2.0 + reach * 0.12,
-        ));
-        let mix = |a: Point<f64, Logical>, b: Point<f64, Logical>| {
-            Point::<f64, Logical>::from((a.x + (b.x - a.x) * share, a.y + (b.y - a.y) * share))
-        };
-        mix(mix(from, bend), mix(bend, to))
+        self.route.at(between(progress, LAUNCHED, SWALLOWED))
     }
 
     pub fn star(&self) -> Option<Spot> {
@@ -133,7 +131,7 @@ impl Flight {
         let gone = smooth(between(self.progress, SWALLOWED, 1.0));
         (1..=TRAIL_LENGTH)
             .filter_map(|step| {
-                let back = self.progress - step as f64 * TRAIL_SPACING;
+                let back = self.progress - step as f64 * TRAIL_SPACING / self.stretch();
                 let center = self.path(back);
                 let fade = 1.0 - step as f64 / (TRAIL_LENGTH + 1) as f64;
                 let apart = (center.x - now.x).hypot(center.y - now.y);
@@ -147,8 +145,11 @@ impl Flight {
     }
 
     fn advance(&mut self, now: Duration) {
-        let step = now.saturating_sub(self.at).as_secs_f64() * f64::from(pace()) / FLIGHT_SECONDS;
+        let time = now.saturating_sub(self.at).as_secs_f64() * f64::from(pace());
         self.at = self.at.max(now);
+        let flying = (LAUNCHED..SWALLOWED).contains(&self.progress);
+        let length = if flying { self.stretch() } else { 1.0 };
+        let step = time / (FLIGHT_SECONDS * length);
         let step = if self.leaving { step } else { -step };
         self.progress = (self.progress + step).clamp(0.0, 1.0);
     }
@@ -189,7 +190,7 @@ impl Wave {
 
 impl Stars {
     pub fn moving(&self) -> bool {
-        !self.flights.is_empty() || !self.waves.is_empty()
+        self.flights.iter().any(|flight| !flight.rests()) || !self.waves.is_empty()
     }
 
     pub fn flying(&self, window: &Window) -> bool {
@@ -197,7 +198,10 @@ impl Stars {
     }
 
     pub fn hidden(&self) -> impl Iterator<Item = &Window> {
-        let leaving = self.flights.iter().filter(|flight| flight.leaving);
+        let leaving = self
+            .flights
+            .iter()
+            .filter(|flight| flight.leaving && !flight.locking);
         self.minimized
             .iter()
             .map(|minimized| &minimized.window)
@@ -225,7 +229,113 @@ impl Stars {
     }
 }
 
+impl Default for Stars {
+    fn default() -> Self {
+        Self {
+            flights: Vec::new(),
+            waves: Vec::new(),
+            minimized: Vec::new(),
+            dice: Dice::shaken(),
+            last: None,
+        }
+    }
+}
+
+impl Stars {
+    fn route(
+        &mut self,
+        place: Rectangle<i32, Logical>,
+        notch: Point<f64, Logical>,
+        area: Rectangle<i32, Logical>,
+        longest: f64,
+    ) -> Route {
+        let ends = (middle(place), notch);
+        let area = area.to_f64();
+        let mut route = Route::random(&mut self.dice, self.last, ends, area);
+        for _ in 0..LOCK_TRIES {
+            if route.length() <= longest {
+                break;
+            }
+            route = Route::random(&mut self.dice, self.last, ends, area);
+        }
+        self.last = Some(route.kind());
+        route
+    }
+
+    fn locking(&self) -> impl Iterator<Item = &Flight> {
+        self.flights.iter().filter(|flight| flight.locking)
+    }
+
+    pub fn clears_for_lock(&self) -> bool {
+        self.locking().any(|flight| !flight.rests())
+    }
+
+    pub fn left_for_lock(&self) -> bool {
+        let mut flights = self.locking().peekable();
+        flights.peek().is_none() || flights.any(|flight| flight.progress >= LOCK_LAUNCHED)
+    }
+
+    pub fn land(&mut self) {
+        for flight in self.flights.iter_mut().filter(|flight| flight.locking) {
+            flight.progress = f64::from(flight.leaving);
+        }
+    }
+}
+
 impl Euphony {
+    pub fn fly_for_lock(&mut self, leaving: bool) {
+        let now: Duration = self.clock.now().into();
+        self.stars
+            .flights
+            .retain(|flight| !flight.locking || !flight.rests());
+        for flight in &mut self.stars.flights {
+            if flight.locking {
+                flight.advance(now);
+                flight.leaving = leaving;
+            }
+        }
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in outputs {
+            let windows: Vec<Window> = self
+                .space
+                .elements()
+                .rev()
+                .filter(|window| self.screen_of(window).as_ref() == Some(&output))
+                .filter(|window| !self.stars.flying(window))
+                .take(LOCK_FLIGHTS)
+                .cloned()
+                .collect();
+            let Some(area) = self.space.output_geometry(&output) else {
+                continue;
+            };
+            let mut notches = None;
+            for (turn, window) in windows.into_iter().enumerate() {
+                let (Some(place), Some(notch)) = (
+                    self.space.element_geometry(&window),
+                    self.notch_on(&output, &window),
+                ) else {
+                    continue;
+                };
+                let route = self.stars.route(place, notch, area, LOCK_ROUTE);
+                self.stars.flights.push(Flight {
+                    window,
+                    place,
+                    screen: output.name(),
+                    notch,
+                    route,
+                    locking: true,
+                    progress: f64::from(!leaving),
+                    leaving,
+                    at: now + LOCK_STAGGER * turn as u32,
+                });
+                notches = Some(notch);
+            }
+            if let Some(notch) = notches.filter(|_| !leaving) {
+                self.ripple(output.name(), notch);
+            }
+        }
+    }
+
     fn notch_on(&self, output: &Output, besides: &Window) -> Option<Point<f64, Logical>> {
         let area = self.space.output_geometry(output)?;
         let across = |window: &Window| {
@@ -262,12 +372,16 @@ impl Euphony {
         if let Some(flight) = returning {
             flight.advance(now);
             flight.leaving = true;
+            flight.locking = false;
         } else {
+            let route = self.stars.route(place, notch, area, f64::INFINITY);
             self.stars.flights.push(Flight {
                 window: window.clone(),
                 place,
                 screen: output.name(),
                 notch,
+                route,
+                locking: false,
                 progress: 0.0,
                 leaving: true,
                 at: now,
@@ -335,11 +449,14 @@ impl Euphony {
             flight.advance(now);
             flight.leaving = false;
         } else {
+            let route = self.stars.route(place, notch, area, f64::INFINITY);
             self.stars.flights.push(Flight {
                 window: window.clone(),
                 place,
                 screen: output.name(),
                 notch,
+                route,
+                locking: false,
                 progress: 1.0,
                 leaving: false,
                 at: now,
@@ -366,14 +483,15 @@ impl Euphony {
             return;
         }
         let now: Duration = self.clock.now().into();
-        let mut arrived = Vec::new();
+        let mut arrived: Vec<(String, Point<f64, Logical>)> = Vec::new();
+        let locked = self.lock.is_on();
         self.stars.flights.retain_mut(|flight| {
             let before = flight.progress;
             flight.advance(now);
             if flight.leaving && before < SWALLOWED && flight.progress >= SWALLOWED {
                 arrived.push((flight.screen.clone(), flight.notch));
             }
-            flight.progress != f64::from(flight.leaving)
+            !flight.rests() || (flight.locking && flight.leaving && locked)
         });
         for (screen, notch) in arrived {
             self.ripple(screen, notch);

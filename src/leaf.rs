@@ -1062,6 +1062,16 @@ mod tests {
 
     const SIZE: (f32, f32) = (790.0, 500.0);
 
+    #[test]
+    fn the_longest_dates_stay_out_of_the_next_column() {
+        let mut text = Text::new().unwrap();
+        let look = glyphs(theme().muted, Align::Start);
+        for words in ["Yesterday, 12:44 AM", "28 Aug 2026, 12:44 PM"] {
+            let width = text.width(words, look);
+            assert!(width < CHANGED_ROOM, "{words} takes {width}");
+        }
+    }
+
     fn entry(name: &str, size: u64) -> Entry {
         Entry {
             name: name.into(),

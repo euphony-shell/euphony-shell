@@ -116,12 +116,17 @@ pub fn read(folder: &Path, kinds: &Kinds) -> io::Result<Vec<Entry>> {
 }
 
 pub fn free_space(folder: &Path) -> Option<u64> {
+    room(folder).map(|(free, _)| free)
+}
+
+pub fn room(folder: &Path) -> Option<(u64, u64)> {
     let folder = CString::new(folder.as_os_str().as_bytes()).ok()?;
     let mut space = std::mem::MaybeUninit::<Space>::zeroed();
     unsafe {
         (statvfs(folder.as_ptr(), space.as_mut_ptr()) == 0).then(|| {
             let space = space.assume_init();
-            (space.blocks > 0).then_some(space.available * space.piece)
+            (space.blocks > 0)
+                .then_some((space.available * space.piece, space.blocks * space.piece))
         })?
     }
 }

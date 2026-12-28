@@ -47,6 +47,7 @@ use crate::{
     config::{SLOW_FRAME, STUCK_AFTER},
     frame::{Element, Scene, backdrop},
     gpus::{self, Gpus, Painter, Unseen},
+    login::Purpose,
     retry::{Retry, Verdict},
     sleep::SleepWatch,
     state::Euphony,
@@ -108,12 +109,12 @@ struct Place {
     turn: u64,
 }
 
-pub fn start() -> Result<(EventLoop<'static, Euphony>, Euphony), Box<dyn Error>> {
+pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony), Box<dyn Error>> {
     let event_loop = EventLoop::try_new()?;
     let handle = event_loop.handle();
     let (session, notifier) = LibSeatSession::new()?;
     let seat = session.seat();
-    let mut state = Euphony::new(&event_loop, &seat)?;
+    let mut state = Euphony::new(&event_loop, &seat, purpose)?;
 
     let mut libinput =
         Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
@@ -672,6 +673,8 @@ impl Euphony {
             stars: &self.stars,
             gallery: &self.gallery,
             wall: &self.wall,
+            mantle: &self.mantle,
+            sway: &self.sway,
             menus: &self.x11.menus,
             looks: &self.looks,
             doors: &self.doors,
@@ -680,6 +683,7 @@ impl Euphony {
             shade: &self.shade,
             lock: &self.lock,
             night: &self.night,
+            login: self.login.as_ref(),
         };
         let output = screen.output.clone();
         let started = Instant::now();
@@ -702,6 +706,7 @@ impl Euphony {
         match painted {
             Ok(shown) => {
                 screen.stage = Stage::Shown(Instant::now());
+                self.notice_login(&output);
                 if shown {
                     self.screen_painted(&output);
                 } else {

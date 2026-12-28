@@ -12,6 +12,8 @@ const SCREEN_NAMES: [&str; 6] = ["2 min", "5 min", "10 min", "20 min", "30 min",
 const SLEEP_WAITS: [u32; 4] = [15, 30, 60, 120];
 const SLEEP_NAMES: [&str; 5] = ["15 min", "30 min", "1 hour", "2 hours", "Never"];
 
+const CLOCK_NAMES: [&str; 2] = ["24-hour", "12-hour"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Row {
     Mode,
@@ -27,9 +29,10 @@ pub enum Row {
     TapToClick,
     RepeatDelay,
     RepeatRate,
+    Clock,
 }
 
-pub const ROWS: [Row; 13] = [
+pub const ROWS: [Row; 14] = [
     Row::Mode,
     Row::BatteryMode,
     Row::ScreensOff,
@@ -43,6 +46,7 @@ pub const ROWS: [Row; 13] = [
     Row::TapToClick,
     Row::RepeatDelay,
     Row::RepeatRate,
+    Row::Clock,
 ];
 
 struct Scale {
@@ -96,6 +100,7 @@ impl Row {
             Self::TapToClick => "Tap to click",
             Self::RepeatDelay => "Repeat delay",
             Self::RepeatRate => "Repeat speed",
+            Self::Clock => "Clock",
         }
     }
 
@@ -108,6 +113,7 @@ impl Row {
             Self::MouseNatural => "The page moves the same way as the wheel.",
             Self::TouchpadNatural => "The page moves the same way as your fingers.",
             Self::RepeatDelay => "How long to hold a key first.",
+            Self::Clock => "How the time is told everywhere in Euphony.",
             _ => "",
         }
     }
@@ -116,6 +122,7 @@ impl Row {
         match self {
             Self::Mode | Self::BatteryMode => Kind::Choice(&MODE_NAMES),
             Self::ScreensOff => Kind::Choice(&SCREEN_NAMES),
+            Self::Clock => Kind::Choice(&CLOCK_NAMES),
             Self::Sleep | Self::BatterySleep => Kind::Choice(&SLEEP_NAMES),
             Self::LockWhenOff | Self::MouseNatural | Self::TouchpadNatural | Self::TapToClick => {
                 Kind::Switch
@@ -159,6 +166,7 @@ impl Row {
             Self::MouseNatural => f32::from(choices.mouse_natural),
             Self::TouchpadNatural => f32::from(choices.touchpad_natural),
             Self::TapToClick => f32::from(choices.tap_to_click),
+            Self::Clock => f32::from(choices.twelve_hour),
             Self::PointerSpeed => share(choices.pointer_speed),
             Self::WheelSpeed => share(choices.wheel_speed),
             Self::RepeatDelay => share(choices.repeat_delay.into()),
@@ -180,6 +188,7 @@ impl Row {
             Self::MouseNatural => choices.mouse_natural = on,
             Self::TouchpadNatural => choices.touchpad_natural = on,
             Self::TapToClick => choices.tap_to_click = on,
+            Self::Clock => choices.twelve_hour = on,
             Self::PointerSpeed => choices.pointer_speed = number,
             Self::WheelSpeed => choices.wheel_speed = number,
             Self::RepeatDelay => choices.repeat_delay = number as u32,
@@ -203,6 +212,8 @@ impl Row {
             Self::WheelSpeed => format!("{}x", choices.wheel_speed),
             Self::RepeatDelay => format!("{} ms", choices.repeat_delay),
             Self::RepeatRate => format!("{} per second", choices.repeat_rate),
+            Self::Clock if choices.twelve_hour => "6:30 PM".into(),
+            Self::Clock => "18:30".into(),
             _ => String::new(),
         }
     }

@@ -14,10 +14,10 @@ use euphony_ui::{
     caret::Caret,
     clock::{LocalTime, elapsed_label, until_next_minute},
     config::{
-        CARET_TURN, COLLAPSED, DESKS_VISIBLE, DIMMEST, DOTS_VISIBLE, EXPANDED, HOVER_DELAY,
-        HOVER_GRACE, LEAVE_DELAY, LEVEL_SECONDS, NOTE_LINGER, NOTE_SECONDS, NOTED_LETTERS,
-        NOTES_KEPT, PASSWORD_TRIES, POD_RADIUS, PROMPT_DOTS, SAVED_NOTE, SURE_SECONDS,
-        SURFACE_HEIGHT, SWELL_PUSH, TILE_SIZE,
+        BEAT_PACE, CARET_TURN, COLLAPSED, DESKS_VISIBLE, DIMMEST, DOTS_VISIBLE, EXPANDED,
+        HOVER_DELAY, HOVER_GRACE, LEAVE_DELAY, LEVEL_SECONDS, NOTE_LINGER, NOTE_SECONDS,
+        NOTED_LETTERS, NOTES_KEPT, PASSWORD_TRIES, POD_RADIUS, PROMPT_DOTS, SAVED_NOTE,
+        SURE_SECONDS, SURFACE_HEIGHT, SWELL_PUSH,
     },
     controls::{self, BUTTONS, Button},
     gate::gate_at,
@@ -30,6 +30,7 @@ use euphony_ui::{
     power::{self, Power},
     prompt::Prompt,
     remote::{Mode, News, Remote, Status},
+    settings,
     spring::{FrameClock, Spring},
     style::{self, Style, seat},
     text::{Text, capitalized},
@@ -115,6 +116,7 @@ struct Bar {
     heat: [Spring; 4],
     leaving: Option<RegistrationToken>,
     frame_pending: bool,
+    beating: Option<RegistrationToken>,
     clock: FrameClock,
 }
 
@@ -193,6 +195,7 @@ struct Shown {
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let first_theme = theme::load();
+    settings::follow_clock();
     let style = style::wear();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
@@ -327,8 +330,13 @@ impl Bar {
             && self.caret.settled()
     }
 
+    fn beats(&self) -> bool {
+        self.live.beats() && self.status.mode != Mode::Covered
+    }
+
     fn step(&mut self, elapsed: f32) {
         self.caret.step(elapsed);
+        self.live.play(elapsed);
         for spring in [
             &mut self.open,
             &mut self.wide,
@@ -418,6 +426,7 @@ impl App {
                     match news {
                         News::Status(status) => app.learn(status),
                         News::Bump(screen) => app.bump(&screen),
+                        News::Lock(locked) => app.follow_lock(locked),
                         News::Theme => app.change_theme(),
                         News::Style => app.change_style(),
                         News::Saved(name) => app.receive_note(Note {
@@ -440,7 +449,11 @@ impl App {
                         News::Noted(_) => {}
                         News::Copying(copy) => app.follow_copy(copy),
                         News::Power => app.follow_power(),
-                        News::Settings | News::Shortcuts | News::Learned(_) | News::Turn(_) => {}
+                        News::Settings => {
+                            settings::follow_clock();
+                            app.redraw_all();
+                        }
+                        News::Shortcuts | News::Learned(_) | News::Turn(_) => {}
                     }
                 }
                 Ok(PostAction::Continue)
@@ -672,6 +685,7 @@ impl App {
             heat: Default::default(),
             leaving: None,
             frame_pending: false,
+            beating: None,
             clock: FrameClock::default(),
         }
     }
@@ -702,8 +716,9 @@ impl App {
                 let across = (POD_RADIUS * 2.0) as i32;
                 region.add(left as i32, 0, across, COLLAPSED.height as i32);
             }
-            if bar.live.tile.is_some() {
-                add(TILE_SIZE.0, TILE_SIZE.1);
+            if let Some(act) = bar.live.tile {
+                let (across, down) = act.size();
+                add(across, down);
             }
             if bar.live.rolled.is_some() {
                 add(EXPANDED.width, EXPANDED.height);
@@ -731,9 +746,15 @@ impl App {
     }
 
     fn redraw(&mut self, index: usize) {
-        if !self.bars[index].frame_pending {
-            self.draw(index);
+        let bar = &mut self.bars[index];
+        if bar.frame_pending {
+            return;
         }
+        if let Some(timer) = bar.beating.take() {
+            self.events.remove(timer);
+            bar.clock.reset();
+        }
+        self.draw(index);
     }
 
     fn draw(&mut self, index: usize) {
@@ -783,6 +804,7 @@ impl App {
             live: self
                 .acts
                 .look(&bar.live, (&self.film_time, bar.filmed.value, screens)),
+            lock: [&bar.live.pad, &bar.live.greet, &bar.live.shackle].map(|spring| spring.value),
             vitals: (&self.summary, bar.known.value),
             dials: dials(&self.vitals, &bar.dials),
             title: &bar.status.title,
@@ -795,7 +817,7 @@ impl App {
         if !drawn {
             return;
         }
-        if bar.settled() {
+        if bar.settled() && !bar.beats() {
             bar.clock.reset();
         } else {
             surface.frame(&self.queue, FrameCallbackData(surface.clone()));
@@ -854,7 +876,27 @@ impl App {
             self.forget_ask(index);
         }
         self.begin_filming(index);
-        self.draw(index);
+        let bar = &self.bars[index];
+        if bar.settled() && bar.beats() {
+            self.await_beat(index);
+        } else {
+            self.draw(index);
+        }
+    }
+
+    fn await_beat(&mut self, index: usize) {
+        let id = self.bars[index].layer.wl_surface().id();
+        self.bars[index].beating = self
+            .events
+            .insert_source(Timer::from_duration(BEAT_PACE), move |_, _, app| {
+                let place = |bar: &Bar| bar.layer.wl_surface().id() == id;
+                if let Some(index) = app.bars.iter().position(place) {
+                    app.bars[index].beating = None;
+                    app.draw(index);
+                }
+                TimeoutAction::Drop
+            })
+            .ok();
     }
 
     fn set_open(&mut self, index: usize, open: bool) {
@@ -1004,9 +1046,10 @@ impl App {
                 return;
             }
         }
-        if bar.live.tile.is_some() {
-            let away = (spot.0 - bar.center(TILE_SIZE.0)).abs();
-            if away <= TILE_SIZE.0 / 2.0 && spot.1 < TILE_SIZE.1 {
+        if let Some(act) = bar.live.tile {
+            let (across, down) = act.size();
+            let away = (spot.0 - bar.center(across)).abs();
+            if away <= across / 2.0 && spot.1 < down {
                 if let Some(touch) = self.touch_at(index, position) {
                     self.use_touch(index, touch);
                 }

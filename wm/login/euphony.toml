@@ -1,0 +1,9 @@
+[terminal]
+vt = "1"
+
+[general]
+service = "cosmic-greeter"
+
+[default_session]
+command = "sh -c 'setpriv --pdeathsig TERM /usr/local/lib/euphony-login/start || exec cosmic-greeter-start'"
+user = "cosmic-greeter"

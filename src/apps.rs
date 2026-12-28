@@ -168,25 +168,29 @@ fn order_folders(home: Option<PathBuf>, shared: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+pub fn entry(content: &str) -> impl Iterator<Item = (&str, &str)> {
+    content
+        .lines()
+        .skip_while(|line| line.trim() != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim(), value.trim()))
+}
+
 fn parse(id: &str, content: &str, desktops: &str) -> Option<App> {
     let mut app = App {
         id: id.into(),
         away: is_away(id, desktops),
         ..App::default()
     };
-    let entry = content
-        .lines()
-        .skip_while(|line| line.trim() != "[Desktop Entry]")
-        .skip(1)
-        .take_while(|line| !line.starts_with('['));
     let listed = |value: &str| {
         value
             .split(';')
             .any(|name| !name.is_empty() && desktops.split(':').any(|desktop| desktop == name))
     };
-    for (key, value) in entry.filter_map(|line| line.split_once('=')) {
-        let value = value.trim();
-        match key.trim() {
+    for (key, value) in entry(content) {
+        match key {
             "Type" if value != "Application" => return None,
             "NoDisplay" | "Hidden" | "Terminal" if value == "true" => return None,
             "OnlyShowIn" if !listed(value) => return None,
@@ -202,7 +206,7 @@ fn parse(id: &str, content: &str, desktops: &str) -> Option<App> {
     (!app.name.is_empty() && !app.command.is_empty()).then_some(app)
 }
 
-fn split_command(value: &str) -> Vec<String> {
+pub fn split_command(value: &str) -> Vec<String> {
     let mut arguments = Vec::new();
     let mut current = String::new();
     let (mut quoted, mut started) = (false, false);

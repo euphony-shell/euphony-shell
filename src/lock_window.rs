@@ -1,22 +1,34 @@
-use std::{error::Error, sync::mpsc, thread, time::Duration};
+use std::{
+    error::Error,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use euphony_ui::{
     agent,
     app::Key,
     canvas::is_empty,
     clock::{self, LocalTime},
-    config::{LOCK_ART, LOCK_ART_HAZE, LOCK_ART_LIGHT, LOCK_ART_REACH, LOCK_REST},
+    config::{
+        LOCK_ART, LOCK_ART_HAZE, LOCK_ART_LIGHT, LOCK_ART_REACH, LOCK_BLINK, LOCK_PULL_PIXELS,
+        LOCK_REST, SWAY_REACH, SWAY_ZOOM,
+    },
     frames::Frames,
-    front::{Front, Spot, View},
+    front::{Front, Order, Spot, View},
+    greeter::{self, Greeter, Session},
     image::Image,
     music::{self, Track, Wish},
     pam::{Pam, Verdict},
+    power::Power,
+    profile::Profile,
     remote::{News, Remote},
+    settings,
     sheet::{Lines, Mark, Sheet, Target, difference},
     soft,
     spring::FrameClock,
     style,
-    text::Text,
+    text::{Text, capitalized},
     theme, vitals,
     wallpaper::{self, QUICK, Wallpaper},
     wayland_handlers,
@@ -52,7 +64,7 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
-        pointer::{BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
+        pointer::{AxisScroll, BTN_LEFT, PointerEvent, PointerEventKind, PointerHandler},
     },
     session_lock::{
         SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
@@ -69,6 +81,7 @@ use crate::backdrop::{Backdrop, Content, Pane, Silent, Stage};
 const CLEAR: [u8; 4] = [0; 4];
 const SECOND: Duration = Duration::from_secs(1);
 
+type Attempt = (agent::Secret, usize);
 type Art = (Option<std::path::PathBuf>, Option<Image>);
 
 struct Haze {
@@ -80,6 +93,7 @@ struct Haze {
     buffer: Option<Buffer>,
     alpha: u32,
     share: f32,
+    part: Option<[f64; 4]>,
 }
 
 struct Screen {
@@ -120,8 +134,10 @@ struct Locker {
     art: channel::Sender<Art>,
     wanted_art: Option<std::path::PathBuf>,
     albums: [Option<Image>; 2],
-    attempts: mpsc::Sender<agent::Secret>,
+    attempts: mpsc::Sender<Attempt>,
     resting: Option<RegistrationToken>,
+    blinking: Option<RegistrationToken>,
+    sways: bool,
     ticking: bool,
     dirty: bool,
     exit: bool,
@@ -149,6 +165,7 @@ impl Haze {
             buffer: None,
             alpha: 0,
             share: -1.0,
+            part: None,
         })
     }
 
@@ -167,6 +184,27 @@ impl Haze {
             self.buffer = Some(buffer);
         }
         self.surface.commit();
+    }
+
+    fn lean(&mut self, (x, y): (f32, f32), size: (u32, u32), picture: (usize, usize)) {
+        let (across, down) = (picture.0 as f64, picture.1 as f64);
+        let zoom = f64::from(SWAY_ZOOM);
+        let seen = (across / zoom, down / zoom);
+        let by = |share: f32, reach: f32, length: f64, whole: u32| {
+            f64::from(share * reach) * length / (f64::from(whole.max(1)) * zoom)
+        };
+        let part = [
+            (across - seen.0) / 2.0 + by(x, SWAY_REACH.0, across, size.0),
+            (down - seen.1) / 2.0 + by(y, SWAY_REACH.1, down, size.1),
+            seen.0,
+            seen.1,
+        ];
+        if self.buffer.is_some() && self.part != Some(part) {
+            self.part = Some(part);
+            let [x, y, width, height] = part;
+            self.viewport.set_source(x, y, width, height);
+            self.surface.commit();
+        }
     }
 
     fn show(&mut self, share: f32) {
@@ -190,6 +228,7 @@ impl Drop for Haze {
 
 enum Checker {
     Real(Pam),
+    Greeter(Greeter, Vec<Session>),
     #[cfg(debug_assertions)]
     Pretended(String),
 }
@@ -203,9 +242,13 @@ impl Checker {
         Pam::open().map(Self::Real)
     }
 
-    fn check(&self, user: &str, secret: &agent::Secret) -> Verdict {
+    fn check(&self, user: &str, (secret, session): &Attempt) -> Verdict {
         match self {
             Self::Real(pam) => pam.check(user, secret),
+            Self::Greeter(greeter, sessions) => match sessions.get(*session) {
+                Some(session) => greeter.check(user, secret, session),
+                None => Verdict::Broken("there is no session to start".into()),
+            },
             #[cfg(debug_assertions)]
             Self::Pretended(words) => {
                 thread::sleep(Duration::from_millis(400));
@@ -219,11 +262,34 @@ impl Checker {
     }
 }
 
-pub fn run() -> Result<(), Box<dyn Error>> {
+pub fn lock() -> Result<(), Box<dyn Error>> {
+    let (user, account) = agent::ourselves().ok_or("this user has no name")?;
+    run(Checker::open()?, user, account)
+}
+
+pub fn login() -> Result<(), Box<dyn Error>> {
+    let sessions = greeter::sessions();
+    if sessions.is_empty() {
+        return Err("there is no session to start".into());
+    }
+    let account = greeter::account().ok_or("nobody is meant to log in here")?;
+    let name = capitalized(&account);
+    run(Checker::Greeter(Greeter::open()?, sessions), account, name)
+}
+
+fn run(checker: Checker, user: String, account: String) -> Result<(), Box<dyn Error>> {
     theme::set(theme::load());
+    settings::follow_clock();
     let style = style::wear();
-    let (user, name) = agent::ourselves().ok_or("this user has no name")?;
-    let checker = Checker::open()?;
+    let profile = Profile::ours();
+    let name = profile.as_ref().and_then(Profile::name).unwrap_or(account);
+    let porch = match &checker {
+        Checker::Greeter(_, sessions) => {
+            let names = sessions.iter().map(|session| session.name.clone());
+            Some((names.collect(), greeter::last_session(sessions)))
+        }
+        _ => None,
+    };
 
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
@@ -235,10 +301,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let stage = Stage::bind(&globals, &queue, compositor.wl_compositor())?;
 
     let (tell, verdicts) = channel::channel();
-    let (attempts, inbox) = mpsc::channel::<agent::Secret>();
+    let (attempts, inbox) = mpsc::channel::<Attempt>();
     thread::spawn(move || {
-        for secret in inbox {
-            if tell.send(checker.check(&user, &secret)).is_err() {
+        for attempt in inbox {
+            if tell.send(checker.check(&user, &attempt)).is_err() {
                 return;
             }
         }
@@ -249,9 +315,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     })?;
     let (tell, tracks) = channel::channel();
-    let music = music::serve(move |track| {
-        let _ = tell.send(track);
-    });
+    let music = if porch.is_none() {
+        music::serve(move |track| {
+            let _ = tell.send(track);
+        })
+    } else {
+        mpsc::channel().0
+    };
     handle.insert_source(tracks, |event, (), locker| {
         if let channel::Event::Msg(track) = event {
             locker.play(track);
@@ -273,7 +343,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let time = LocalTime::now().ok_or("the time is unknown")?;
     let mut front = Front::new(name, time);
+    front.set_face(profile.as_ref().and_then(Profile::face));
     front.set_charge(vitals::charge());
+    if let Some((sessions, chosen)) = porch {
+        front.stand_guard(sessions, chosen);
+    }
     let lock = SessionLockState::new(&globals, &queue).lock(&queue)?;
     let mut locker = Locker {
         registry: RegistryState::new(&globals),
@@ -299,6 +373,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         albums: [None, None],
         attempts,
         resting: None,
+        blinking: None,
+        sways: style.sway[1],
         ticking: false,
         dirty: true,
         exit: false,
@@ -329,6 +405,7 @@ impl Locker {
                     match news {
                         News::Noted(app) => locker.front.note(app),
                         News::Power => locker.front.set_charge(vitals::charge()),
+                        News::Settings => settings::follow_clock(),
                         _ => continue,
                     }
                     locker.dirty = true;
@@ -394,7 +471,24 @@ impl Locker {
         }
         self.front.answer(verdict);
         self.wait_for_rest();
+        self.count_down();
         self.dirty = true;
+    }
+
+    fn count_down(&self) {
+        let Some(next) = self.front.next_count() else {
+            return;
+        };
+        let timer = Timer::from_duration(next);
+        let counting = self.events.insert_source(timer, |_, (), locker| {
+            locker.front.count_down(Instant::now());
+            locker.dirty = true;
+            let next = locker.front.next_count();
+            next.map_or(TimeoutAction::Drop, TimeoutAction::ToDuration)
+        });
+        if let Err(error) = counting {
+            eprintln!("the seconds are not counted: {error}");
+        }
     }
 
     fn play(&mut self, track: Option<Track>) {
@@ -459,16 +553,25 @@ impl Locker {
     }
 
     fn wait_for_rest(&mut self) {
-        if let Some(resting) = self.resting.take() {
-            self.events.remove(resting);
+        let waiting = [self.resting.take(), self.blinking.take()];
+        for timer in waiting.into_iter().flatten() {
+            self.events.remove(timer);
         }
         if !self.front.is_awake() || self.front.is_checking() {
             return;
         }
+        let timer = Timer::from_duration(LOCK_BLINK);
+        let blinking = self.events.insert_source(timer, |_, (), locker| {
+            locker.front.blink();
+            locker.dirty = true;
+            TimeoutAction::ToDuration(LOCK_BLINK)
+        });
+        self.blinking = blinking.ok();
         let timer = Timer::from_duration(LOCK_REST);
         let resting = self.events.insert_source(timer, |_, (), locker| {
             locker.resting = None;
             locker.front.rest();
+            locker.wait_for_rest();
             locker.dirty = true;
             TimeoutAction::Drop
         });
@@ -507,6 +610,11 @@ impl Locker {
             return;
         }
         if let Some(haze) = &mut screen.haze {
+            if self.sways
+                && let Some(image) = &view.haze
+            {
+                haze.lean(view.sway(), screen.size, (image.width, image.height));
+            }
             haze.show(self.front.haze() * f32::from(haze.buffer.is_some()));
         }
         if let Some(album) = &mut screen.album {
@@ -562,7 +670,11 @@ impl Locker {
 
     fn on_frame(&mut self, surface: &wl_surface::WlSurface, time: u32) {
         let elapsed = self.clock.elapsed(time);
+        let awake = self.front.is_awake();
         self.front.step(elapsed);
+        if awake != self.front.is_awake() {
+            self.wait_for_rest();
+        }
         for screen in &mut self.screens {
             if screen.lock.wl_surface() == surface {
                 screen.pending = false;
@@ -581,6 +693,11 @@ impl Locker {
             Keysym::Escape => Key::Close,
             Keysym::BackSpace => Key::Erase,
             Keysym::space => Key::Space,
+            Keysym::Tab => {
+                self.front.choose_next_session();
+                self.dirty = true;
+                return;
+            }
             Keysym::u | Keysym::U if event.utf8.as_deref() == Some("\u{15}") => Key::Control('u'),
             _ => {
                 let letters = event.utf8.as_deref().unwrap_or_default().chars();
@@ -591,13 +708,48 @@ impl Locker {
             }
         };
         if let Some(secret) = self.front.key(key)
-            && self.attempts.send(secret).is_err()
+            && self.attempts.send((secret, self.front.session())).is_err()
         {
             self.broken = Some("nobody checks the password".into());
             self.exit = true;
         }
         self.wait_for_rest();
         self.dirty = true;
+    }
+
+    fn end_everything(&mut self, power: Power) {
+        let (action, trouble) = match power {
+            Power::Restart => ("Reboot", "The laptop could not restart"),
+            _ => ("PowerOff", "The laptop could not shut down"),
+        };
+        if let Err(error) = vitals::ask_logind(action) {
+            eprintln!("{action} failed: {error}");
+            self.front.complain(trouble);
+        }
+    }
+
+    fn follow(&mut self, surface: &wl_surface::WlSurface, at: (f64, f64)) {
+        let screen = self.screens.iter_mut().find(|screen| {
+            screen.lock.wl_surface() == surface || screen.content.surface == *surface
+        });
+        if let Some(view) = screen.and_then(|screen| screen.view.as_mut()) {
+            view.point((at.0 as f32, at.1 as f32));
+            self.dirty = true;
+        }
+    }
+
+    fn on_scroll(&mut self, scroll: &AxisScroll) {
+        let steps = if scroll.value120 != 0 {
+            scroll.value120 as f32 / 120.0
+        } else if scroll.discrete != 0 {
+            scroll.discrete as f32
+        } else {
+            scroll.absolute as f32 / LOCK_PULL_PIXELS
+        };
+        if steps != 0.0 {
+            self.front.pull(-steps.clamp(-1.0, 1.0));
+            self.dirty = true;
+        }
     }
 
     fn spot(&self, surface: &wl_surface::WlSurface, at: (f64, f64)) -> Option<Spot> {
@@ -610,7 +762,7 @@ impl Locker {
 }
 
 fn hung() -> Option<Wallpaper> {
-    let file = wallpaper::place().filter(|file| file.exists())?;
+    let file = wallpaper::lock_place().filter(|file| file.exists())?;
     wallpaper::read(&file).ok()
 }
 
@@ -693,12 +845,20 @@ impl PointerHandler for Locker {
             match &event.kind {
                 PointerEventKind::Motion { .. } => {
                     self.dirty |= self.front.point(spot);
+                    if self.sways {
+                        self.follow(&event.surface, event.position);
+                    }
                 }
+                PointerEventKind::Axis { vertical, .. } => self.on_scroll(vertical),
                 PointerEventKind::Leave { .. } => self.dirty |= self.front.point(None),
                 PointerEventKind::Press { button, .. } if *button == BTN_LEFT => {
                     if let Some(spot) = spot {
-                        if let Some(wish) = self.front.press(spot) {
-                            let _ = self.music.send(wish);
+                        match self.front.press(spot) {
+                            Some(Order::Music(wish)) => {
+                                let _ = self.music.send(wish);
+                            }
+                            Some(Order::Power(power)) => self.end_everything(power),
+                            None => {}
                         }
                         self.wait_for_rest();
                         self.dirty = true;
@@ -721,7 +881,7 @@ impl KeyboardHandler for Locker {
         _: &[u32],
         _: &[Keysym],
     ) {
-        let first = self.screens.iter().all(|screen| !screen.here);
+        let first = self.screens.iter().all(|screen| screen.shown.is_empty());
         for screen in &mut self.screens {
             screen.here = screen.lock.wl_surface() == surface;
             if let Some(view) = &mut screen.view {

@@ -1,13 +1,19 @@
 use std::{error::Error, ffi::OsStr, fs, mem::MaybeUninit, os::unix::ffi::OsStrExt};
 
 use euphony_ui::{
-    config::{SETTINGS_FILE, SHORTCUTS_FILE, STYLE_FILE, THEME_FILE, WALLPAPER_FILE},
-    lists, places, settings, shortcuts,
+    config::{
+        PROFILE_FOLDER, SETTINGS_FILE, SHORTCUTS_FILE, STYLE_FILE, THEME_FILE, WALLPAPER_FILE,
+    },
+    dress, lists, places, settings, shortcuts,
 };
 use smithay::{
     output::Output,
     reexports::{
-        calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic},
+        calloop::{
+            Interest, LoopHandle, Mode, PostAction,
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+        },
         rustix::{
             fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
             io::Errno,
@@ -15,9 +21,16 @@ use smithay::{
     },
 };
 
-use crate::{config::SCREENS_LEFT_TO_RIGHT, state::Euphony};
+use crate::{
+    config::{DRESS_DELAY, DRESS_LOGIN, SCREENS_LEFT_TO_RIGHT},
+    login::Purpose,
+    state::Euphony,
+};
 
 const NOTICE_BYTES: usize = 4096;
+const CHANGES: WatchFlags = WatchFlags::CLOSE_WRITE
+    .union(WatchFlags::MOVED_TO)
+    .union(WatchFlags::DELETE);
 
 type Change = fn(&mut Euphony);
 const FILES: [(&str, Change); 5] = [
@@ -28,7 +41,10 @@ const FILES: [(&str, Change); 5] = [
     (WALLPAPER_FILE, Euphony::change_wallpaper),
 ];
 
-pub fn watch(handle: &LoopHandle<'static, Euphony>) -> Result<(), Box<dyn Error>> {
+pub fn watch(
+    handle: &LoopHandle<'static, Euphony>,
+    purpose: Purpose,
+) -> Result<(), Box<dyn Error>> {
     let mut files = Vec::new();
     for (file, change) in FILES {
         files.push((lists::locate(file).ok_or("no config directory")?, change));
@@ -36,11 +52,12 @@ pub fn watch(handle: &LoopHandle<'static, Euphony>) -> Result<(), Box<dyn Error>
     let folder = files[0].0.parent().ok_or("no config directory")?;
     fs::create_dir_all(folder)?;
     let notices = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
-    inotify::add_watch(
-        &notices,
-        folder,
-        WatchFlags::CLOSE_WRITE | WatchFlags::MOVED_TO | WatchFlags::DELETE,
-    )?;
+    inotify::add_watch(&notices, folder, CHANGES)?;
+    if purpose == Purpose::Desktop {
+        let profile = lists::locate(PROFILE_FOLDER).ok_or("no config directory")?;
+        fs::create_dir_all(&profile)?;
+        inotify::add_watch(&notices, profile, CHANGES)?;
+    }
     handle.insert_source(
         Generic::new(notices, Interest::READ, Mode::Level),
         move |_, notices, state| {
@@ -66,6 +83,7 @@ pub fn watch(handle: &LoopHandle<'static, Euphony>) -> Result<(), Box<dyn Error>
                     }
                 }
             }
+            state.dress_login_soon();
             for (_, (_, change)) in changed.iter().zip(&files).filter(|(changed, _)| **changed) {
                 change(state);
             }
@@ -84,6 +102,28 @@ fn rank(name: &str) -> (usize, String) {
 }
 
 impl Euphony {
+    fn dress_login_soon(&mut self) {
+        if self.login.is_some() {
+            return;
+        }
+        if let Some(timer) = self.dressing.take() {
+            self.handle.remove(timer);
+        }
+        let timer = Timer::from_duration(DRESS_DELAY);
+        let waiting = self.handle.insert_source(timer, |_, _, state| {
+            state.dressing = None;
+            state.dress_login();
+            TimeoutAction::Drop
+        });
+        self.dressing = waiting.ok();
+    }
+
+    pub fn dress_login(&self) {
+        if dress::wardrobe().is_some() {
+            self.launch(DRESS_LOGIN);
+        }
+    }
+
     fn change_settings(&mut self) {
         let choices = settings::load();
         if choices == self.choices {

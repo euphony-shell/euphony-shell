@@ -3,7 +3,7 @@ use cosmic_text::Weight;
 use crate::{
     app::{Key, Point, Screen},
     config::Rgba,
-    places::{Area, from_the_corner, settle},
+    places::{Area, from_the_corner, is_built_in, main_screen, settle},
     settings::Layout,
     sheet::{Frame, Sheet},
     spring::{Glider, Spring},
@@ -93,10 +93,7 @@ impl Fit {
 }
 
 pub(crate) fn title(name: &str) -> &str {
-    if ["eDP", "LVDS", "DSI"]
-        .iter()
-        .any(|kind| name.starts_with(kind))
-    {
+    if is_built_in(name) {
         return "Laptop";
     }
     name.split_once('-').map_or(name, |(kind, _)| kind)
@@ -177,6 +174,25 @@ impl Stage {
     pub fn tiles(&self) -> impl Iterator<Item = (u32, Frame)> {
         self.here()
             .map(|tile| (tile.key, self.fit.frame(tile.area)))
+    }
+
+    fn seats(&self) -> Vec<&Tile> {
+        let mut seats: Vec<&Tile> = self.here().collect();
+        seats.sort_by_key(|tile| &tile.name);
+        seats
+    }
+
+    pub fn titles(&self) -> Vec<&str> {
+        self.seats().iter().map(|tile| &*tile.title).collect()
+    }
+
+    pub fn main(&self, wanted: Option<&str>) -> usize {
+        let names: Vec<&str> = self.seats().iter().map(|tile| &*tile.name).collect();
+        main_screen(wanted, &names).unwrap_or(0)
+    }
+
+    pub fn name(&self, index: usize) -> Option<String> {
+        self.seats().get(index).map(|tile| tile.name.clone())
     }
 
     pub fn can_undo(&self) -> bool {

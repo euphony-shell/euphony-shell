@@ -225,6 +225,13 @@ impl Index {
         leaf.is_some_and(|leaf| trash.shows(&leaf.folder))
     }
 
+    pub(super) fn can_empty(&self) -> bool {
+        let trash = self.changes.hands.trash();
+        let leaf = self.leaf.as_ref();
+        let top = leaf.filter(|leaf| trash.is_files(&leaf.folder));
+        self.may(Act::Empty) && top.is_some_and(|leaf| !leaf.names().is_empty())
+    }
+
     pub(super) fn acts(&self) -> Vec<Row<Act>> {
         let mut rows = self.all_acts();
         rows.retain(|row| self.may(row.id));
@@ -476,7 +483,7 @@ impl Index {
         let Some(file) = &self.wall else {
             return;
         };
-        while let Some(heard) = self.pictures.news(file) {
+        while let Some(heard) = self.pictures.news() {
             let Heard::Hung(done) = heard else { continue };
             let kept = done.and_then(|()| match wallpaper::source_of(file) {
                 Some(picture) => pictures::keep(file, &picture),

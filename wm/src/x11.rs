@@ -139,6 +139,15 @@ impl X11 {
             .ok();
         let x11 = Self {
             door,
+            ..Self::absent()
+        };
+        x11.wait(handle);
+        x11
+    }
+
+    pub fn absent() -> Self {
+        Self {
+            door: None,
             session: None,
             events: None,
             server: None,
@@ -148,9 +157,7 @@ impl X11 {
             wm: None,
             main_screen: None,
             menus: Vec::new(),
-        };
-        x11.wait(handle);
-        x11
+        }
     }
 
     pub fn display(&self) -> Option<String> {

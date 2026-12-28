@@ -19,12 +19,14 @@ use smithay::{
     utils::{Logical, Physical, Rectangle, Size, Transform},
 };
 
-use crate::{config::WALLPAPER_SECONDS, state::Euphony};
+use crate::{config::WALLPAPER_SECONDS, state::Euphony, sway::Drift};
 
 type Found = (u64, Option<Wallpaper>);
+type Place = fn() -> Option<PathBuf>;
 type Hung = (ErasedContextId, Option<Box<dyn Any>>);
 
 struct Sheet {
+    place: Place,
     id: Id,
     veil: Id,
     from: PathBuf,
@@ -35,6 +37,7 @@ struct Sheet {
 
 pub struct Wall {
     found: Sender<Found>,
+    place: Place,
     asked: u64,
     before: Option<Sheet>,
     now: Option<Sheet>,
@@ -43,9 +46,10 @@ pub struct Wall {
     share: f32,
 }
 
-impl From<Wallpaper> for Sheet {
-    fn from(wallpaper: Wallpaper) -> Self {
+impl Sheet {
+    fn new(place: Place, wallpaper: Wallpaper) -> Self {
         Self {
+            place,
             id: Id::new(),
             veil: Id::new(),
             from: wallpaper.from,
@@ -56,8 +60,8 @@ impl From<Wallpaper> for Sheet {
     }
 }
 
-fn load() -> Option<Wallpaper> {
-    let file = wallpaper::place().filter(|file| file.exists())?;
+fn load(place: Place) -> Option<Wallpaper> {
+    let file = place().filter(|file| file.exists())?;
     wallpaper::read(&file)
         .inspect_err(|error| eprintln!("{} is ignored: {error}", file.display()))
         .ok()
@@ -72,7 +76,7 @@ impl Sheet {
         let mut pixels = self.pixels.borrow_mut();
         if pixels.is_none() {
             let same = |found: &Wallpaper| found.from == self.from && found.size == self.size;
-            *pixels = load().filter(same).map(|found| found.pixels);
+            *pixels = load(self.place).filter(same).map(|found| found.pixels);
         }
         let size = (self.size.0 as i32, self.size.1 as i32).into();
         renderer
@@ -86,7 +90,7 @@ impl Sheet {
         &self,
         id: &Id,
         renderer: &mut R,
-        size: Size<i32, Logical>,
+        (size, drift): (Size<i32, Logical>, Drift),
         alpha: f32,
     ) -> Option<TextureRenderElement<R::TextureId>>
     where
@@ -103,11 +107,8 @@ impl Sheet {
             hung.len() - 1
         });
         let texture = hung[index].1.as_ref()?.downcast_ref::<R::TextureId>()?;
-        let (width, height) = (f64::from(self.size.0), f64::from(self.size.1));
-        let (across, down) = (f64::from(size.w.max(1)), f64::from(size.h.max(1)));
-        let scale = (across / width).max(down / height);
-        let seen = (across / scale, down / scale);
-        let corner = ((width - seen.0) / 2.0, (height - seen.1) / 2.0);
+        let picture = (f64::from(self.size.0), f64::from(self.size.1));
+        let part = drift.part(picture, size);
         let whole = Rectangle::from_size((self.size.0 as i32, self.size.1 as i32).into());
         Some(TextureRenderElement::from_static_texture(
             id.clone(),
@@ -117,7 +118,7 @@ impl Sheet {
             1,
             Transform::Normal,
             Some(alpha),
-            Some(Rectangle::new(corner.into(), seen.into())),
+            Some(part),
             Some(size),
             Some(vec![whole]),
             Kind::Unspecified,
@@ -126,9 +127,10 @@ impl Sheet {
 }
 
 impl Wall {
-    fn new(found: Sender<Found>) -> Self {
+    fn new(found: Sender<Found>, place: Place) -> Self {
         Self {
             found,
+            place,
             asked: 0,
             before: None,
             now: None,
@@ -138,28 +140,30 @@ impl Wall {
         }
     }
 
-    pub fn listen(handle: &LoopHandle<'static, Euphony>) -> Self {
+    pub fn listen(
+        handle: &LoopHandle<'static, Euphony>,
+        place: Place,
+        which: fn(&mut Euphony) -> &mut Self,
+    ) -> Self {
         let (found, arriving) = channel::channel::<Found>();
-        let listening = handle.insert_source(arriving, |event, (), state| {
+        let listening = handle.insert_source(arriving, move |event, (), state| {
             if let channel::Event::Msg((number, wallpaper)) = event
-                && number == state.wall.asked
+                && number == which(state).asked
             {
-                state.wall.change(wallpaper);
+                which(state).change(wallpaper);
                 state.redraw_all();
             }
         });
         if let Err(error) = listening {
             eprintln!("there is no wallpaper: {error}");
         }
-        let mut wall = Self::new(found);
-        wall.look();
-        wall
+        Self::new(found, place)
     }
 
-    fn look(&mut self) {
+    pub fn look(&mut self) {
         self.asked += 1;
-        let (number, found) = (self.asked, self.found.clone());
-        let looking = thread::Builder::new().spawn(move || found.send((number, load())));
+        let (number, found, place) = (self.asked, self.found.clone(), self.place);
+        let looking = thread::Builder::new().spawn(move || found.send((number, load(place))));
         if let Err(error) = looking {
             eprintln!("the wallpaper cannot be read: {error}");
         }
@@ -167,6 +171,29 @@ impl Wall {
 
     pub fn moving(&self) -> bool {
         self.share < 1.0
+    }
+
+    pub fn covers(&self) -> bool {
+        self.now.is_some() && !self.moving()
+    }
+
+    fn arrive(&mut self) {
+        (self.before, self.share) = (None, 1.0);
+    }
+
+    fn forget_pixels(&self) {
+        if let Some(sheet) = &self.now {
+            sheet.pixels.take();
+        }
+    }
+
+    fn let_go(&mut self) {
+        if self.now.is_some() || self.moving() {
+            *self = Self {
+                asked: self.asked + 1,
+                ..Self::new(self.found.clone(), self.place)
+            };
+        }
     }
 
     pub fn shows(&self) -> Option<&PathBuf> {
@@ -177,7 +204,8 @@ impl Wall {
         if self.moving() {
             self.next = Some(to);
         } else if self.now.is_some() || to.is_some() {
-            self.before = std::mem::replace(&mut self.now, to.map(Sheet::from));
+            self.before =
+                std::mem::replace(&mut self.now, to.map(|paper| Sheet::new(self.place, paper)));
             (self.begun, self.share) = (None, 0.0);
         }
     }
@@ -192,9 +220,7 @@ impl Wall {
             return;
         }
         self.before = None;
-        if let Some(sheet) = &self.now {
-            sheet.pixels.take();
-        }
+        self.forget_pixels();
         if let Some(next) = self.next.take() {
             self.change(next);
         }
@@ -203,7 +229,7 @@ impl Wall {
     pub fn elements<R>(
         &self,
         renderer: &mut R,
-        size: Size<i32, Logical>,
+        view: (Size<i32, Logical>, Drift),
     ) -> Vec<TextureRenderElement<R::TextureId>>
     where
         R: Renderer + ImportMem,
@@ -215,7 +241,7 @@ impl Wall {
             .into_iter()
             .filter_map(|(sheet, alpha)| {
                 let sheet = sheet.as_ref()?;
-                sheet.show(&sheet.id, renderer, size, alpha)
+                sheet.show(&sheet.id, renderer, view, alpha)
             })
             .collect()
     }
@@ -223,7 +249,7 @@ impl Wall {
     pub fn veil<R>(
         &self,
         renderer: &mut R,
-        size: Size<i32, Logical>,
+        view: (Size<i32, Logical>, Drift),
         alpha: f32,
     ) -> Option<TextureRenderElement<R::TextureId>>
     where
@@ -231,7 +257,7 @@ impl Wall {
         R::TextureId: Texture + Clone + 'static,
     {
         let sheet = self.now.as_ref().filter(|_| alpha > 0.0)?;
-        sheet.show(&sheet.veil, renderer, size, alpha)
+        sheet.show(&sheet.veil, renderer, view, alpha * fade(self.share))
     }
 }
 
@@ -241,7 +267,17 @@ impl Euphony {
     }
 
     pub fn advance_wallpaper(&mut self) {
-        self.wall.advance(self.clock.now().into());
+        let now = self.clock.now().into();
+        self.wall.advance(now);
+        self.mantle.advance(now);
+        if self.lock.alpha() == 0.0 {
+            self.mantle.arrive();
+            if !self.lock.is_on() && !self.lock.is_awaited() {
+                self.mantle.let_go();
+            }
+        } else if self.lock.hides_everything() && !self.mantle.moving() {
+            self.mantle.forget_pixels();
+        }
     }
 }
 
@@ -263,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_change_waits_for_the_one_before_it() {
-        let mut wall = Wall::new(channel::channel().0);
+        let mut wall = Wall::new(channel::channel().0, || None);
         wall.change(None);
         assert!(!wall.moving());
         wall.change(paper("one"));

@@ -1,0 +1,118 @@
+#!/bin/bash
+here=$(dirname "$(realpath "$0")")
+root=${EUPHONY_ROOT:-}
+programs=$root/usr/local/lib/euphony-login
+setting=$root/etc/greetd/euphony.toml
+data=$root/var/lib/euphony-login
+switch=$root/etc/systemd/system/cosmic-greeter.service.d/euphony.conf
+greeter=cosmic-greeter
+trial=euphony-login-trial
+
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+
+account() {
+    [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != root ] || fail "Run it with sudo from your own account."
+    echo "$SUDO_USER"
+}
+
+is_installed() {
+    local file
+    for file in euphony-shell euphony-ui start account; do
+        [ -s "$programs/$file" ] || return 1
+    done
+    [ -s "$setting" ] && [ -d "$data/state" ] && bash -n "$programs/start"
+}
+
+install_all() {
+    local user home from file
+    user=$(account) || exit 1
+    home=$(getent passwd "$user" | cut -d: -f6)
+    from=$home/.local/share/euphony/current
+    for file in euphony-shell euphony-ui; do
+        [ -x "$from/$file" ] || fail "Save a build first: wm/euphony save"
+    done
+    bash -n "$here/start" || fail "The start script is damaged, nothing was installed."
+    getent passwd "$greeter" > /dev/null || fail "There is no $greeter here."
+    rm -rf "$programs.new"
+    install -d -m 755 "$programs.new" &&
+        install -m 755 "$from/euphony-shell" "$from/euphony-ui" "$here/start" "$programs.new/" &&
+        echo "$user" > "$programs.new/account" &&
+        chmod 644 "$programs.new/account" || fail "The programs could not be copied."
+    rm -rf "$programs"
+    mv -T "$programs.new" "$programs" &&
+        install -m 644 "$here/euphony.toml" "$setting" &&
+        install -d -m 755 "$data" &&
+        install -d -m 755 -o "$user" "$data/euphony" &&
+        install -d -m 755 -o "$greeter" "$data/state" || fail "The files could not be placed."
+    sudo -H -u "$user" env EUPHONY_LOGIN_LOOK="$data/euphony" \
+        "$programs/euphony-ui" login dress || fail "The look could not be copied."
+    echo "Installed for $user. The daily login screen is unchanged until: setup on"
+}
+
+turn_on() {
+    is_installed || fail "Something is missing, run setup install first."
+    command -v cosmic-greeter-start > /dev/null || fail "The spare login screen is missing."
+    install -D -m 644 "$here/euphony.conf" "$switch" && systemctl daemon-reload ||
+        fail "The switch could not be placed."
+    echo "On. It is used from the next restart of the computer."
+}
+
+turn_off() {
+    rm -f "$switch"
+    systemctl daemon-reload
+    echo "Off. COSMIC greets again from the next restart of the computer."
+}
+
+remove() {
+    turn_off
+    rm -rf "$programs" "$data"
+    rm -f "$setting"
+    echo "Everything of the Euphony login screen is gone."
+}
+
+try() {
+    [ -s "$setting" ] || fail "Something is missing, run setup install first."
+    local copy=$root/run/$trial.toml
+    sed 's/^vt = .*/vt = "8"/' "$setting" > "$copy"
+    systemd-run --quiet --collect --unit="$trial" -p KeyringMode=shared -p IgnoreSIGPIPE=no \
+        -p SendSIGHUP=yes greetd --config "$copy" || fail "The trial could not start."
+    echo "It runs on terminal 8. End it with: setup end"
+}
+
+end_trial() {
+    systemctl stop "$trial"
+    rm -f "$root/run/$trial.toml"
+    echo "The trial is over."
+}
+
+break_it() {
+    is_installed || fail "Something is missing, run setup install first."
+    case $1 in
+        crash) printf '#!/bin/sh\nexit 1\n' > "$programs/euphony-shell" ;;
+        hang) printf '#!/bin/sh\nexec sleep 1000\n' > "$programs/euphony-shell" ;;
+        missing) rm -f "$programs/start" ;;
+        *) fail "Usage: setup break crash | hang | missing" ;;
+    esac
+    echo "Broken on purpose. Mend it with: setup install"
+}
+
+status() {
+    is_installed && echo "Installed for $(cat "$programs/account")." || echo "Not installed."
+    [ -e "$switch" ] && echo "The switch is on." || echo "The switch is off."
+}
+
+[ -n "$root" ] || [ "$1" = status ] || [ "$(id -u)" = 0 ] || fail "This needs sudo."
+case $1 in
+    install) install_all ;;
+    on) turn_on ;;
+    off) turn_off ;;
+    try) try ;;
+    end) end_trial ;;
+    break) break_it "$2" ;;
+    remove) remove ;;
+    status) status ;;
+    *) fail "Usage: setup status | install | try | end | break HOW | on | off | remove" ;;
+esac

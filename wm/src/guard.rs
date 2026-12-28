@@ -23,8 +23,8 @@ use smithay::{
 use crate::{
     clients::{close, x11_of},
     config::{
-        CLOSE_PATIENCE, COMPONENTS, CRASH_MEMORY, CRASHES_ALLOWED, LOCKER, OWN_LOCK_CRASHES,
-        PANEL_PATIENCE, RETURN_DELAY,
+        CLOSE_PATIENCE, COMPONENTS, CRASH_MEMORY, CRASHES_ALLOWED, LOCKER, LOGIN_CRASHES,
+        OWN_LOCK_CRASHES, PANEL_PATIENCE, RETURN_DELAY,
     },
     lock::locker_look,
     previews::trusted,
@@ -149,6 +149,9 @@ impl Euphony {
         let crashes = self.guard.watched(ward).crashes.len();
         let child = match ward {
             Ward::Components => self.command(COMPONENTS).spawn()?,
+            Ward::Locker if self.login.is_some() => {
+                self.command(COMPONENTS).arg("login").spawn()?
+            }
             Ward::Locker if crashes < OWN_LOCK_CRASHES => {
                 let own = self.command(COMPONENTS).arg("lock").spawn();
                 own.or_else(|_| self.spare_locker())?
@@ -186,7 +189,12 @@ impl Euphony {
         let Some(mut child) = watched.child.take() else {
             return;
         };
-        match child.wait() {
+        let ended = child.wait();
+        if ward == Ward::Locker && self.login_ended(ended.as_ref().ok().copied()) {
+            return;
+        }
+        let watched = self.guard.watched_mut(ward);
+        match ended {
             Ok(status) if status.success() && !needed => return,
             Ok(status) => eprintln!("{program} ended: {status}"),
             Err(error) => eprintln!("{program} ended: {error}"),
@@ -198,6 +206,11 @@ impl Euphony {
             .crashes
             .retain(|crash| crash.elapsed() < CRASH_MEMORY);
         watched.crashes.push(Instant::now());
+        if self.login.is_some() && watched.crashes.len() >= LOGIN_CRASHES {
+            self.failed = true;
+            self.quit();
+            return;
+        }
         let Some(delay) = return_delay(watched.crashes.len()) else {
             eprintln!("{program} keeps ending, it is left alone until asked for");
             watched.gave_up = true;

@@ -43,6 +43,7 @@ const CAST_INK: (f32, f32) = (0.1, 0.3);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     Screens,
+    Person,
     Moon,
     Mouse,
     Planet,
@@ -308,6 +309,14 @@ fn screens((x, y): (f32, f32)) -> Vec<Option<Path>> {
         outline([x + 5.0, y - 2.0, 5.0, 9.5], 1.5),
         stand.finish(),
     ]
+}
+
+fn person((x, y): (f32, f32)) -> Vec<Option<Path>> {
+    let mut body = PathBuilder::new();
+    body.move_to(x - 6.8, y + 7.4);
+    arc(&mut body, (x, y + 7.4), 6.8, PI, PI * 2.0, true);
+    body.close();
+    vec![circle((x, y - 4.0), 3.6), body.finish()]
 }
 
 fn moon((x, y): (f32, f32)) -> Vec<Option<Path>> {
@@ -661,6 +670,7 @@ fn ears((x, y): (f32, f32)) -> Vec<Option<Path>> {
 pub fn icon_paths(icon: Icon, center: (f32, f32)) -> Vec<Option<Path>> {
     match icon {
         Icon::Screens => screens(center),
+        Icon::Person => person(center),
         Icon::Moon => moon(center),
         Icon::Mouse => mouse(center),
         Icon::Planet => planet(center),

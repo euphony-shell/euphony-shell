@@ -542,7 +542,7 @@ impl Index {
         if self.pick.is_some() {
             return Vec::new();
         }
-        let useful = |act: &Act| !matches!(act, Act::Undo | Act::Details);
+        let useful = |act: &Act| !matches!(act, Act::Undo | Act::Details | Act::Empty);
         let acts = self.acts().into_iter().map(|row| (row.id, row.name));
         acts.filter(|(act, _)| useful(act)).take(DEEDS).collect()
     }

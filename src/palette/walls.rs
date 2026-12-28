@@ -15,9 +15,14 @@ use crate::{
     wallpaper,
 };
 
-const NONE: &str = "None";
+const NONE: [&str; 2] = ["None", "Same as desktop"];
+const PLACES: [&str; 2] = ["Desktop", "Lock and login"];
+const DESKTOP: usize = 0;
+const LOCK: usize = 1;
+const FOLLOWS: &str = "The lock follows the desktop until it has a picture of its own.";
 const HINT: &str = "Choose opens Index, where you pick a picture from any folder. \
                     What you pick stays here.";
+const SWAYS: &str = "The picture leans a little toward where you point.";
 const CROSS: f32 = 22.0;
 const HIDDEN: f32 = 0.02;
 
@@ -30,9 +35,11 @@ pub(super) struct Wall {
 
 pub(super) struct Walls {
     pub pictures: Pictures,
-    pub file: PathBuf,
+    pub files: [PathBuf; 2],
+    pub place: usize,
     pub size: (u32, u32),
-    pub worn: Option<PathBuf>,
+    worn: [Option<PathBuf>; 2],
+    turned: Spring,
     list: Vec<Wall>,
     kept: Vec<PathBuf>,
     coming: Option<Vec<PathBuf>>,
@@ -55,11 +62,13 @@ impl Wall {
 }
 
 impl Walls {
-    pub fn new(pictures: Pictures, file: PathBuf) -> Self {
+    pub fn new(pictures: Pictures, files: [PathBuf; 2]) -> Self {
         Self {
             pictures,
-            worn: wallpaper::source_of(&file),
-            file,
+            worn: sources(&files),
+            files,
+            place: DESKTOP,
+            turned: Spring::default(),
             size: wallpaper::size_for(std::iter::empty()),
             list: Vec::new(),
             kept: Vec::new(),
@@ -79,16 +88,17 @@ impl Walls {
 
     fn browse(&mut self) {
         self.looked = true;
-        self.kept = pictures::kept(&self.file).unwrap_or_else(|| {
-            let worn = Vec::from_iter(self.worn.clone());
+        self.kept = pictures::kept(&self.files[DESKTOP]).unwrap_or_else(|| {
+            let worn = Vec::from_iter(self.worn.iter().flatten().cloned());
             for picture in &worn {
-                let _ = pictures::keep(&self.file, picture);
+                let _ = pictures::keep(&self.files[DESKTOP], picture);
             }
             worn
         });
         let known = self.list.iter().filter(|wall| wall.picture.is_some());
         let known: HashSet<PathBuf> = known.map(|wall| wall.path.clone()).collect();
-        let (kept, worn) = (self.kept.clone(), self.worn.clone());
+        let worn = self.worn.iter().flatten().cloned().collect();
+        let kept = self.kept.clone();
         self.pictures.look(kept, worn, known);
     }
 
@@ -138,18 +148,26 @@ impl Walls {
     pub fn values(&self) -> impl Iterator<Item = (Id, f32)> {
         let walls = self.list.iter().enumerate();
         let walls = walls.map(|(index, wall)| (Id::Wall(index + 1), f32::from(self.wears(wall))));
-        [(Id::Wall(0), f32::from(self.worn.is_none()))]
-            .into_iter()
-            .chain(walls)
+        [
+            (Id::Place, self.place as f32),
+            (Id::Wall(0), f32::from(self.worn[self.place].is_none())),
+        ]
+        .into_iter()
+        .chain(walls)
     }
 
     fn wears(&self, wall: &Wall) -> bool {
-        self.worn.as_ref() == Some(&wall.path)
+        self.worn[self.place].as_ref() == Some(&wall.path)
+    }
+
+    pub fn turn_to(&mut self, place: usize) {
+        self.place = place;
+        self.turned.set_target(place as f32);
     }
 
     pub fn lets_go(&self, index: usize) -> bool {
         let wall = index.checked_sub(1).and_then(|index| self.list.get(index));
-        wall.is_some_and(|wall| !self.wears(wall))
+        wall.is_some_and(|wall| !self.worn.iter().flatten().any(|worn| *worn == wall.path))
     }
 
     pub fn step(&mut self, elapsed: f32) -> bool {
@@ -157,6 +175,7 @@ impl Walls {
             wall.seen.step(elapsed);
         }
         self.shown.step(elapsed);
+        self.turned.step(elapsed);
         let unpacked = self.unpack();
         let growing = !self.growth.settled();
         self.growth.step_pixels(elapsed);
@@ -166,11 +185,16 @@ impl Walls {
     pub fn settled(&self) -> bool {
         self.growth.settled()
             && self.shown.settled()
+            && self.turned.settled()
             && self.list.iter().all(|wall| wall.seen.settled())
     }
 
     pub fn sketch(&mut self, sketch: &mut Sketch<Id>) {
         sketch.card(|sketch| {
+            sketch.setting(Id::Place, Kind::Choice(&PLACES), "Picture for", FOLLOWS);
+            sketch.rule();
+            sketch.setting(Id::Sway, Kind::Switch, "Move with the pointer", SWAYS);
+            sketch.rule();
             sketch.offer(HINT, Id::Choose, "Choose");
             let grid = Grid::new(sketch.inside());
             let corner = (sketch.left + PAD, sketch.y);
@@ -206,9 +230,13 @@ impl Walls {
         let wall = index.checked_sub(1).map(|index| &self.list[index]);
         let before = sheet.opacity;
         sheet.opacity *= self.shown.value.clamp(0.0, 1.0);
+        let turned = self.turned.value.clamp(0.0, 1.0);
         let (name, ground) = match wall {
             Some(wall) => (wall.name.as_str(), under),
-            None => (NONE, theme.backdrop),
+            None => {
+                sheet.opacity *= (turned * 2.0 - 1.0).abs();
+                (NONE[usize::from(turned > 0.5)], theme.backdrop)
+            }
         };
         let grown = 2.0 * look.0;
         let [x, y, width, height] = frame;
@@ -219,6 +247,13 @@ impl Walls {
             height + grown * 2.0,
         ];
         sheet.panel(large, TILE_RADIUS, ground, 1.0);
+        let wall = match wall {
+            None if turned > 0.5 => {
+                let desktop = self.worn[DESKTOP].as_ref();
+                self.list.iter().find(|wall| Some(&wall.path) == desktop)
+            }
+            wall => wall,
+        };
         if let Some((picture, wall)) = wall.and_then(|wall| Some((wall.picture.as_ref()?, wall))) {
             sheet.picture(picture, large, TILE_RADIUS, wall.seen.value.clamp(0.0, 1.0));
         }
@@ -246,6 +281,10 @@ impl Walls {
     }
 }
 
+fn sources(files: &[PathBuf; 2]) -> [Option<PathBuf>; 2] {
+    [DESKTOP, LOCK].map(|place| wallpaper::source_of(&files[place]))
+}
+
 impl Palette {
     pub(super) fn pick_wall(&mut self) {
         let walls = &mut self.walls;
@@ -256,7 +295,7 @@ impl Palette {
     }
 
     pub(super) fn keep_wall(&mut self, picture: PathBuf) {
-        let kept = pictures::keep(&self.walls.file, &picture);
+        let kept = pictures::keep(&self.walls.files[DESKTOP], &picture);
         let done = kept.is_ok();
         self.told("Not kept", kept);
         if done {
@@ -270,7 +309,7 @@ impl Palette {
             && self.walls.lets_go(index)
             && let Some(picture) = self.walls.path(index)
         {
-            let done = pictures::let_go(&self.walls.file, &picture);
+            let done = pictures::let_go(&self.walls.files[DESKTOP], &picture);
             self.told("Not removed", done);
             self.walls.browse();
         }
@@ -284,22 +323,25 @@ impl Palette {
     }
 
     fn wear_other(&mut self, wall: Option<PathBuf>) {
-        if wall != self.walls.worn {
-            self.remember(Step::Wall(self.walls.worn.clone()));
+        let place = self.walls.place;
+        if wall != self.walls.worn[place] {
+            self.remember(Step::Wall(place, self.walls.worn[place].clone()));
             self.gesture = None;
-            self.wear_wall(wall);
+            self.wear_wall(place, wall);
         }
     }
 
-    pub(super) fn wear_wall(&mut self, wall: Option<PathBuf>) {
+    pub(super) fn wear_wall(&mut self, place: usize, wall: Option<PathBuf>) {
         let walls = &mut self.walls;
-        walls.pictures.hang(wall.clone(), walls.size, &walls.file);
-        walls.worn = wall;
+        walls.turn_to(place);
+        let file = &walls.files[place];
+        walls.pictures.hang(wall.clone(), walls.size, file);
+        walls.worn[place] = wall;
         self.refresh();
     }
 
     pub(super) fn hear_walls(&mut self) {
-        while let Some(heard) = self.walls.pictures.news(&self.walls.file) {
+        while let Some(heard) = self.walls.pictures.news() {
             let walls = &mut self.walls;
             match heard {
                 Heard::Shelf(paths) => {
@@ -323,7 +365,7 @@ impl Palette {
                     }
                 }
                 Heard::Hung(done) => {
-                    walls.worn = wallpaper::source_of(&walls.file);
+                    walls.worn = sources(&walls.files);
                     self.told("Not used", done);
                     self.refresh();
                 }
@@ -333,8 +375,8 @@ impl Palette {
 
     pub(super) fn check_wall(&mut self) {
         if !self.walls.pictures.is_busy() {
-            self.walls.worn = wallpaper::source_of(&self.walls.file);
-            let kept = pictures::kept(&self.walls.file);
+            self.walls.worn = sources(&self.walls.files);
+            let kept = pictures::kept(&self.walls.files[DESKTOP]);
             let changed = kept.is_some_and(|kept| kept != self.walls.kept);
             if self.walls.looked && changed {
                 self.walls.browse();

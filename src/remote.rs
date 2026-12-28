@@ -41,6 +41,7 @@ const PATIENCE: Duration = Duration::from_secs(2);
 #[derive(Debug, PartialEq, Eq)]
 pub enum News {
     Status(Status),
+    Lock(bool),
     Bump(String),
     Theme,
     Style,
@@ -85,6 +86,8 @@ impl News {
             "turn" => return Some(Self::Turn(fields.next()?.into())),
             "saved" => return Some(Self::Saved(fields.next()?.into())),
             "key" => return Key::parse(fields.next()?).map(Self::Key),
+            "locked" => return Some(Self::Lock(true)),
+            "opened" => return Some(Self::Lock(false)),
             "bump" => return Some(Self::Bump(fields.next()?.into())),
             "filmed" => return Some(Self::Filmed(fields.next()?.into())),
             "unfilmed" => return Some(Self::Unfilmed(fields.next()?.into())),
@@ -209,6 +212,8 @@ mod tests {
         assert!(status.controls && status.active);
         assert_eq!((&*status.screen, &*status.window), ("eDP-1", "abc"));
         assert_eq!(status.title, "My window");
+        assert_eq!(News::parse("locked"), Some(News::Lock(true)));
+        assert_eq!(News::parse("opened"), Some(News::Lock(false)));
         assert_eq!(News::parse("bump\teDP-1"), Some(News::Bump("eDP-1".into())));
         assert_eq!(
             News::parse("screen\teDP-1\tupside down\t0\t0\t1\tours\taway\t\t"),
