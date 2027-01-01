@@ -1,3 +1,6 @@
+#[macro_use]
+extern crate euphony_ui;
+
 mod backdrop;
 mod capture;
 mod lock_window;

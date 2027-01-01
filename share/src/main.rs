@@ -1,3 +1,6 @@
+#[macro_use]
+extern crate euphony_ui;
+
 use std::{
     cell::RefCell,
     env,
@@ -181,7 +184,7 @@ fn share(wish: &str) -> Result<(), Box<dyn Error>> {
                 .upgrade()
                 .map(|stream| stage.borrow_mut().go_on(&stream));
             if let Some(Err(error)) = gone {
-                eprintln!("cannot go on sharing: {error}");
+                log!("cannot go on sharing: {error}");
                 main.quit();
             }
         }
@@ -191,7 +194,7 @@ fn share(wish: &str) -> Result<(), Box<dyn Error>> {
         .error({
             let main = main.clone();
             move |_, _, _, words| {
-                eprintln!("PipeWire refuses: {words}");
+                log!("PipeWire refuses: {words}");
                 main.quit();
             }
         })
@@ -229,7 +232,7 @@ fn share(wish: &str) -> Result<(), Box<dyn Error>> {
                         step();
                     }
                     StreamState::Error(words) => {
-                        eprintln!("the shared picture broke: {words}");
+                        log!("the shared picture broke: {words}");
                         main.quit();
                     }
                     _ => {}
@@ -243,7 +246,7 @@ fn share(wish: &str) -> Result<(), Box<dyn Error>> {
             let bytes = room(size);
             let told = Pod::from_bytes(&bytes).map(|pod| stream.update_params(&mut [pod]));
             if let Some(Err(error)) = told {
-                eprintln!("cannot arrange buffers: {error}");
+                log!("cannot arrange buffers: {error}");
             }
         })
         .register()?;

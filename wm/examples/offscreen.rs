@@ -95,7 +95,7 @@ use zbus::object_server::SignalEmitter;
 
 const SIZE: (i32, i32) = (1920, 1080);
 const REFRESH: i32 = 60_000;
-const PARTS: [&str; 35] = [
+const PARTS: [&str; 36] = [
     "glass",
     "panes",
     "bar",
@@ -131,6 +131,7 @@ const PARTS: [&str; 35] = [
     "both",
     "radios",
     "steady",
+    "wear",
 ];
 const PARTS_AT_ONCE: usize = 6;
 const PROFILES: &str = r#"case "$*" in *Profiles*)
@@ -143,6 +144,12 @@ const RED: [u8; 3] = [220, 50, 40];
 const YELLOW: [u8; 3] = [240, 200, 40];
 const UNSEEN_PICTURES: usize = 150;
 const UNSEEN_LIMIT: u64 = 80;
+const OPEN_NOTCH: i32 = 560;
+const DELAY_PRESSES: usize = 40;
+const DELAY_LIMIT: Duration = Duration::from_millis(100);
+const WEAR_WARMTH: usize = 10;
+const WEAR_ROUNDS: usize = 30;
+const WEAR_LIMIT: u64 = 40 << 10;
 const BIG_FILE: u64 = 384 << 20;
 const PATIENCE: Duration = Duration::from_secs(5);
 const WATCH: Duration = Duration::from_secs(10);
@@ -212,6 +219,7 @@ struct Studio {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    euphony_ui::log::write_aside();
     gpus::stop_driver_record();
     let mut arguments = std::env::args().skip(1);
     if std::env::var_os("OFFSCREEN_GLOBALS").is_some() {
@@ -290,6 +298,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         "busy" => return check_busy(&mut studio),
         "steady" => return check_steady(&mut studio),
+        "wear" => return check_wear(&mut studio),
         "glass" => return check_glass(&mut studio, &picture),
         "panes" => return check_lock_panes(&mut studio, &picture),
         "tools" => return check_tools(&mut studio, &picture),
@@ -1930,16 +1939,7 @@ fn check_front(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     studio.save(&format!("{picture}.awake.ppm"))?;
     let aside = Point::from((300.0, 800.0));
     let spot = (302, 805);
-    let mut bare_spot = studio.pixel(spot)?;
-    let begun = Instant::now();
-    loop {
-        studio.pause(Duration::from_millis(300))?;
-        let seen = studio.pixel(spot)?;
-        if std::mem::replace(&mut bare_spot, seen) == seen {
-            break;
-        }
-        assert!(begun.elapsed() < PATIENCE, "the blur never ends");
-    }
+    let bare_spot = studio.settled(spot)?;
     studio.state.move_pointer(aside, InputTime::now());
     studio.pause(Duration::from_millis(300))?;
     let arrow = studio.pixel(spot)?;
@@ -1964,16 +1964,13 @@ fn check_front(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     assert!(spent <= 60, "waiting for a password is busy: {spent}");
     println!("ok: waiting for a password costs {spent} ticks in 4 s at 144 Hz");
     studio.scroll(120);
-    studio.pause(Duration::from_millis(1500))?;
-    let back = studio.pixel(line)?;
+    let back = studio.settled(line)?;
     assert!(near(back, sharp, 3), "{back:?} is not {sharp:?}");
     studio.scroll(-30);
-    studio.pause(Duration::from_millis(1500))?;
-    let back = studio.pixel(line)?;
+    let back = studio.settled(line)?;
     assert!(near(back, sharp, 3), "a small scroll opened it: {back:?}");
     studio.scroll(-120);
-    studio.pause(Duration::from_millis(1500))?;
-    let woken = studio.pixel(line)?;
+    let woken = studio.settled(line)?;
     assert!(near(woken, blurred, 6), "{woken:?} is not {blurred:?}");
     println!("ok: scrolling up opens the password, down puts it away, a little does nothing");
 
@@ -4585,6 +4582,47 @@ fn tile(slot: i32) -> Point<f64, Logical> {
     Point::from((294.0 + 141.5 * column, 134.0 + 130.0 * row))
 }
 
+fn check_delay(studio: &mut Studio, folder: &Path) -> Result<(), Box<dyn Error>> {
+    let shell = folder.join("echo");
+    let paint = |[r, g, b]: [u8; 3]| format!("printf '\\033[48;2;{r};{g};{b}m\\033[2J\\033[H'");
+    let script = format!(
+        "#!/bin/sh\n{}\nwhile read -r x; do\n{}\nread -r x\n{}\ndone\n",
+        paint(RED),
+        paint(GREEN),
+        paint(RED)
+    );
+    std::fs::write(&shell, script)?;
+    std::fs::set_permissions(&shell, Permissions::from_mode(0o755))?;
+    let command = format!("SHELL='{}' euphony-core", shell.display());
+    studio.state.launch(&command);
+    let open = |state: &Euphony| {
+        let mut windows = state.space.elements();
+        windows.any(|window| state.app_id_of(window) == "euphony-core")
+    };
+    studio.wait_for("Core opens to be timed", open)?;
+    studio.pause(Duration::from_millis(500))?;
+    let window = studio.state.active_window().ok_or("Core is not active")?;
+    let place = studio.rect(&window).loc + Point::from((400, 300));
+    let spot = (place.x, place.y);
+    let mut delays = Vec::new();
+    for press in 0..DELAY_PRESSES {
+        let before = studio.settled_soon(spot)?;
+        let begun = Instant::now();
+        studio.tap(&[ENTER]);
+        while studio.pixel(spot)? == before {
+            assert!(begun.elapsed() < PATIENCE, "press {press} changes nothing");
+            studio.step()?;
+        }
+        delays.push(begun.elapsed());
+    }
+    delays.sort_unstable();
+    let (middle, worst) = (delays[delays.len() / 2], delays[delays.len() - 1]);
+    assert!(middle < DELAY_LIMIT, "{delays:?}");
+    println!("ok: a key is on the screen after {middle:?}, {worst:?} at worst");
+    studio.tap(&[CTRL, D]);
+    studio.wait_for("and it closes again", |state| !open(state))
+}
+
 fn check_core(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     let folder = lists::locate("core").ok_or("no config folder")?;
     std::fs::create_dir_all(&folder)?;
@@ -4634,6 +4672,7 @@ fn check_core(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> 
     studio.wait_for("Core closes with its shell", |state| {
         named(state, "euphony-core") == 0
     })?;
+    check_delay(studio, &folder)?;
 
     studio.tap(&[LOGO, T]);
     studio.wait_for("Super+T opens Core", |state| {
@@ -7234,6 +7273,59 @@ fn check_steady(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn check_wear(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let output = studio.output.clone();
+    studio.state.start(Ward::Components);
+    studio.wait_for("Horizon opens", |state| {
+        state.work_area(&output).unwrap().size.h < SIZE.1
+    })?;
+    studio.pause(Duration::from_millis(1500))?;
+    let horizon = studio.state.guard.process(Ward::Components).unwrap();
+    let count = |place: String| Ok::<_, std::io::Error>(std::fs::read_dir(place)?.count());
+    let held = |studio: &mut Studio| -> Result<[usize; 4], Box<dyn Error>> {
+        studio.wait_for_stillness()?;
+        studio.pause(Duration::from_millis(1500))?;
+        Ok([
+            count("/proc/self/fd".into())?,
+            count("/proc/self/task".into())?,
+            count(format!("/proc/{horizon}/fd"))?,
+            count(format!("/proc/{horizon}/task"))?,
+        ])
+    };
+    let until = |studio: &mut Studio, reached: &dyn Fn(&Euphony) -> bool| {
+        let begun = Instant::now();
+        while !reached(&studio.state) {
+            studio.step()?;
+            assert!(begun.elapsed() < PATIENCE, "it took too long");
+        }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let wear = |studio: &mut Studio, rounds: usize| -> Result<(), Box<dyn Error>> {
+        for _ in 0..rounds {
+            studio.tap(&[LOGO, T]);
+            until(studio, &|state| state.space.elements().count() == 2)?;
+            studio.pause(Duration::from_millis(120))?;
+            studio.tap(&[LOGO, Q]);
+            until(studio, &|state| state.space.elements().count() == 1)?;
+            studio.tap(&[LOGO]);
+            until(studio, &|state| state.commanding_panel().is_some())?;
+            studio.pause(Duration::from_millis(120))?;
+            studio.tap(&[LOGO]);
+            until(studio, &|state| state.commanding_panel().is_none())?;
+        }
+        Ok(())
+    };
+    wear(studio, WEAR_WARMTH)?;
+    let (before, memory) = (held(studio)?, own_memory()?);
+    wear(studio, WEAR_ROUNDS)?;
+    let (after, grown) = (held(studio)?, own_memory()?.saturating_sub(memory));
+    println!("{WEAR_ROUNDS} rounds: files and threads {before:?} to {after:?}, {grown} bytes");
+    assert_eq!(after, before);
+    assert!(grown < WEAR_ROUNDS as u64 * WEAR_LIMIT, "{grown} bytes");
+    println!("ok: opening and closing windows leaves nothing behind");
+    Ok(())
+}
+
 fn own_memory() -> Result<u64, Box<dyn Error>> {
     let sums = std::fs::read_to_string("/proc/self/smaps_rollup")?;
     let held = sums
@@ -7299,10 +7391,10 @@ fn check_lock_panes(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Er
         studio.pause(Duration::from_millis(2600))?;
         studio.save(&format!("{picture}.{name}.ppm"))?;
         assert_eq!(panes(studio).len(), wanted, "{name}");
+        studio.wait_for_stillness()?;
+        assert!(!studio.state.animating());
         looks.push(clock(studio)?);
         times.push(now() % 3600);
-        assert!(!studio.state.animating());
-        studio.wait_for_stillness()?;
         let still = panes(studio);
         studio.run(20)?;
         assert_eq!(panes(studio), still);
@@ -7427,6 +7519,8 @@ fn check_glass(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     println!("ok: Horizon and windows are chosen apart");
     write_settings("material = liquid")?;
     studio.pause(Duration::from_millis(1200))?;
+    assert_eq!(panes(studio).len(), 2);
+    println!("ok: Horizon turns back to glass on its own");
 
     let notch = Point::from((f64::from(SIZE.0) / 2.0, 16.0));
     studio.state.move_pointer(notch, InputTime::now());
@@ -7434,6 +7528,48 @@ fn check_glass(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     studio.save(&format!("{picture}.opening.ppm"))?;
     studio.pause(Duration::from_millis(1100))?;
     studio.save(&format!("{picture}.open.ppm"))?;
+    let mut across = |reach: i32| -> Result<i32, Box<dyn Error>> {
+        let middle = half as i32;
+        Ok(apart([
+            studio.pixel((middle - reach, 200))?,
+            studio.pixel((middle + reach, 200))?,
+        ]))
+    };
+    let (near, far) = (across(5)?, across(59)?);
+    assert!(far > 100 && near * 2 < far, "{near} {far}");
+    println!("ok: an open notch hides the edges behind it");
+    studio.state.toggle_fill(
+        smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized,
+    );
+    studio.pause(Duration::from_millis(1200))?;
+    studio.save(&format!("{picture}.open-large.ppm"))?;
+    let side = half as i32 - OPEN_NOTCH / 2;
+    let mut steps = Vec::new();
+    for y in [4, 10, 16, 22, 27] {
+        let mut row = Vec::new();
+        for x in side - 24..side + 28 {
+            row.push(studio.pixel((x, y))?);
+        }
+        steps.extend(row.windows(2).map(|pair| apart([pair[0], pair[1]])));
+    }
+    let crease = steps.into_iter().max().unwrap_or_default();
+    assert!(crease < 12, "a crease of {crease}");
+    println!("ok: the open notch and the bar are one piece of glass, {crease} at most");
+    for material in ["solid", "blur", "liquid"] {
+        write_settings(&format!("material = {material}"))?;
+        studio.pause(Duration::from_millis(1200))?;
+        studio.save(&format!("{picture}.corner-{material}.ppm"))?;
+        for way in [-1, 1] {
+            let edge = half as i32 + way * OPEN_NOTCH / 2;
+            let edge = if way > 0 { edge } else { edge - 1 };
+            let window = studio.pixel((edge + way * 12, 44))?;
+            let flow = studio.pixel((edge + way * 2, 34))?;
+            let beside = studio.pixel((edge + way * 2, 44))?;
+            let (flow, beside) = (apart([flow, window]), apart([beside, window]));
+            assert!(flow > 14 && beside < 6, "{material} {way}: {flow} {beside}");
+        }
+    }
+    println!("ok: the notch flows out of the bar in every material");
 
     horizon.kill()?;
     horizon.wait()?;
@@ -7767,7 +7903,11 @@ fn check_x11(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
 
     studio.state.launch("xterm -T second -e sleep 60");
     studio.wait_for("and X11 applications open again", |state| {
-        state.arriving.iter().any(Window::is_x11)
+        state
+            .arriving
+            .iter()
+            .chain(state.space.elements())
+            .any(Window::is_x11)
     })?;
     let events = studio.state.x11.events.ok_or("nobody manages X11")?;
     studio.state.handle.disable(&events)?;
@@ -8187,6 +8327,25 @@ impl Studio {
             self.step()?;
         }
         Ok(())
+    }
+
+    fn settled_soon(&mut self, spot: (i32, i32)) -> Result<[u8; 4], Box<dyn Error>> {
+        self.pause(Duration::from_millis(120))?;
+        self.pixel(spot)
+    }
+
+    fn settled(&mut self, spot: (i32, i32)) -> Result<[u8; 4], Box<dyn Error>> {
+        self.pause(Duration::from_millis(1500))?;
+        let begun = Instant::now();
+        let mut seen = self.pixel(spot)?;
+        while begun.elapsed() < PATIENCE {
+            self.pause(Duration::from_millis(300))?;
+            let now = self.pixel(spot)?;
+            if std::mem::replace(&mut seen, now) == now {
+                return Ok(now);
+            }
+        }
+        Err("the blur never ends".into())
     }
 
     fn wait_for_stillness(&mut self) -> Result<(), Box<dyn Error>> {

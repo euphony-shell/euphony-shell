@@ -576,12 +576,12 @@ impl Euphony {
             .and_then(|subject| self.prepare_film(subject, weave, stream));
         match film {
             Ok(film) => {
-                eprintln!("{} is being recorded", film.names());
+                log!("{} is being recorded", film.names());
                 self.film = Some(film);
                 self.announce_film();
             }
             Err(error) => {
-                eprintln!("cannot record: {error}");
+                log!("cannot record: {error}");
                 let _ = (&*stream).write_all(b"cut\n");
             }
         }
@@ -732,7 +732,7 @@ impl Euphony {
         if let Some(mut film) = self.film.take() {
             let _ = film.recorder.write_all(b"cut\n");
             self.used_stock = film.stock.take();
-            eprintln!("the recording is over");
+            log!("the recording is over");
             self.idle.touched();
             self.announce_film();
         }
@@ -794,7 +794,7 @@ impl Euphony {
         if let Some(stock) = self.used_stock.take()
             && let Err(error) = stock.tray.discard(renderer.card())
         {
-            eprintln!("a recording left something on the card: {error}");
+            log!("a recording left something on the card: {error}");
         }
         let Some(mut film) = self.film.take_if(|film| film.is_due()) else {
             return;
@@ -812,7 +812,7 @@ impl Euphony {
             Ok(Some(signal)) => self.wake_when_ready(signal),
             Ok(None) => {}
             Err(error) => {
-                eprintln!("cannot go on recording: {error}");
+                log!("cannot go on recording: {error}");
                 self.cut_film();
             }
         }
@@ -824,7 +824,7 @@ impl Euphony {
             .handle
             .insert_source(signal, |_, _, _| Ok(PostAction::Remove));
         if let Err(error) = waiting {
-            eprintln!("cannot wait for a picture: {error}");
+            log!("cannot wait for a picture: {error}");
             self.cut_film();
         }
     }

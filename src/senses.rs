@@ -149,12 +149,12 @@ pub fn serve(report: impl Fn(Event) + Clone + Send + 'static) {
     let tell = report.clone();
     thread::spawn(move || {
         if let Err(error) = guard(&tell) {
-            eprintln!("the use of the microphone and camera is not seen: {error}");
+            log!("the use of the microphone and camera is not seen: {error}");
         }
     });
     thread::spawn(move || {
         if let Err(error) = zbus::block_on(follow_bluetooth(&report)) {
-            eprintln!("Bluetooth devices are not followed: {error}");
+            log!("Bluetooth devices are not followed: {error}");
         }
     });
 }
@@ -188,7 +188,7 @@ async fn follow_bluetooth(report: &impl Fn(Event)) -> zbus::Result<()> {
         if let Some((owner, path)) = joined(&message) {
             match name_of(&connection, &owner, &path).await {
                 Ok(name) => report(Event::Joined(name)),
-                Err(error) => eprintln!("a Bluetooth device has no name: {error}"),
+                Err(error) => log!("a Bluetooth device has no name: {error}"),
             }
         }
     }

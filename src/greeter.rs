@@ -121,7 +121,7 @@ impl Greeter {
             && let Err(error) =
                 lists::write(LOGIN_SESSION_FILE, std::slice::from_ref(&session.name))
         {
-            eprintln!("the chosen session will not be remembered: {error}");
+            log!("the chosen session will not be remembered: {error}");
         }
         verdict.unwrap_or_else(|error| Verdict::Broken(error.to_string()))
     }
@@ -166,7 +166,7 @@ impl Greeter {
                     return Err(io::Error::other(reason));
                 }
                 Answer::Refused(reason) => {
-                    eprintln!("the login was refused: {reason}");
+                    log!("the login was refused: {reason}");
                     cancel(&mut line)?;
                     return Ok(Verdict::Wrong(told));
                 }

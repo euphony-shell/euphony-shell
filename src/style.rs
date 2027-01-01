@@ -63,7 +63,7 @@ impl Style {
         let lines = lists::read_from(file).unwrap_or_default();
         let (style, problems) = Self::parse(&lines);
         for problem in problems {
-            eprintln!("{} ignores {problem:?}", file.display());
+            log!("{} ignores {problem:?}", file.display());
         }
         style
     }

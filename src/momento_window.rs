@@ -300,7 +300,7 @@ impl Window {
         let colors = momento::cut(picture.pixels(), size.0, area);
         self.saving = Some(thread::spawn(move || {
             momento::save(&colors, (area[2], area[3]))
-                .inspect_err(|error| eprintln!("failed to save a screenshot: {error}"))
+                .inspect_err(|error| log!("failed to save a screenshot: {error}"))
                 .ok()
         }));
         self.leave();
@@ -355,7 +355,7 @@ impl CaptureHandler for Window {
                 self.raise();
             }
             None => {
-                eprintln!("failed to capture the screen {screen}");
+                log!("failed to capture the screen {screen}");
                 self.exit = true;
             }
         }
@@ -383,7 +383,7 @@ impl LayerShellHandler for Window {
             match Frames::new(&self.shm, width, height) {
                 Ok(frames) => overlay.frames = Some(frames),
                 Err(error) => {
-                    eprintln!("failed to allocate frames: {error}");
+                    log!("failed to allocate frames: {error}");
                     self.exit = true;
                     return;
                 }

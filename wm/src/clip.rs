@@ -30,7 +30,7 @@ pub fn send(path: PathBuf, output: OwnedFd) {
         let sent =
             File::open(&path).and_then(|mut file| io::copy(&mut file, &mut File::from(output)));
         if let Err(error) = sent {
-            eprintln!("cannot paste the picture: {error}");
+            log!("cannot paste the picture: {error}");
         }
     });
 }
@@ -46,7 +46,7 @@ impl Euphony {
         if let Some(wm) = self.x11.wm()
             && let Err(error) = wm.new_selection(SelectionTarget::Clipboard, Some(kinds))
         {
-            eprintln!("X11 windows cannot see the clipboard: {error}");
+            log!("X11 windows cannot see the clipboard: {error}");
         }
         let news = format!("saved\t{}\n", name.to_string_lossy());
         self.watchers.tell(&news);

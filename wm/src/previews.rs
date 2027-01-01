@@ -191,7 +191,7 @@ impl Photo {
                     .success(Transform::Normal, Some(vec![everything]), now);
             }
             Err(error) => {
-                eprintln!("cannot take a picture: {error}");
+                log!("cannot take a picture: {error}");
                 self.frame.fail(CaptureFailureReason::Unknown);
             }
         }

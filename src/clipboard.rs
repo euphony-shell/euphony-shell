@@ -112,7 +112,7 @@ impl AppWindow {
             Errand::Tell(request) => {
                 let told = Remote::connect().and_then(|mut remote| remote.ask(&request));
                 if let Err(error) = told {
-                    eprintln!("the shell does not hear this window: {error}");
+                    log!("the shell does not hear this window: {error}");
                 }
             }
             Errand::Fetch(kinds) => {

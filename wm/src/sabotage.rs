@@ -52,7 +52,7 @@ pub fn prepare(handle: &LoopHandle<'static, Euphony>) -> Result<(), Box<dyn Erro
             TimeoutAction::Drop
         })?;
     }
-    eprintln!("sabotage planned: {faults:?}");
+    log!("sabotage planned: {faults:?}");
     SABOTAGE.get_or_init(|| (Instant::now(), faults));
     Ok(())
 }

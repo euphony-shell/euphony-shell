@@ -1,10 +1,12 @@
 use std::{os::unix::process::CommandExt, process::Command, sync::OnceLock};
 
-use smithay::reexports::rustix::process::{
-    Resource, Rlimit, getpriority_process, getrlimit, setpriority_process, setrlimit,
+use smithay::reexports::rustix::{
+    fs::{Mode, OFlags, open},
+    io::write,
+    process::{Resource, Rlimit, getpriority_process, getrlimit, setpriority_process, setrlimit},
 };
 
-use crate::config::APPLICATION_RANK;
+use crate::config::{APPLICATION_RANK, APPLICATION_SACRIFICE};
 
 static USUAL_FILES: OnceLock<Rlimit> = OnceLock::new();
 
@@ -18,7 +20,7 @@ pub fn make_room() {
         ..usual
     };
     if let Err(error) = setrlimit(Resource::Nofile, room) {
-        eprintln!("cannot make room for more open files: {error}");
+        log!("cannot make room for more open files: {error}");
     }
 }
 
@@ -28,6 +30,18 @@ pub fn step_down(command: &mut Command) {
     }
     if let Some(&usual) = USUAL_FILES.get() {
         open_usual_files(command, usual);
+    }
+}
+
+pub fn sacrifice(command: &mut Command) {
+    unsafe {
+        command.pre_exec(|| {
+            let flags = OFlags::WRONLY | OFlags::CLOEXEC;
+            if let Ok(place) = open(c"/proc/self/oom_score_adj", flags, Mode::empty()) {
+                let _ = write(place, APPLICATION_SACRIFICE);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -79,6 +93,21 @@ mod tests {
         open_usual_files(&mut command, usual);
         let output = command.output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "512");
+    }
+
+    #[test]
+    fn an_application_gives_way_before_the_desktop() {
+        let mut command = Command::new("cat");
+        command.arg("/proc/self/oom_score_adj");
+        sacrifice(&mut command);
+        let output = command.output().unwrap();
+        let given: i32 = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(given.to_string().as_bytes(), APPLICATION_SACRIFICE);
+        assert!(given > 0);
     }
 
     #[test]

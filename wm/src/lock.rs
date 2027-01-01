@@ -46,7 +46,7 @@ pub fn tell_session(locked: bool) {
     };
     let word = if locked { "locked" } else { "open" };
     if let Err(error) = std::fs::write(path, word) {
-        eprintln!("cannot tell the session about the lock: {error}");
+        log!("cannot tell the session about the lock: {error}");
     }
 }
 

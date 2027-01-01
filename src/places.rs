@@ -149,7 +149,7 @@ pub fn arrange(saved: &[Layout], screens: &[(String, (i32, i32))]) -> Vec<Area> 
         .collect();
     let known: Vec<Area> = areas.iter().flatten().copied().collect();
     if settle(&known, 0) != known {
-        eprintln!("the saved screens leave a gap or overlap, so the usual order is used");
+        log!("the saved screens leave a gap or overlap, so the usual order is used");
         areas.fill(None);
     }
     for (index, (_, size)) in screens.iter().enumerate() {

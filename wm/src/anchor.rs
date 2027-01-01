@@ -32,7 +32,7 @@ impl Euphony {
             Err(error) => {
                 self.anchor.refusals += 1;
                 if self.anchor.refusals == 2 {
-                    eprintln!("some memory may still be swapped out: {error}");
+                    log!("some memory may still be swapped out: {error}");
                 }
             }
         }

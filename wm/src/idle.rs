@@ -104,7 +104,7 @@ impl Euphony {
                 act(state);
                 TimeoutAction::ToDuration(after)
             })
-            .inspect_err(|error| eprintln!("nothing happens when nobody is there: {error}"))
+            .inspect_err(|error| log!("nothing happens when nobody is there: {error}"))
             .ok()
     }
 

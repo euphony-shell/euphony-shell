@@ -122,7 +122,7 @@ pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Ans
         let _connection = match zbus::block_on(register(agent)) {
             Ok(connection) => connection,
             Err(error) => {
-                eprintln!("administrator passwords cannot be asked for here: {error}");
+                log!("administrator passwords cannot be asked for here: {error}");
                 return;
             }
         };
@@ -145,7 +145,7 @@ pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Ans
                     }
                     Ok(Verdict::Refused(word)) => report(Event::Refused(cookie, word)),
                     Err(error) => {
-                        eprintln!("cannot check a password: {error}");
+                        log!("cannot check a password: {error}");
                         report(Event::Refused(cookie, None));
                     }
                 },

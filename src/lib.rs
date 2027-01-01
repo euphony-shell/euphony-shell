@@ -1,3 +1,6 @@
+#[macro_use]
+pub mod log;
+
 pub mod about;
 pub mod agent;
 pub mod app;

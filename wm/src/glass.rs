@@ -33,8 +33,11 @@ use smithay::{
 };
 
 use crate::{
-    config::{GLASS_EDGE, GLASS_LEVELS, GLASS_PANES, GLASS_REACH, GLASS_SHAPES, GLASS_STEP},
+    config::{
+        GLASS_EDGE, GLASS_FROST, GLASS_LEVELS, GLASS_PANES, GLASS_REACH, GLASS_SHAPES, GLASS_STEP,
+    },
     corners::Corners,
+    routes,
 };
 
 const COVER: &str = include_str!("glass.vert");
@@ -47,17 +50,23 @@ const HEADS: [&str; 3] = [
     "#version 300 es\n#define DRAWN\n",
 ];
 const PASS_NAMES: [&str; 4] = ["tex", "grow", "most", "near"];
-const PANE_NAMES: [&str; 15] = [
+const PANE_NAMES: [&str; 17] = [
     "clear", "soft", "area", "grow", "most", "boxes", "bends", "count", "unit", "liquid", "alpha",
-    "base", "mask", "seat", "full",
+    "base", "mask", "seat", "full", "frost", "ears",
 ];
 
-pub type Bent<Kind> = (Rectangle<f64, Kind>, f64);
+#[derive(Debug, Clone, Copy)]
+pub struct Bent<Kind> {
+    pub area: Rectangle<f64, Kind>,
+    pub bend: f64,
+    pub ear: (f64, f64),
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Wish<Kind> {
     pub area: Rectangle<i32, Kind>,
     pub bend: i32,
+    pub ear: (i32, i32),
     pub cut: Cut,
 }
 
@@ -79,7 +88,7 @@ struct Program<const N: usize> {
 pub struct Tools {
     down: Program<4>,
     up: Program<4>,
-    panes: [Program<15>; 3],
+    panes: [Program<17>; 3],
 }
 
 struct Kept(Option<Tools>);
@@ -100,6 +109,7 @@ pub struct Pane {
     base: [f32; 3],
     unit: f32,
     alpha: f32,
+    frost: f32,
     tools: Tools,
     mask: Option<Mask>,
 }
@@ -130,7 +140,7 @@ pub trait Shaded: Corners {
             .with_context(|gl| unsafe { Tools::build(gl) })
             .map_err(|error| error.to_string())
             .and_then(|built| built)
-            .inspect_err(|error| eprintln!("windows stay without glass: {error}"))
+            .inspect_err(|error| log!("windows stay without glass: {error}"))
             .ok();
         let kept = card.egl_context().user_data();
         kept.insert_if_missing(|| Kept(tools));
@@ -273,18 +283,33 @@ fn shapes<Kind>(parts: impl Iterator<Item = (bool, Rectangle<i32, Kind>)>) -> Ve
                 continue;
             }
         }
+        if let Some(Wish { area, ear, .. }) = wishes.last_mut().filter(|_| !open) {
+            let wide = area.loc.x - part.loc.x;
+            let under = part.loc.y - area.loc.y;
+            let even = part.size.w - area.size.w == wide * 2 && part.size.h == wide;
+            if wide > 0 && even && (0..area.size.h).contains(&under) {
+                *ear = (wide, under);
+                continue;
+            }
+        }
         if wishes.len() == GLASS_PANES {
             break;
         }
         wishes.push(Wish {
             area: part,
             bend: 0,
+            ear: (0, 0),
             cut: Cut::Whole,
         });
         open = true;
     }
     wishes.retain(|wish| !wish.area.is_empty());
     wishes
+}
+
+pub fn frost(height: i32) -> f32 {
+    let (clear, full) = GLASS_FROST;
+    routes::smooth(routes::between(f64::from(height), clear, full)) as f32
 }
 
 fn half(size: Size<i32, Buffer>) -> Size<i32, Buffer> {
@@ -298,12 +323,12 @@ impl Pane {
         shapes: Vec<Bent<Physical>>,
         part: Option<Rectangle<i32, Physical>>,
         mask: Option<Mask>,
-        (screen, scale, alpha): (Size<i32, Physical>, f64, f32),
+        (screen, scale, alpha, frost): (Size<i32, Physical>, f64, f32, f32),
     ) -> Option<Self> {
         let theme = theme();
         let whole = shapes
             .iter()
-            .map(|(shape, _)| *shape)
+            .map(|shape| shape.area)
             .reduce(Rectangle::merge)?;
         let edge = (GLASS_EDGE * scale).ceil() as i32;
         let mut area = part.unwrap_or_else(|| whole.to_i32_up());
@@ -315,11 +340,12 @@ impl Pane {
         }
         let glass = theme.glass;
         let mut look = DefaultHasher::new();
-        for (shape, bend) in &shapes {
-            let numbers = [shape.loc.x, shape.loc.y, shape.size.w, shape.size.h, *bend];
+        for Bent { area, bend, ear } in &shapes {
+            let numbers = [area.loc.x, area.loc.y, area.size.w, area.size.h];
             numbers.map(f64::to_bits).hash(&mut look);
+            [*bend, ear.0, ear.1].map(f64::to_bits).hash(&mut look);
         }
-        [glass.liquid, glass.reach]
+        [glass.liquid, glass.reach, frost]
             .map(f32::to_bits)
             .hash(&mut look);
         theme.panel[..3].hash(&mut look);
@@ -337,6 +363,7 @@ impl Pane {
             base: light(theme.panel),
             unit: scale as f32,
             alpha,
+            frost,
             tools,
             mask,
         })
@@ -348,7 +375,8 @@ impl Pane {
         for level in 1..GLASS_LEVELS {
             sizes[level] = half(sizes[level - 1]);
         }
-        let (clear, soft) = (self.glass.liquid > 0.0, self.glass.liquid < 1.0);
+        let liquid = self.glass.liquid;
+        let (clear, soft) = (liquid > 0.0, liquid < 1.0 || self.frost > 0.0);
         layers.fit(frame, sizes[0], (clear, soft))?;
         let id = |texture: &Option<GlesTexture>| texture.as_ref().map_or(0, GlesTexture::tex_id);
         let downs = layers.downs.each_ref().map(id);
@@ -425,9 +453,12 @@ impl Pane {
         let most = [(size.w - 0.5) / room.w, (size.h - 0.5) / room.h];
         let mut boxes = [[0.0_f32; 4]; GLASS_SHAPES];
         let mut bends = [0.0_f32; GLASS_SHAPES];
-        for (index, (shape, bend)) in self.shapes.iter().take(GLASS_SHAPES).enumerate() {
-            boxes[index] = [shape.loc.x, shape.loc.y, shape.size.w, shape.size.h].map(|n| n as f32);
+        let mut ears = [[0.0_f32; 2]; GLASS_SHAPES];
+        for (index, shape) in self.shapes.iter().take(GLASS_SHAPES).enumerate() {
+            let Bent { area, bend, ear } = shape;
+            boxes[index] = [area.loc.x, area.loc.y, area.size.w, area.size.h].map(|n| n as f32);
             bends[index] = *bend as f32;
+            ears[index] = [ear.0 as f32, (area.loc.y + ear.1) as f32];
         }
         let count = self.shapes.len().min(GLASS_SHAPES) as i32;
         frame.with_context(|gl| unsafe {
@@ -450,6 +481,8 @@ impl Pane {
             gl.Uniform1f(places[8], self.unit);
             gl.Uniform1f(places[9], self.glass.liquid);
             gl.Uniform1f(places[10], self.alpha);
+            gl.Uniform1f(places[15], self.frost);
+            gl.Uniform2fv(places[16], GLASS_SHAPES as i32, ears.as_ptr().cast());
             let [r, g, b] = self.base;
             gl.Uniform3f(places[11], r, g, b);
             if let Some(mask) = &self.mask {
@@ -670,7 +703,7 @@ impl<R: Corners> RenderElement<R> for Pane {
         };
         let shown = R::on_card(frame, |frame| self.show(frame, damage, &layers.borrow()));
         if let Err(error) = shown {
-            eprintln!("cannot draw glass: {error}");
+            log!("cannot draw glass: {error}");
         }
         Ok(())
     }
@@ -685,7 +718,7 @@ impl<R: Corners> RenderElement<R> for Pane {
         let layers = cache.get_or_insert(RefCell::<Layers>::default);
         let seen = R::on_card(frame, |frame| self.capture(frame, &mut layers.borrow_mut()));
         if let Err(error) = seen {
-            eprintln!("cannot look behind glass: {error}");
+            log!("cannot look behind glass: {error}");
         }
         Ok(())
     }
@@ -716,6 +749,20 @@ mod tests {
     }
 
     #[test]
+    fn a_wider_part_tells_where_glass_flows_outwards() {
+        let [whole, inner] = [part(10, 0, 100, 90), part(24, 14, 72, 62)];
+        let ear = part(4, 32, 112, 6);
+        let wishes = |parts: &[_]| {
+            let wishes = shapes(parts.iter().map(|part| (true, *part))).into_iter();
+            wishes.map(|wish| (wish.bend, wish.ear)).collect::<Vec<_>>()
+        };
+        assert_eq!(wishes(&[whole, inner, ear]), [(14, (6, 32))]);
+        let lower = part(4, 90, 112, 6);
+        let apart = [(14, (0, 0)), (0, (0, 0))];
+        assert_eq!(wishes(&[whole, inner, lower]), apart);
+    }
+
+    #[test]
     fn a_part_taken_back_follows_what_is_drawn() {
         let [whole, inner] = [part(10, 0, 100, 40), part(24, 14, 72, 12)];
         let faded = [(true, whole), (true, inner), (false, whole)];
@@ -735,6 +782,14 @@ mod tests {
         assert_eq!(told(added.into_iter()), [square(0), square(1)]);
         let many = (0..90).map(|index| (true, part(index * 20, 0, 10, 10)));
         assert_eq!(told(many).len(), GLASS_PANES);
+    }
+
+    #[test]
+    fn a_panel_turns_milky_as_it_grows() {
+        let steps: Vec<f32> = (0..400).map(frost).collect();
+        assert_eq!((steps[32], steps[399]), (0.0, 1.0));
+        assert!(steps.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(steps.windows(2).all(|pair| pair[1] - pair[0] < 0.02));
     }
 
     #[test]

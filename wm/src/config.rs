@@ -98,6 +98,7 @@ pub const GLASS_PANES: usize = 16;
 pub const GLASS_STEP: i32 = 64;
 pub const GLASS_EDGE: f64 = 24.0;
 pub const GLASS_REACH: (f32, f32) = (0.35, 1.5);
+pub const GLASS_FROST: (f64, f64) = (60.0, 180.0);
 pub const DOOR_SCALE: f64 = 0.93;
 pub const SNAP_STRENGTH: f32 = 0.22;
 
@@ -117,7 +118,9 @@ pub const CRASH_MEMORY: Duration = Duration::from_secs(60);
 pub const CLOSE_PATIENCE: Duration = Duration::from_secs(2);
 pub const PANEL_PATIENCE: Duration = Duration::from_secs(1);
 
+pub const LOG_PATIENCE: Duration = Duration::from_millis(500);
 pub const APPLICATION_RANK: i32 = 0;
+pub const APPLICATION_SACRIFICE: &[u8] = b"300";
 pub const ANCHOR_EVERY: Duration = Duration::from_secs(30);
 
 pub const HEALTHY_AFTER: Duration = Duration::from_secs(5 * 60);

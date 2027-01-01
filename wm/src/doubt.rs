@@ -23,7 +23,7 @@ pub fn make_sure<S: 'static>(
         TimeoutAction::Drop
     });
     if let Err(error) = planned {
-        eprintln!("cannot set a timer: {error}");
+        log!("cannot set a timer: {error}");
     }
 }
 

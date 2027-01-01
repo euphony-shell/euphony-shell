@@ -111,7 +111,7 @@ pub fn shown(state: &Euphony, output: &Output, event: Option<DrmEventMetadata>) 
     let report = METERS
         .with_borrow_mut(|meters| meters.entry(output.name()).or_default().shown(now, refresh));
     if let Some(report) = report {
-        eprintln!(
+        log!(
             "{} measure {} {:?}: {report}",
             stamp().unwrap_or_default(),
             output.name(),
@@ -128,26 +128,22 @@ pub fn weigh() {
         return;
     }
     WEIGHED.set(Some(Instant::now()));
-    let read = |file: &str| read_to_string(format!("/proc/self/{file}")).unwrap_or_default();
-    let (sums, maps) = (read("smaps_rollup"), read("maps"));
-    eprintln!(
-        "{} memory {} MB, held {} MB, swapped {} MB, NVIDIA driver {} MB",
-        stamp().unwrap_or_default(),
-        sum_of(&sums, "Pss:"),
-        sum_of(&sums, "Locked:"),
-        sum_of(&sums, "SwapPss:"),
-        held_by(&maps, "/dev/nvidiactl")
-    );
-    trim_log();
-}
-
-fn trim_log() {
     thread::spawn(|| {
+        let read = |file: &str| read_to_string(format!("/proc/self/{file}")).unwrap_or_default();
+        let (sums, maps) = (read("smaps_rollup"), read("maps"));
+        log!(
+            "{} memory {} MB, held {} MB, swapped {} MB, NVIDIA driver {} MB",
+            stamp().unwrap_or_default(),
+            sum_of(&sums, "Pss:"),
+            sum_of(&sums, "Locked:"),
+            sum_of(&sums, "SwapPss:"),
+            held_by(&maps, "/dev/nvidiactl")
+        );
         let log = io::stderr().as_fd().try_clone_to_owned();
         let place = fs::read_link("/proc/self/fd/2");
         let trimmed = log.and_then(|log| trim(&log.into(), &place?, LONGEST_LOG));
         if let Err(error) = trimmed {
-            eprintln!("the log keeps growing: {error}");
+            log!("the log keeps growing: {error}");
         }
     });
 }
@@ -157,8 +153,9 @@ fn trim(log: &File, place: &Path, longest: u64) -> io::Result<()> {
     if !facts.is_file() || facts.len() <= longest {
         return Ok(());
     }
-    fs::copy(place, place.with_added_extension("old"))?;
-    log.set_len(0)
+    let kept = fs::copy(place, place.with_added_extension("old"));
+    log.set_len(0)?;
+    kept.map(drop)
 }
 
 fn sum_of(sums: &str, name: &str) -> u64 {

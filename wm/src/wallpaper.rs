@@ -63,7 +63,7 @@ impl Sheet {
 fn load(place: Place) -> Option<Wallpaper> {
     let file = place().filter(|file| file.exists())?;
     wallpaper::read(&file)
-        .inspect_err(|error| eprintln!("{} is ignored: {error}", file.display()))
+        .inspect_err(|error| log!("{} is ignored: {error}", file.display()))
         .ok()
 }
 
@@ -81,7 +81,7 @@ impl Sheet {
         let size = (self.size.0 as i32, self.size.1 as i32).into();
         renderer
             .import_memory(pixels.as_ref()?, Fourcc::Xrgb8888, size, false)
-            .inspect_err(|error| eprintln!("the wallpaper is off on one screen: {error}"))
+            .inspect_err(|error| log!("the wallpaper is off on one screen: {error}"))
             .ok()
             .map(|texture| Box::new(texture) as Box<dyn Any>)
     }
@@ -155,7 +155,7 @@ impl Wall {
             }
         });
         if let Err(error) = listening {
-            eprintln!("there is no wallpaper: {error}");
+            log!("there is no wallpaper: {error}");
         }
         Self::new(found, place)
     }
@@ -165,7 +165,7 @@ impl Wall {
         let (number, found, place) = (self.asked, self.found.clone(), self.place);
         let looking = thread::Builder::new().spawn(move || found.send((number, load(place))));
         if let Err(error) = looking {
-            eprintln!("the wallpaper cannot be read: {error}");
+            log!("the wallpaper cannot be read: {error}");
         }
     }
 

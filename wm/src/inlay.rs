@@ -117,7 +117,7 @@ pub fn carry(host: &Window, corner: Point<i32, Logical>) {
         if last != wanted
             && let Err(error) = inlay.surface.configure(wanted)
         {
-            eprintln!("cannot carry an X11 window: {error}");
+            log!("cannot carry an X11 window: {error}");
         }
     }
 }

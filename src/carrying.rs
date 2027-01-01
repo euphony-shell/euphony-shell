@@ -91,7 +91,7 @@ impl AppWindow {
         let (width, height) = grab.size;
         let frames = match Frames::new(&self.shm, width, height) {
             Ok(frames) => frames,
-            Err(error) => return eprintln!("nothing can be dragged: {error}"),
+            Err(error) => return log!("nothing can be dragged: {error}"),
         };
         let surface = self.compositor.create_surface(&self.queue);
         let origin = self.window.wl_surface();

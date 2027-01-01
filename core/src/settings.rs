@@ -42,7 +42,7 @@ pub fn load() -> Choices {
     let lines = lists::read(SETTINGS_FILE).unwrap_or_default();
     let (choices, problems) = Choices::parse(&lines);
     for problem in problems {
-        eprintln!("the settings ignore {problem:?}");
+        log!("the settings ignore {problem:?}");
     }
     choices
 }

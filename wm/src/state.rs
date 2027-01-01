@@ -7,6 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -93,7 +94,7 @@ use crate::{
     night::Night,
     panels::{ABOVE, BELOW},
     previews::Photo,
-    rank::step_down,
+    rank::{sacrifice, step_down},
     remote::{Remote, Watchers},
     settings::Settings,
     snap::Preview,
@@ -276,7 +277,7 @@ impl Euphony {
             titles.write_with(style.font.as_ref());
         }
         if let Err(error) = choices::watch(&handle, purpose) {
-            eprintln!("theme and settings changes need a restart: {error}");
+            log!("theme and settings changes need a restart: {error}");
         }
         Ok(Self {
             handle,
@@ -325,7 +326,7 @@ impl Euphony {
             titles,
             settings: desktop.then(Settings::prepare).and_then(|made| {
                 made.inspect_err(|error| {
-                    eprintln!("applications keep their own buttons: {error}");
+                    log!("applications keep their own buttons: {error}");
                 })
                 .ok()
             }),
@@ -403,7 +404,7 @@ impl Euphony {
         }
         self.inform_watchers();
         if let Err(error) = self.display.flush_clients() {
-            eprintln!("cannot send to applications: {error}");
+            log!("cannot send to applications: {error}");
         }
     }
 
@@ -432,13 +433,11 @@ impl Euphony {
     }
 
     pub fn launch_with(&self, command: &str, words: &[&str]) {
-        let child = self
-            .command("sh")
-            .args(["-c", command])
-            .args(words)
-            .status();
-        if let Err(error) = child {
-            eprintln!("cannot start {command}: {error}");
+        let mut shell = self.command("sh");
+        sacrifice(&mut shell);
+        match shell.args(["-c", command]).args(words).spawn() {
+            Ok(mut child) => drop(thread::spawn(move || child.wait())),
+            Err(error) => log!("cannot start {command}: {error}"),
         }
     }
 
@@ -618,7 +617,7 @@ impl Euphony {
             TimeoutAction::Drop
         });
         if let Err(error) = waiting {
-            eprintln!("cannot wait for typing to pause: {error}");
+            log!("cannot wait for typing to pause: {error}");
         }
     }
 
@@ -921,7 +920,7 @@ fn listen(
         let trusted = socket_peercred(&stream).is_ok_and(|peer| is_ours(peer.pid.as_raw_pid()));
         if !trusted && STRANGERS.load(Ordering::Relaxed) >= UNTRUSTED_CLIENTS {
             if !STRANGERS_REFUSED.swap(true, Ordering::Relaxed) {
-                eprintln!("refused an application, too many are connected");
+                log!("refused an application, too many are connected");
             }
             return;
         }
@@ -935,7 +934,7 @@ fn listen(
                 STRANGERS.fetch_add(1, Ordering::Relaxed);
             }
             Ok(_) => {}
-            Err(error) => eprintln!("cannot accept an application: {error}"),
+            Err(error) => log!("cannot accept an application: {error}"),
         }
     })?;
     handle.insert_source(

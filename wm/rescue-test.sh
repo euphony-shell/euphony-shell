@@ -2,7 +2,7 @@
 here=$(dirname "$(realpath "$0")")
 place=$(mktemp -d)
 trap 'rm -rf "$place"' EXIT
-mkdir -p "$place"/{fake,run,home,source/wm,source/core,source/target/release}
+mkdir -p "$place"/{fake,run,home,source/wm/src,source/src,source/core/src,source/share/src,source/target/release}
 cp -r "$here"/{session.sh,euphony,euphony.desktop,phone.sh,freeze-test.sh,apps,portal,login} "$place/source/wm/"
 cp -r "$here/../core/shell" "$place/source/core/"
 unset EUPHONY_WM
@@ -23,6 +23,9 @@ printf '#!/bin/bash\nexit 1\n' > "$place/fake/pgrep"
 printf '#!/bin/bash\nwhile [[ $1 == --* ]]; do shift; done\n"$@"\n' > "$place/fake/systemd-inhibit"
 printf '#!/bin/bash\necho "moon:x:1:1::%s:/bin/sh"\n' "$HOME" > "$place/fake/getent"
 printf '#!/bin/bash\nwhile [[ $1 == -* ]]; do [ "$1" != -u ] || shift; shift; done\n"$@"\n' > "$place/fake/sudo"
+for name in cp tar; do
+    printf '#!/bin/bash\n[ ! -e "%s/full" ] || exit 1\nexec /usr/bin/%s "$@"\n' "$place" "$name" > "$place/fake/$name"
+done
 chmod +x "$place"/fake/*
 
 check() {
@@ -80,6 +83,20 @@ check "installing the same build again adds no version" '[ "$(ls "$programs/vers
 check "the login screen starts the installed session" 'grep -qx "Exec=$session" "$EUPHONY_ROOT/usr/share/wayland-sessions/euphony.desktop"'
 "$source" save > /dev/null
 check "saving alone changes nothing that runs" '[ "$(ls "$programs/versions")" = "$good" ] && "$euphony" status | grep -q "^Waiting for sudo"'
+saved=$(cat "$store/ready/version")
+touch "$place/full"
+check "a save without room keeps the build before" '! "$source" save 2> /dev/null && [ "$(cat "$store/ready/version")" = "$saved" ]'
+check "an install without room changes nothing" '! "$source" install 2> /dev/null && [ "$(ls "$programs/versions")" = "$good" ] && [ -x "$session" ]'
+rm "$place/full"
+echo cut >> "$store/ready/programs/euphony-core"
+check "a program that changed after it was saved is refused" '! "$source" install 2> /dev/null && [ "$(ls "$programs/versions")" = "$good" ]'
+for name in src wm/src core/src share/src; do
+    sleep 0.01
+    touch "$place/source/$name/new.rs"
+    check "a build older than $name is not saved" '! "$source" save 2> /dev/null'
+    rm "$place/source/$name/new.rs"
+done
+"$source" save > /dev/null
 ln -s /etc/hostname "$store/ready/apps/away"
 check "a package that points elsewhere is refused" '! "$source" install 2> /dev/null && [ ! -e "$programs/apps/away" ]'
 rm "$store/ready/apps/away"
@@ -114,6 +131,7 @@ found=$place/run/euphony-session/mode
 printf power-saver > "$found"
 kill -SEGV "$(cat "$place/run/euphony-session/wm")"
 check "a single crash starts the same version again" 'until_true "[ \$(starts good) = 2 ]"'
+check "and tells what happened" 'until_true "grep -q \"started again\" $CALLS"'
 sleep 0.5
 "$euphony" restart > /dev/null
 check "restart starts it again" 'until_true "[ \$(starts good) = 3 ]"'
@@ -229,5 +247,12 @@ mkdir -p "$store/fake" && cp "$programs/versions/$good"/* "$store/fake/"
 ln -sfn "$store/fake" "$store/current"
 "$session" inside
 check "a choice outside the installed versions is ignored" '[ "$(starts newest)" = 2 ] && [ "$(starts good)" = "$before" ]'
+rm "$store/current"
+mv "$store/euphony-shell.log" "$place/kept.log"
+mkdir "$store/euphony-shell.log"
+"$session" inside 2> /dev/null
+check "a log that cannot be written never keeps the desktop away" '[ "$(starts newest)" = 3 ]'
+rmdir "$store/euphony-shell.log"
+mv "$place/kept.log" "$store/euphony-shell.log"
 "$euphony" remove > /dev/null
 check "removing leaves only what belongs to the user" '[ -z "$(find "$EUPHONY_ROOT" ! -type d)" ] && [ -s "$store/history" ]'

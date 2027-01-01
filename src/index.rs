@@ -581,7 +581,7 @@ impl Index {
         self.dress();
         self.stale = true;
         if let Some(Err(error)) = self.file.as_deref().map(|file| look.save(file)) {
-            eprintln!("cannot save how Index looks: {error}");
+            log!("cannot save how Index looks: {error}");
         }
     }
 

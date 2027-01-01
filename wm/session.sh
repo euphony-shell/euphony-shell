@@ -20,6 +20,8 @@ plain_path=$PATH
 mkdir -p "$store" "$run" || exit 1
 cd "$HOME" || exit 1
 shopt -s execfail
+[ "$(stat -c %s "$log" 2> /dev/null || echo 0)" -lt 5000000 ] || mv "$log" "$log.old"
+{ : >> "$log"; } 2> /dev/null || log=/dev/null
 
 for _ in {1..20}; do
     pgrep -u "$USER" -x cosmic-session > /dev/null || break
@@ -87,11 +89,9 @@ announce() {
         gdbus call --session --dest org.freedesktop.Notifications \
             --object-path /org/freedesktop/Notifications \
             --method org.freedesktop.Notifications.Notify \
-            Euphony 0 "" "Euphony went back to an older version" \
-            "The newer one kept crashing. This is $1." "[]" "{}" 15000
+            Euphony 0 "" "$1" "$2" "[]" "{}" 15000
 } > /dev/null 2>&1
 
-[ "$(stat -c %s "$log" 2> /dev/null || echo 0)" -lt 5000000 ] || mv "$log" "$log.old"
 trap finish EXIT
 trap 'exit 1' TERM HUP INT
 echo $$ > "$run/session"
@@ -100,7 +100,7 @@ export EUPHONY_INSTALLED=$here/versions
 mkdir -p "$store/healthy"
 share_portals
 crashes=()
-returned=
+news=()
 while true; do
     choose
     rm -f "$run"/{wm,request,lock,guests}
@@ -109,8 +109,8 @@ while true; do
     forget_session
     export EUPHONY_HEALTH_MARK=
     [ ! -d "$here/versions/$version" ] || EUPHONY_HEALTH_MARK=$store/healthy/$version
-    [ -z "$returned" ] || announce "$returned" &
-    returned=
+    [ "${#news[@]}" = 0 ] || announce "${news[@]}" &
+    news=()
     begun=$SECONDS
     PATH=$tools:$plain_path systemd-inhibit --what=handle-power-key --who="Euphony Shell" \
         --why="The power key wakes the laptop" --mode=block \
@@ -145,8 +145,10 @@ while true; do
         [ $((now - crash)) -ge "$crash_window" ] || recent+=("$crash")
     done
     crashes=("${recent[@]}")
+    news=("Euphony stopped and started again" "Everything that was open has been closed.")
     if [ "${#crashes[@]}" -ge "$crash_limit" ]; then
         returned=$("$here/euphony" fall-back "$version") || exit "$code"
+        news=("Euphony went back to an older version" "The newer one kept crashing. This is $returned.")
         crashes=()
     fi
     sleep 1

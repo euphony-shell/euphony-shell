@@ -40,7 +40,7 @@ pub fn is_ours(pid: i32) -> bool {
 impl Own {
     fn learn(folders: &OsStr, installed: Option<PathBuf>) -> Option<Self> {
         let Some(home) = identity(Path::new("/proc/self/ns/mnt")) else {
-            eprintln!("cannot see its own mount namespace, no other program is trusted");
+            log!("cannot see its own mount namespace, no other program is trusted");
             return None;
         };
         let programs = TRUSTED_PROGRAMS
@@ -48,7 +48,7 @@ impl Own {
             .filter_map(|name| {
                 let found = find(folders, name);
                 if found.is_none() {
-                    eprintln!("cannot find {name}, it is not trusted");
+                    log!("cannot find {name}, it is not trusted");
                 }
                 found
             })

@@ -359,7 +359,7 @@ impl Desk {
         if let Some(device) = &self.air.device
             && let Err(error) = self.call(device, RADIO, "RequestScan", &nothing).await
         {
-            eprintln!("cannot look for networks now: {error}");
+            log!("cannot look for networks now: {error}");
         }
     }
 
@@ -432,7 +432,7 @@ impl Desk {
         if let Some(made) = attempt.made
             && let Err(error) = self.call(&made, KNOWN, "Delete", &()).await
         {
-            eprintln!("a network that failed is still remembered: {error}");
+            log!("a network that failed is still remembered: {error}");
         }
         self.trouble = Some((attempt.ssid, verdict(attempt.reason)));
     }
@@ -465,7 +465,7 @@ impl Desk {
             }
         };
         if let Err(error) = done {
-            eprintln!("the Wi-Fi did not change: {error}");
+            log!("the Wi-Fi did not change: {error}");
         }
     }
 
@@ -518,7 +518,7 @@ impl Desk {
                 due = None;
                 zbus::block_on(self.conclude());
                 if let Err(error) = zbus::block_on(self.refresh()) {
-                    eprintln!("the networks are unknown: {error}");
+                    log!("the networks are unknown: {error}");
                     self.air = Air::default();
                 }
                 report(self.seen());
@@ -548,7 +548,7 @@ pub fn serve(report: impl Fn(Air) + Send + 'static) -> mpsc::Sender<Wish> {
     thread::spawn(move || match zbus::block_on(Desk::open(&tell)) {
         Ok(desk) => desk.follow(&heard, report),
         Err(error) => {
-            eprintln!("the Wi-Fi cannot be reached: {error}");
+            log!("the Wi-Fi cannot be reached: {error}");
             report(Air::default());
         }
     });

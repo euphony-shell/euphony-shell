@@ -27,10 +27,11 @@ use smithay::{
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
+    input::keyboard::LedState,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
         calloop::{
-            EventLoop, LoopHandle,
+            EventLoop, LoopHandle, RegistrationToken,
             timer::{TimeoutAction, Timer},
         },
         drm::control::{Device as _, ModeTypeFlags, connector, crtc},
@@ -77,6 +78,7 @@ struct Card {
     node: DrmNode,
     gpu: DrmNode,
     manager: Manager,
+    events: RegistrationToken,
     screens: HashMap<crtc::Handle, Screen>,
     abandoned: Vec<connector::Handle>,
     recheck: bool,
@@ -131,6 +133,9 @@ pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony),
             match event {
                 InputEvent::DeviceAdded { mut device } => {
                     tune(&mut device, &state.choices);
+                    if let Some(keyboard) = state.seat.get_keyboard() {
+                        device.led_update(keyboard.led_state().into());
+                    }
                     hardware.inputs.push(device);
                 }
                 InputEvent::DeviceRemoved { device } => {
@@ -146,7 +151,7 @@ pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony),
                 SessionEvent::PauseSession => hardware.libinput.suspend(),
                 SessionEvent::ActivateSession => {
                     if hardware.libinput.resume().is_err() {
-                        eprintln!("cannot read keyboards and mice again");
+                        log!("cannot read keyboards and mice again");
                     }
                 }
             }
@@ -159,10 +164,10 @@ pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony),
     let main_gpu = render_node(main_node);
     let gpus = gpus::open()?;
     let sleep = SleepWatch::start(&handle)
-        .inspect_err(|error| eprintln!("cannot watch for sleep: {error}"))
+        .inspect_err(|error| log!("cannot watch for sleep: {error}"))
         .ok();
     if let Err(error) = charger::watch(&handle) {
-        eprintln!("cannot watch the charger: {error}");
+        log!("cannot watch the charger: {error}");
     }
     let running = session.is_active();
     state.hardware = Some(Hardware {
@@ -188,7 +193,7 @@ pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony),
     cards.sort_by_key(|(node, _)| render_node(*node) != main_gpu);
     for (node, path) in cards {
         if let Err(error) = state.add_card(node, &path) {
-            eprintln!("cannot use {}: {error}", path.display());
+            log!("cannot use {}: {error}", path.display());
         }
     }
     handle.insert_source(udev, |event, _, state| match event {
@@ -197,7 +202,7 @@ pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony),
                 .map_err(Into::into)
                 .and_then(|node| state.add_card(node, &path));
             if let Err(error) = added {
-                eprintln!("cannot use {}: {error}", path.display());
+                log!("cannot use {}: {error}", path.display());
             }
         }
         UdevEvent::Changed { device_id } => {
@@ -222,7 +227,7 @@ pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony),
 
 fn tune(device: &mut Device, choices: &Choices) {
     if let Err(error) = configure(device, choices) {
-        eprintln!("cannot configure {}: {error:?}", device.name());
+        log!("cannot configure {}: {error:?}", device.name());
     }
 }
 
@@ -255,15 +260,15 @@ impl Card {
     fn restart(&mut self) {
         let started = Instant::now();
         if let Err(error) = self.manager.device_mut().reset_state() {
-            eprintln!("{}: cannot reset: {error}", self.node);
+            log!("{}: cannot reset: {error}", self.node);
         }
         for screen in self.screens.values() {
             if let Err(error) = screen.drm.with_compositor(|drm| drm.reset_state()) {
-                eprintln!("{}: cannot reset: {error}", screen.output.name());
+                log!("{}: cannot reset: {error}", screen.output.name());
             }
         }
         self.drop_unfinished_frames();
-        eprintln!(
+        log!(
             "{}: the reset took {} ms",
             self.node,
             started.elapsed().as_millis()
@@ -273,13 +278,19 @@ impl Card {
     fn drop_unfinished_frames(&self) {
         for screen in self.screens.values() {
             if let Err(error) = screen.drm.frame_submitted() {
-                eprintln!("{}: {error}", screen.output.name());
+                log!("{}: {error}", screen.output.name());
             }
         }
     }
 }
 
 impl Hardware {
+    pub fn light_keys(&mut self, lights: LedState) {
+        for device in &mut self.inputs {
+            device.led_update(lights.into());
+        }
+    }
+
     pub fn tune_inputs(&mut self, choices: &Choices) {
         for device in &mut self.inputs {
             tune(device, choices);
@@ -295,7 +306,7 @@ impl Hardware {
 
     pub fn switch_terminal(&mut self, number: i32) {
         if let Err(error) = self.session.change_vt(number) {
-            eprintln!("cannot switch to terminal {number}: {error}");
+            log!("cannot switch to terminal {number}: {error}");
         }
     }
 
@@ -334,7 +345,7 @@ impl Euphony {
         for photo in photos {
             match hardware.gpus.single_renderer(&hardware.main_gpu) {
                 Ok(mut painter) => photo.develop(&mut painter, self.scene()),
-                Err(error) => eprintln!("cannot take a picture: {error}"),
+                Err(error) => log!("cannot take a picture: {error}"),
             }
         }
         self.hardware = Some(hardware);
@@ -361,7 +372,7 @@ impl Euphony {
         if let Some(mut painter) = card.and_then(|gpu| hardware.gpus.single_renderer(&gpu).ok()) {
             self.roll_film(&mut painter);
         } else {
-            eprintln!("the card of the recorded screen is gone");
+            log!("the card of the recorded screen is gone");
             self.cut_film();
             self.used_stock = None;
         }
@@ -420,24 +431,26 @@ impl Euphony {
             [Fourcc::Xrgb8888, Fourcc::Argb8888],
             formats,
         );
+        let events =
+            self.handle
+                .insert_source(events, move |event, _details, state| match event {
+                    DrmEvent::VBlank(crtc) => {
+                        #[cfg(feature = "measure")]
+                        state.measure_frame(node, crtc, _details.take());
+                        state.frame_shown(node, crtc);
+                    }
+                    DrmEvent::Error(error) => log!("{node}: {error}"),
+                })?;
         hardware.devices.push(Card {
             node,
             gpu,
             manager,
+            events,
             screens: HashMap::new(),
             abandoned: Vec::new(),
             recheck: false,
             retry: Retry::default(),
         });
-        self.handle
-            .insert_source(events, move |event, _details, state| match event {
-                DrmEvent::VBlank(crtc) => {
-                    #[cfg(feature = "measure")]
-                    state.measure_frame(node, crtc, _details.take());
-                    state.frame_shown(node, crtc);
-                }
-                DrmEvent::Error(error) => eprintln!("{node}: {error}"),
-            })?;
         self.look_for_screens(node);
         Ok(())
     }
@@ -454,6 +467,7 @@ impl Euphony {
             return;
         };
         let device = hardware.devices.remove(index);
+        self.handle.remove(device.events);
         hardware.gpus.as_mut().remove(&device.gpu);
         for screen in device.screens.into_values() {
             self.forget_screen(screen);
@@ -476,7 +490,7 @@ impl Euphony {
         let connectors = match connected(device.manager.device()) {
             Ok(connectors) => connectors,
             Err(error) => {
-                eprintln!("{node}: cannot list screens: {error}");
+                log!("{node}: cannot list screens: {error}");
                 return;
             }
         };
@@ -514,7 +528,7 @@ impl Euphony {
         }
         for connector in fresh {
             if let Err(error) = self.add_screen(node, connector) {
-                eprintln!("{node}: cannot use screen {}: {error}", name_of(connector));
+                log!("{node}: cannot use screen {}: {error}", name_of(connector));
             }
         }
         self.arrange_screens();
@@ -564,7 +578,7 @@ impl Euphony {
                 &mut painter,
                 &DrmOutputRenderElements::default(),
             )?;
-        eprintln!(
+        log!(
             "{} ready: {}x{} at {:.2} Hz",
             output.name(),
             shape.size.w,
@@ -590,7 +604,7 @@ impl Euphony {
     }
 
     fn forget_screen(&mut self, screen: Screen) {
-        eprintln!("{} removed", screen.output.name());
+        log!("{} removed", screen.output.name());
         self.remove_output(&screen.output);
         self.display.remove_global::<Self>(screen.global);
     }
@@ -724,7 +738,7 @@ impl Euphony {
             crate::measure::weigh();
         }
         if took > SLOW_FRAME {
-            eprintln!(
+            log!(
                 "{}: a frame took {} ms to prepare",
                 output.name(),
                 took.as_millis()
@@ -759,7 +773,7 @@ impl Euphony {
         let Some(screen) = device.screens.get_mut(&place.crtc) else {
             return;
         };
-        eprintln!("{}: {error}", screen.output.name());
+        log!("{}: {error}", screen.output.name());
         match screen.retry.failed() {
             Verdict::Again { after, reset } => {
                 screen.stage = Stage::Planned;
@@ -792,7 +806,7 @@ impl Euphony {
             .iter()
             .any(|device| !device.abandoned.is_empty());
         if !any_screen && any_lost {
-            eprintln!("every screen failed, leaving so the login screen can return");
+            log!("every screen failed, leaving so the login screen can return");
             self.failed = true;
             self.quit();
         }
@@ -827,7 +841,7 @@ impl Euphony {
             return;
         };
         if let Err(error) = screen.drm.frame_submitted() {
-            eprintln!("{}: {error}", screen.output.name());
+            log!("{}: {error}", screen.output.name());
         }
         self.finish(place);
     }
@@ -844,7 +858,7 @@ impl Euphony {
             return;
         };
         if since.elapsed() > LATE_FRAME {
-            eprintln!(
+            log!(
                 "{}: a frame took {} ms to appear",
                 screen.output.name(),
                 since.elapsed().as_millis()
@@ -866,7 +880,7 @@ impl Euphony {
                 TimeoutAction::Drop
             });
         if let Err(error) = planned {
-            eprintln!("cannot set a timer: {error}");
+            log!("cannot set a timer: {error}");
         }
     }
 
@@ -888,7 +902,7 @@ impl Euphony {
                 }
                 Ok(None) => return,
                 Err(error) => {
-                    eprintln!("sleep warnings stopped: {error}");
+                    log!("sleep warnings stopped: {error}");
                     hardware.sleep = None;
                     return;
                 }
@@ -925,7 +939,7 @@ impl Euphony {
         if !hold {
             watch.release();
         } else if let Err(error) = watch.hold() {
-            eprintln!("cannot delay sleep: {error}");
+            log!("cannot delay sleep: {error}");
         }
     }
 
@@ -943,11 +957,11 @@ impl Euphony {
                 screen.stage = Stage::Idle;
                 screen.dirty = false;
                 if let Err(error) = screen.drm.with_compositor(|screen| screen.clear()) {
-                    eprintln!("{} did not turn off: {error}", screen.output.name());
+                    log!("{} did not turn off: {error}", screen.output.name());
                 }
             }
         }
-        eprintln!("screens off");
+        log!("screens off");
     }
 
     pub fn light_screens(&mut self) {
@@ -955,7 +969,7 @@ impl Euphony {
             && std::mem::take(&mut hardware.dark)
         {
             hardware.turn += 1;
-            eprintln!("screens on");
+            log!("screens on");
         }
     }
 
@@ -970,7 +984,7 @@ impl Euphony {
         hardware.running = wanted;
         hardware.dark = false;
         hardware.turn += 1;
-        eprintln!("screens {}", if wanted { "resumed" } else { "paused" });
+        log!("screens {}", if wanted { "resumed" } else { "paused" });
         let nodes: Vec<_> = hardware.devices.iter().map(|device| device.node).collect();
         for device in &mut hardware.devices {
             device.retry.succeeded();
@@ -1006,7 +1020,7 @@ impl Euphony {
         let Err(error) = device.manager.lock().activate(false) else {
             device.retry.succeeded();
             device.drop_unfinished_frames();
-            eprintln!("{node}: ready after {} ms", started.elapsed().as_millis());
+            log!("{node}: ready after {} ms", started.elapsed().as_millis());
             let recheck = device.recheck;
             self.redraw_all();
             if recheck {
@@ -1015,7 +1029,7 @@ impl Euphony {
             }
             return;
         };
-        eprintln!("{node}: cannot continue: {error}");
+        log!("{node}: cannot continue: {error}");
         device.manager.pause();
         match device.retry.failed() {
             Verdict::Again { after, .. } => {

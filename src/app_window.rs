@@ -271,7 +271,7 @@ impl AppWindow {
                 let heard = match unsafe { remote.get_mut() }.news() {
                     Ok(heard) => heard,
                     Err(error) => {
-                        eprintln!("the shell stopped sending news: {error}");
+                        log!("the shell stopped sending news: {error}");
                         return Ok(PostAction::Remove);
                     }
                 };
@@ -414,7 +414,7 @@ impl AppWindow {
         match Frames::new(&self.shm, width, height) {
             Ok(frames) => self.frames = Some(frames),
             Err(error) => {
-                eprintln!("failed to allocate frames: {error}");
+                log!("failed to allocate frames: {error}");
                 self.exit = true;
             }
         }

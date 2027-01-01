@@ -133,7 +133,7 @@ impl Gallery {
             let imported = renderer.import_memory(&painting.pixels, Fourcc::Argb8888, size, false);
             *version = painting.version;
             *texture = imported
-                .inspect_err(|error| eprintln!("an effect is off on one screen: {error}"))
+                .inspect_err(|error| log!("an effect is off on one screen: {error}"))
                 .ok()
                 .map(|texture| Box::new(texture) as Box<dyn Any>);
         }

@@ -137,8 +137,6 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     let lean = look.side * (1.0 - look.wide.clamp(0.0, 1.0));
     let at = |across: f32| seat(lean, look.width, across);
     let mut panel = shape_at(look.open);
-    let glass = theme().glass.share;
-    panel.ear *= 1.0 - glass;
     let narrowed = (1.0 - look.open).max(0.0) * (1.0 - look.choosing).max(0.0);
     panel.width += look.live.spread * 2.0 * narrowed;
     panel.width += SWELL.0 * look.swell + (CHOOSING_WIDTH - COLLAPSED.width) * look.choosing;
@@ -178,7 +176,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         width: narrow + (look.width - narrow) * look.wide,
         height: COLLAPSED.height + SWELL.1 * look.swell * (1.0 - look.wide),
         radius: COLLAPSED.radius * (1.0 - look.wide).max(0.0),
-        ear: COLLAPSED.ear * (1.0 - look.wide).max(0.0) * (1.0 - glass),
+        ear: COLLAPSED.ear * (1.0 - look.wide).max(0.0),
     };
     let center = at(panel.width);
     let closed = |shown: f32| (1.0 - shown).clamp(0.0, 1.0);
@@ -187,12 +185,14 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
     let ground = (center, panel.width, top);
     look.live.draw_ground(canvas, ground, lean, room);
     let mut panes = Vec::new();
-    if glass > 0.0 {
-        for (shape, middle) in [(&panel, center), (&bar, at(bar.width))] {
+    if theme().glass.share > 0.0 {
+        let ears = ears(&bar, &panel, (at(bar.width), center));
+        let shapes = [(&panel, center), (&bar, at(bar.width))];
+        for ((shape, middle), (ear, joint)) in shapes.into_iter().zip(ears) {
             let radius = shape.radius * CURVE;
             let left = middle - shape.width / 2.0;
             let frame = [left, top - radius, shape.width, shape.height + radius];
-            panes.push(pane(frame, radius));
+            panes.push(pane(frame, radius).eared(ear * CURVE, top + joint));
         }
         panes.extend(look.live.panes(ground, lean, room));
     }
@@ -454,19 +454,27 @@ fn style(size: f32, weight: Weight, color: Rgba, align: Align) -> Style {
     }
 }
 
-pub fn resting(center: f32, glass: f32) -> Option<Path> {
-    let shape = Shape {
-        ear: COLLAPSED.ear * (1.0 - glass),
-        ..COLLAPSED
-    };
-    outline(&shape, &shape, (center, center), 0.0)
+pub fn resting(center: f32) -> Option<Path> {
+    outline(&COLLAPSED, &COLLAPSED, (center, center), 0.0)
 }
 
-fn outline(bar: &Shape, panel: &Shape, centers: (f32, f32), top: f32) -> Option<Path> {
+fn joint(bar: &Shape, panel: &Shape, centers: (f32, f32)) -> Option<f32> {
     let drop = panel.height - bar.height;
     let joint = panel.ear.min(drop / 2.0);
     let beside = (bar.width - panel.width) / 2.0 - (centers.0 - centers.1).abs();
-    if drop > 1.0 && beside >= joint + bar.radius {
+    (drop > 1.0 && beside >= joint + bar.radius).then_some(joint)
+}
+
+fn ears(bar: &Shape, panel: &Shape, centers: (f32, f32)) -> [(f32, f32); 2] {
+    match joint(bar, panel, centers) {
+        Some(joint) => [(joint, bar.height), (bar.ear, 0.0)],
+        None if bar.width > panel.width => [(0.0, 0.0), (bar.ear, 0.0)],
+        None => [(panel.ear, 0.0), (0.0, 0.0)],
+    }
+}
+
+fn outline(bar: &Shape, panel: &Shape, centers: (f32, f32), top: f32) -> Option<Path> {
+    if let Some(joint) = joint(bar, panel, centers) {
         return hanging(bar, panel, joint, centers, top);
     }
     let (shape, center) = if bar.width > panel.width {
@@ -549,6 +557,21 @@ mod tests {
         assert_eq!(bounds(0.0, 1.0, 0.0), [0.0, 0.0, WIDTH, COLLAPSED.height]);
         assert_eq!(bounds(1.0, 1.0, 0.0), [0.0, 0.0, WIDTH, EXPANDED.height]);
         assert!(bounds(0.0, 0.0, 0.0)[2] < WIDTH / 2.0 + COLLAPSED.width);
+    }
+
+    #[test]
+    fn glass_bends_where_the_drawn_notch_does() {
+        let centers = (WIDTH / 2.0, WIDTH / 2.0);
+        let wide = Shape {
+            width: WIDTH,
+            radius: 0.0,
+            ear: 0.0,
+            ..COLLAPSED
+        };
+        let hanging = [(EXPANDED.ear, COLLAPSED.height), (0.0, 0.0)];
+        assert_eq!(ears(&wide, &EXPANDED, centers), hanging);
+        let alone = [(COLLAPSED.ear, 0.0), (0.0, 0.0)];
+        assert_eq!(ears(&COLLAPSED, &COLLAPSED, centers), alone);
     }
 
     #[test]

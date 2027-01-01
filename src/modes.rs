@@ -104,7 +104,7 @@ fn remember(profile: &str) {
     if let Ok(mut file) = File::create_new(Path::new(&folder).join(FOUND_MODE_FILE))
         && let Err(error) = file.write_all(profile.as_bytes())
     {
-        eprintln!("the power mode from before Euphony is forgotten: {error}");
+        log!("the power mode from before Euphony is forgotten: {error}");
     }
 }
 
@@ -126,7 +126,7 @@ fn set(profile: &str) -> io::Result<()> {
 
 pub fn sleep() -> io::Result<()> {
     if let Some(reason) = is_busy() {
-        eprintln!("the computer stays awake because {reason}");
+        log!("the computer stays awake because {reason}");
         return Ok(());
     }
     ask_logind("Suspend")

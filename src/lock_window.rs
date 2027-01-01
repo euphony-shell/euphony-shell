@@ -9,7 +9,7 @@ use euphony_ui::{
     agent,
     app::Key,
     canvas::is_empty,
-    clock::{self, LocalTime},
+    clock::{EachMinute, LocalTime},
     config::{
         LOCK_ART, LOCK_ART_HAZE, LOCK_ART_LIGHT, LOCK_ART_REACH, LOCK_BLINK, LOCK_PULL_PIXELS,
         LOCK_REST, SWAY_REACH, SWAY_ZOOM,
@@ -345,10 +345,11 @@ fn run(checker: Checker, user: String, account: String) -> Result<(), Box<dyn Er
         }
     })?;
     handle.insert_source(
-        Timer::from_duration(clock::until_next_minute()),
-        |_, (), locker| {
+        Generic::new(EachMinute::begin()?, Interest::READ, Trigger::Level),
+        |_, minutes, locker| {
+            minutes.passed()?;
             locker.look_at_the_clock();
-            TimeoutAction::ToDuration(clock::until_next_minute())
+            Ok(PostAction::Continue)
         },
     )?;
 
@@ -501,7 +502,7 @@ impl Locker {
             next.map_or(TimeoutAction::Drop, TimeoutAction::ToDuration)
         });
         if let Err(error) = counting {
-            eprintln!("the seconds are not counted: {error}");
+            log!("the seconds are not counted: {error}");
         }
     }
 
@@ -737,7 +738,7 @@ impl Locker {
             _ => ("PowerOff", "The laptop could not shut down"),
         };
         if let Err(error) = vitals::ask_logind(action) {
-            eprintln!("{action} failed: {error}");
+            log!("{action} failed: {error}");
             self.front.complain(trouble);
         }
     }

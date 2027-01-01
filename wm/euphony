@@ -8,6 +8,7 @@ versions=$programs/versions
 entry=$root/usr/share/wayland-sessions/euphony.desktop
 command=$root/usr/local/bin/euphony
 tools=(euphony-shell euphony-ui euphony-core euphony-share)
+declare -A code=([euphony-shell]=wm/src [euphony-ui]=src [euphony-core]=core/src [euphony-share]=share/src)
 scripts=(session.sh euphony phone.sh)
 run=${XDG_RUNTIME_DIR:-/run/user/$UID}/euphony-session
 kept=5
@@ -141,6 +142,15 @@ status() {
     fi
 }
 
+is_stale() {
+    local source=$here/..
+    [ -n "$(find "$source"/{src,Cargo.toml,Cargo.lock} "$source/${code[$1]}" -type f -newer "$2" -print -quit 2> /dev/null)" ]
+}
+
+sums_of() (
+    cd "$1" && sha256sum "${tools[@]}"
+)
+
 save() {
     local source=$here/.. next=$store/arriving wm script tool id
     wm=$source/target/release/euphony-shell
@@ -151,6 +161,12 @@ save() {
     done
     [ -x "$wm" ] ||
         fail "Build it first, then run wm/euphony save from the source folder."
+    for tool in "${tools[@]:1}"; do
+        ! is_stale "$tool" "$source/target/release/$tool" ||
+            fail "$tool is older than its source. Build it again, nothing was saved."
+    done
+    ! is_stale euphony-shell "$wm" ||
+        fail "euphony-shell is older than its source. Build it again, nothing was saved."
     for script in "${scripts[@]}" login/start login/setup; do
         bash -n "$here/$script" || fail "The scripts are damaged, nothing was saved."
     done
@@ -159,6 +175,7 @@ save() {
     mkdir -p "$next/programs" &&
         cp "${tools[@]/#/$source/target/release/}" "$next/programs/" &&
         cp "$wm" "$next/programs/euphony-shell" &&
+        sums_of "$next/programs" > "$next/sums" &&
         cp "${scripts[@]/#/$here/}" "$here/euphony.desktop" "$source/core/shell/core.zsh" "$next/" &&
         cp -r "$here"/{apps,portal,login} "$next/" &&
         echo "$id" > "$next/version" &&
@@ -179,6 +196,7 @@ is_complete() {
     for name in "${tools[@]}"; do
         [ -s "$1/programs/$name" ] && [ -x "$1/programs/$name" ] || return 1
     done
+    [ "$(sums_of "$1/programs")" = "$(cat "$1/sums")" ] || return 1
     for name in "${scripts[@]}" login/start login/setup; do
         [ -s "$1/$name" ] && bash -n "$1/$name" || return 1
     done

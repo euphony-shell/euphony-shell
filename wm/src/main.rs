@@ -1,7 +1,10 @@
-use std::{error::Error, process::ExitCode};
+#[macro_use]
+extern crate euphony_ui;
+
+use std::{error::Error, panic, process::ExitCode};
 
 use euphony_shell::{
-    config::{HEALTHY_AFTER, SHARE_SESSION, TERMINAL},
+    config::{HEALTHY_AFTER, LOG_PATIENCE, SHARE_SESSION, TERMINAL},
     gpus,
     guard::Ward,
     hardware,
@@ -10,8 +13,21 @@ use euphony_shell::{
     rank,
     state::Euphony,
 };
+use euphony_ui::log::{finish, write_aside};
 
 fn main() -> ExitCode {
+    write_aside();
+    let report = panic::take_hook();
+    panic::set_hook(Box::new(move |news| {
+        finish(LOG_PATIENCE);
+        report(news);
+    }));
+    let code = start();
+    finish(LOG_PATIENCE);
+    code
+}
+
+fn start() -> ExitCode {
     gpus::stop_driver_record();
     rank::make_room();
     let command = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -29,7 +45,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(3),
         Err(error) => {
-            eprintln!("Euphony Shell cannot start: {error}");
+            log!("Euphony Shell cannot start: {error}");
             ExitCode::FAILURE
         }
     }

@@ -196,7 +196,7 @@ impl Scout {
         let eyes = match Eyes::open() {
             Ok(eyes) => Some(Arc::new(eyes)),
             Err(error) => {
-                eprintln!("changes in folders are not seen: {error}");
+                log!("changes in folders are not seen: {error}");
                 None
             }
         };

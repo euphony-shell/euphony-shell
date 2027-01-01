@@ -1,3 +1,6 @@
+#[macro_use]
+extern crate euphony_ui;
+
 pub mod boxes;
 pub mod brush;
 pub mod cell;

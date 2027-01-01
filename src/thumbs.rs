@@ -66,7 +66,7 @@ impl Thumbs {
             && !path.starts_with(&self.kept)
             && let Err(error) = self.keep(&name, &image, &address, changed)
         {
-            eprintln!("cannot keep a thumbnail: {error}");
+            log!("cannot keep a thumbnail: {error}");
         }
         Some(image)
     }

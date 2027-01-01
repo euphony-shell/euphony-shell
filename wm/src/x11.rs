@@ -136,7 +136,7 @@ impl Drop for Door {
 impl X11 {
     pub fn new(handle: &LoopHandle<'static, Euphony>) -> Self {
         let door = Door::build()
-            .inspect_err(|error| eprintln!("X11 applications cannot open: {error}"))
+            .inspect_err(|error| log!("X11 applications cannot open: {error}"))
             .ok();
         let x11 = Self {
             door,
@@ -180,7 +180,7 @@ impl X11 {
                     Generic::new(listener, Interest::READ, Mode::Level),
                     |_, _, state| {
                         if let Err(error) = state.start_x11() {
-                            eprintln!("cannot start Xwayland: {error}");
+                            log!("cannot start Xwayland: {error}");
                             state.x11.door = None;
                         }
                         Ok(PostAction::Remove)
@@ -189,7 +189,7 @@ impl X11 {
                 .map_err(|error| Box::<dyn Error>::from(error.to_string()))
         });
         if let Err(error) = waiting {
-            eprintln!("X11 applications cannot open: {error}");
+            log!("X11 applications cannot open: {error}");
         }
     }
 
@@ -329,7 +329,7 @@ impl Euphony {
                     XWaylandEvent::Error => Err("it stopped while starting".into()),
                 };
                 if let Err(error) = ready {
-                    eprintln!("cannot manage X11 windows: {error}");
+                    log!("cannot manage X11 windows: {error}");
                 }
             })
             .map_err(|error| error.to_string())?;
@@ -348,7 +348,7 @@ impl Euphony {
         let waiting = events.as_fd().try_clone_to_owned()?;
         let listen = move |_, _: &mut _, state: &mut Self| {
             if let Err(error) = events.dispatch(Some(Duration::ZERO), state) {
-                eprintln!("X11 windows are no longer managed: {error}");
+                log!("X11 windows are no longer managed: {error}");
                 state.end_x11();
             }
             Ok(PostAction::Continue)
@@ -387,7 +387,7 @@ impl Euphony {
         if self.x11.failures < X11_FAILURES {
             self.x11.wait(&self.handle.clone());
         } else {
-            eprintln!("Xwayland keeps stopping, X11 applications stay off");
+            log!("Xwayland keeps stopping, X11 applications stay off");
             self.x11.door = None;
         }
         self.redraw_all();
@@ -415,7 +415,7 @@ impl Euphony {
             if last != wanted
                 && let Err(error) = surface.configure(wanted)
             {
-                eprintln!("cannot place an X11 window: {error}");
+                log!("cannot place an X11 window: {error}");
             }
             inlay::carry(window, wanted.loc);
         }
@@ -448,7 +448,7 @@ impl Euphony {
         };
         for surface in std::iter::once(surface.clone()).chain(inlay::each(window)) {
             if let Err(error) = wm.raise_window(&surface) {
-                eprintln!("cannot raise an X11 window: {error}");
+                log!("cannot raise an X11 window: {error}");
             }
         }
     }
@@ -542,13 +542,13 @@ impl XwmHandler for Euphony {
 
     fn map_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
         if let Err(error) = surface.set_mapped(true) {
-            eprintln!("cannot open an X11 window: {error}");
+            log!("cannot open an X11 window: {error}");
             return;
         }
         if let Some(wanted) = early_wish(&surface).lock().unwrap().take()
             && let Err(error) = surface.configure(wanted)
         {
-            eprintln!("cannot size an X11 window: {error}");
+            log!("cannot size an X11 window: {error}");
         }
         let host = self
             .every_window()
@@ -629,7 +629,7 @@ impl XwmHandler for Euphony {
             }
         }
         if let Err(error) = surface.configure(wanted) {
-            eprintln!("cannot answer an X11 window: {error}");
+            log!("cannot answer an X11 window: {error}");
         }
         let inlaid = self
             .every_window()
@@ -745,7 +745,7 @@ impl XwmHandler for Euphony {
             }
         };
         if let Err(error) = sent {
-            eprintln!("cannot paste into an X11 window: {error}");
+            log!("cannot paste into an X11 window: {error}");
         }
     }
 

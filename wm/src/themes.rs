@@ -37,17 +37,23 @@ impl Default for Themes {
 
 impl Euphony {
     pub fn change_theme(&mut self) {
+        if self.wear_theme() {
+            self.watchers.tell("theme\n");
+        }
+    }
+
+    pub fn wear_theme(&mut self) -> bool {
         let to = theme::load();
         if to == self.themes.to {
-            return;
+            return false;
         }
         self.themes.from = theme::theme();
         self.themes.to = to;
         let share = &mut self.themes.share;
         share.wake(self.clock.now().into());
         share.shift(-share.value());
-        self.watchers.tell("theme\n");
         self.redraw_all();
+        true
     }
 
     pub fn change_style(&mut self) {

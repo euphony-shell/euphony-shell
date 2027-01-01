@@ -150,7 +150,7 @@ impl Euphony {
         }
         watched.gave_up = false;
         if let Err(error) = self.watch(ward) {
-            eprintln!("cannot start {}: {error}", ward.name());
+            log!("cannot start {}: {error}", ward.name());
             match ward {
                 Ward::Components => self.guard.components.gave_up = true,
                 Ward::Locker => {
@@ -237,8 +237,8 @@ impl Euphony {
         }
         match ended {
             Ok(status) if status.success() && !needed => return,
-            Ok(status) => eprintln!("{program} ended: {status}"),
-            Err(error) => eprintln!("{program} ended: {error}"),
+            Ok(status) => log!("{program} ended: {status}"),
+            Err(error) => log!("{program} ended: {error}"),
         }
         if !needed {
             return;
@@ -263,7 +263,7 @@ impl Euphony {
             return;
         }
         let Some(delay) = return_delay(ward, watched.crashes.len()) else {
-            eprintln!("{program} keeps ending, it is left alone until asked for");
+            log!("{program} keeps ending, it is left alone until asked for");
             watched.gave_up = true;
             return;
         };
@@ -277,7 +277,7 @@ impl Euphony {
             TimeoutAction::Drop
         });
         if let Err(error) = waiting {
-            eprintln!("cannot bring {program} back: {error}");
+            log!("cannot bring {program} back: {error}");
             let watched = self.guard.watched_mut(ward);
             (watched.returning, watched.gave_up) = (false, true);
         }
@@ -287,7 +287,7 @@ impl Euphony {
         if let Some(pid) = self.guard.process(Ward::Locker)
             && let Err(error) = end(i32::try_from(pid).unwrap_or_default())
         {
-            eprintln!("cannot end the lock screen: {error}");
+            log!("cannot end the lock screen: {error}");
         }
     }
 
@@ -334,8 +334,8 @@ impl Euphony {
             ),
         };
         match end(pid.unwrap_or_default()) {
-            Ok(()) => eprintln!("ended \"{name}\", it did not answer"),
-            Err(error) => eprintln!("cannot end \"{name}\": {error}"),
+            Ok(()) => log!("ended \"{name}\", it did not answer"),
+            Err(error) => log!("cannot end \"{name}\": {error}"),
         }
     }
 
@@ -349,14 +349,14 @@ impl Euphony {
             if client.is_some() && state.commanding_panel().as_ref() == Some(&panel) {
                 let pid = process_of(&state.display, client);
                 match end(pid.unwrap_or_default()) {
-                    Ok(()) => eprintln!("ended a launcher that did not close"),
-                    Err(error) => eprintln!("cannot end the launcher: {error}"),
+                    Ok(()) => log!("ended a launcher that did not close"),
+                    Err(error) => log!("cannot end the launcher: {error}"),
                 }
             }
             TimeoutAction::Drop
         });
         if let Err(error) = waiting {
-            eprintln!("cannot watch the launcher: {error}");
+            log!("cannot watch the launcher: {error}");
         }
     }
 }

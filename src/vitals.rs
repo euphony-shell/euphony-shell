@@ -65,7 +65,7 @@ pub fn serve(report: impl Fn(Event) + Send + 'static) -> mpsc::Sender<Order> {
             for order in waiting {
                 match order.carry_out() {
                     Ok(level) => level.into_iter().map(Event::Level).for_each(&report),
-                    Err(error) => eprintln!("failed to change a setting: {error}"),
+                    Err(error) => log!("failed to change a setting: {error}"),
                 }
             }
             if reads {

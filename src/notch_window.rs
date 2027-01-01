@@ -12,7 +12,7 @@ use std::{
 use euphony_ui::{
     agent::{self, Answer, Ask, Secret},
     caret::Caret,
-    clock::{LocalTime, elapsed_label, until_next_minute},
+    clock::{EachMinute, LocalTime, elapsed_label},
     config::{
         BEAT_PACE, CARET_TURN, COLLAPSED, DESKS_VISIBLE, DIMMEST, DOTS_VISIBLE, EXPANDED,
         HOVER_DELAY, HOVER_GRACE, LEAVE_DELAY, LEVEL_SECONDS, NOTCH, NOTCH_IN_FILMS, NOTE_LINGER,
@@ -296,13 +296,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     event_loop.handle().insert_source(
-        Timer::from_duration(until_next_minute()),
-        |_, _, app: &mut App| {
+        Generic::new(EachMinute::begin()?, Interest::READ, Trigger::Level),
+        |_, minutes, app: &mut App| {
+            minutes.passed()?;
             if let Some(now) = LocalTime::now() {
                 app.now = now;
                 app.redraw_all();
             }
-            TimeoutAction::ToDuration(until_next_minute())
+            Ok(PostAction::Continue)
         },
     )?;
     loop {
@@ -588,7 +589,7 @@ impl App {
         let panes = Panes::new(&self.effects, layer.wl_surface(), &self.queue);
         match Region::new(&self.compositor) {
             Ok(nowhere) => layer.set_input_region(Some(nowhere.wl_region())),
-            Err(error) => eprintln!("a notch for films may be in the way: {error}"),
+            Err(error) => log!("a notch for films may be in the way: {error}"),
         }
         layer.commit();
         Twin {
@@ -824,7 +825,7 @@ impl App {
         let region = match Region::new(&self.compositor) {
             Ok(region) => region,
             Err(error) => {
-                eprintln!("failed to update the input region: {error}");
+                log!("failed to update the input region: {error}");
                 return;
             }
         };
@@ -1290,7 +1291,7 @@ impl App {
     fn ask(&self, request: &str) {
         let asked = Remote::connect().and_then(|mut remote| remote.ask(request));
         if let Err(error) = asked {
-            eprintln!("failed to ask the shell to {request}: {error}");
+            log!("failed to ask the shell to {request}: {error}");
         }
     }
 
@@ -1594,7 +1595,7 @@ impl App {
             self.keyboard = seat.and_then(|seat| {
                 self.seats
                     .get_keyboard_with_repeat(&self.queue, &seat, None, self.events.clone(), repeat)
-                    .inspect_err(|error| eprintln!("cannot read the keyboard: {error}"))
+                    .inspect_err(|error| log!("cannot read the keyboard: {error}"))
                     .ok()
             });
         }
@@ -1709,7 +1710,7 @@ impl App {
 
     fn order(&self, order: Order) {
         if self.orders.send(order).is_err() {
-            eprintln!("settings can no longer be changed");
+            log!("settings can no longer be changed");
         }
     }
 
@@ -1944,7 +1945,7 @@ impl LayerShellHandler for App {
             {
                 twin.width = width;
                 twin.frames = Frames::new(&self.shm, width, SURFACE_HEIGHT)
-                    .inspect_err(|error| eprintln!("the sign will be in the film: {error}"))
+                    .inspect_err(|error| log!("the sign will be in the film: {error}"))
                     .ok();
                 twin.ready = twin.frames.is_none();
                 self.mark_acts(index);
@@ -1958,7 +1959,7 @@ impl LayerShellHandler for App {
         if self.bars[index].width != width {
             self.bars[index].width = width;
             self.bars[index].frames = Frames::new(&self.shm, width, SURFACE_HEIGHT)
-                .inspect_err(|error| eprintln!("failed to allocate frames: {error}"))
+                .inspect_err(|error| log!("failed to allocate frames: {error}"))
                 .ok();
             self.update_input_region(index);
         }

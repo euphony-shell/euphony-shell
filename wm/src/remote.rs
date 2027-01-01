@@ -4,6 +4,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
+    net::Shutdown,
     os::{
         fd::{AsRawFd, RawFd},
         unix::net::{UnixListener, UnixStream},
@@ -148,17 +149,17 @@ impl Remote {
                             }
                             false => {
                                 if !std::mem::replace(&mut crowded, true) {
-                                    eprintln!("refused a program, too many are calling");
+                                    log!("refused a program, too many are calling");
                                 }
                                 return Ok(PostAction::Continue);
                             }
                         };
                         if let Err(error) = state.serve(stream, stranger) {
-                            eprintln!("cannot serve a component: {error}");
+                            log!("cannot serve a component: {error}");
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => eprintln!("cannot accept a component: {error}"),
+                    Err(error) => log!("cannot accept a component: {error}"),
                 }
                 Ok(PostAction::Continue)
             },
@@ -175,8 +176,13 @@ impl Drop for Remote {
 
 impl Watchers {
     pub fn tell(&mut self, news: &str) {
-        self.streams
-            .retain_mut(|(_, stream)| stream.write_all(news.as_bytes()).is_ok());
+        self.streams.retain_mut(|(_, stream)| {
+            let told = stream.write_all(news.as_bytes()).is_ok();
+            if !told {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            told
+        });
     }
 }
 
@@ -232,13 +238,13 @@ impl Euphony {
         let request = std::str::from_utf8(line).ok().and_then(Request::parse);
         let Some(request) = request.filter(|request| trusted || request.is_public()) else {
             if trusted {
-                eprintln!("ignored an unknown request");
+                log!("ignored an unknown request");
             } else if !REFUSED.swap(true, Ordering::Relaxed) {
                 let program = socket_peercred(stream)
                     .ok()
                     .and_then(|peer| fs::read_link(format!("/proc/{}/exe", peer.pid)).ok())
                     .unwrap_or_default();
-                eprintln!(
+                log!(
                     "refused a request from {}, it is not part of Euphony",
                     program.display()
                 );
@@ -295,7 +301,7 @@ impl Euphony {
             Request::Unlock => {
                 self.force_open();
                 if let Err(error) = (&*stream).write_all(b"unlocked\n") {
-                    eprintln!("cannot answer about the lock: {error}");
+                    log!("cannot answer about the lock: {error}");
                 }
             }
             Request::Noted(app) => {
@@ -324,7 +330,7 @@ impl Euphony {
                     self.watchers.told.clear();
                     self.announce_film();
                 }
-                Err(error) => eprintln!("cannot keep a component informed: {error}"),
+                Err(error) => log!("cannot keep a component informed: {error}"),
             },
         }
         true
@@ -413,6 +419,25 @@ impl Euphony {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_stops_listening_is_told_to_call_again() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut watchers = Watchers::default();
+        let copy = ours.try_clone().unwrap();
+        watchers.streams.push((ours.as_raw_fd(), copy));
+        let news = "x".repeat(4096);
+        for _ in 0..1000 {
+            watchers.tell(&news);
+        }
+        assert!(watchers.streams.is_empty());
+        let patience = std::time::Duration::from_secs(5);
+        theirs.set_read_timeout(Some(patience)).unwrap();
+        let mut heard = Vec::new();
+        theirs.read_to_end(&mut heard).unwrap();
+        assert!(!heard.is_empty());
+    }
 
     #[test]
     fn only_known_requests_are_understood() {

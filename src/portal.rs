@@ -90,13 +90,13 @@ pub fn serve() {
                 match zbus::block_on(was_missed(&connection)) {
                     Ok(true) => wake_portal(),
                     Ok(false) => {}
-                    Err(error) => eprintln!("screens may not be shared: {error}"),
+                    Err(error) => log!("screens may not be shared: {error}"),
                 }
                 loop {
                     thread::park();
                 }
             }
-            Err(error) => eprintln!("screens are shared by something else: {error}"),
+            Err(error) => log!("screens are shared by something else: {error}"),
         }
     });
 }
@@ -129,7 +129,7 @@ fn wake_portal() {
         .stdin(Stdio::null())
         .status();
     if let Err(error) = woken {
-        eprintln!("cannot start the portal again: {error}");
+        log!("cannot start the portal again: {error}");
     }
 }
 
@@ -219,14 +219,14 @@ fn start(
     let (shares, connection, path) = (shares.clone(), connection.clone(), session.clone());
     thread::spawn(move || {
         if let Err(error) = child.wait() {
-            eprintln!("cannot follow a shared screen: {error}");
+            log!("cannot follow a shared screen: {error}");
         }
         if shares.lock().remove(&path).is_some() {
             let nobody = None::<&str>;
             let told =
                 zbus::block_on(connection.emit_signal(nobody, &path, SESSION, "Closed", &()));
             if let Err(error) = told {
-                eprintln!("an application missed the end of its screen: {error}");
+                log!("an application missed the end of its screen: {error}");
             }
             let _ = zbus::block_on(connection.object_server().remove::<Session, _>(&path));
         }
@@ -309,7 +309,7 @@ impl Portal {
             Ok(Some(words)) => (DONE, words),
             Ok(None) => (REFUSED, Words::new()),
             Err(error) => {
-                eprintln!("cannot share a screen: {error}");
+                log!("cannot share a screen: {error}");
                 (FAILED, Words::new())
             }
         })
@@ -352,7 +352,7 @@ impl Request {
         if let Some(child) = &mut *self.asking.lock()
             && let Err(error) = child.kill()
         {
-            eprintln!("cannot take back a question: {error}");
+            log!("cannot take back a question: {error}");
         }
     }
 }

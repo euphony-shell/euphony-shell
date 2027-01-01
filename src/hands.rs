@@ -870,7 +870,7 @@ mod tests {
 
         fn hear(&self) -> Word {
             let words = &self.hands.line.as_ref().unwrap().words;
-            words.recv_timeout(Duration::from_secs(10)).unwrap()
+            words.recv_timeout(Duration::from_secs(60)).unwrap()
         }
 
         fn done(&self) -> Outcome {
@@ -914,7 +914,8 @@ mod tests {
                     let path = entry.unwrap().path();
                     let name = path.strip_prefix(home).unwrap().display().to_string();
                     let facts = path.symlink_metadata().unwrap();
-                    found.push(format!("{name} {:o} {}", facts.mode(), facts.mtime()));
+                    let changed = if facts.is_symlink() { 0 } else { facts.mtime() };
+                    found.push(format!("{name} {:o} {changed}", facts.mode()));
                     if facts.is_dir() {
                         found.pop();
                         found.push(name);

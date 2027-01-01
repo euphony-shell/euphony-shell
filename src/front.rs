@@ -1178,12 +1178,13 @@ impl Front {
             .post_scale(swell, 1.0 + (swell - 1.0) * 0.5)
             .post_translate(center.0, 0.0);
         let horizon = self.horizon;
-        let shape = notch::resting(center.0, horizon.share);
+        let shape = notch::resting(center.0);
         let shape = shape.and_then(|path| path.transform(grown));
         let [r, g, b, mut solid] = theme().panel;
         if !horizon.is_plain() {
             let (width, height) = (COLLAPSED.width * swell, COLLAPSED.height * swell);
-            let around = [center.0 - width / 2.0 - 2.0, 0.0, width + 4.0, height + 2.0];
+            let aside = width / 2.0 + COLLAPSED.ear * swell + 2.0;
+            let around = [center.0 - aside, 0.0, aside * 2.0, height + 2.0];
             sheet.glaze(around, 0.0, Cut::Drawn);
             solid = (horizon.ink() * 255.0).round() as u8;
         }

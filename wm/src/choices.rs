@@ -78,7 +78,7 @@ pub fn watch(
                     Err(Errno::AGAIN) => break,
                     Err(Errno::INTR) => {}
                     Err(error) => {
-                        eprintln!("the theme and settings are no longer watched: {error}");
+                        log!("the theme and settings are no longer watched: {error}");
                         return Ok(PostAction::Remove);
                     }
                 }
@@ -154,7 +154,9 @@ impl Euphony {
             hardware.tune_inputs(&self.choices);
         }
         self.watchers.tell("settings\n");
-        self.change_theme();
+        if self.wear_theme() || before.finish != self.choices.finish {
+            self.watchers.tell("theme\n");
+        }
     }
 
     fn change_shortcuts(&mut self) {

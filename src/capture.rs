@@ -48,7 +48,7 @@ impl Picture {
 
     pub fn show(&self, surface: &WlSurface) {
         if let Err(error) = self.buffer.attach_to(surface) {
-            eprintln!("failed to show a picture: {error}");
+            log!("failed to show a picture: {error}");
         }
         surface.damage_buffer(0, 0, self.size.0 as i32, self.size.1 as i32);
     }

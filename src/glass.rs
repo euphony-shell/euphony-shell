@@ -25,6 +25,7 @@ pub enum Cut {
 pub struct Pane {
     pub area: [i32; 4],
     pub radius: i32,
+    pub ear: (i32, i32),
     pub cut: Cut,
 }
 
@@ -56,7 +57,17 @@ pub fn pane([x, y, width, height]: [f32; 4], radius: f32) -> Pane {
     Pane {
         area: [left, top, size[0], size[1]],
         radius,
+        ear: (0, 0),
         cut: Cut::Whole,
+    }
+}
+
+impl Pane {
+    pub fn eared(self, ear: f32, top: f32) -> Self {
+        Self {
+            ear: (ear.round().max(0.0) as i32, top.round() as i32),
+            ..self
+        }
     }
 }
 
@@ -85,11 +96,20 @@ impl Panes {
             let Ok(region) = Region::new(compositor) else {
                 return;
             };
-            for Pane { area, radius, cut } in &panes {
+            for pane in &panes {
+                let Pane {
+                    area,
+                    radius,
+                    ear: (ear, joint),
+                    cut,
+                } = pane;
                 let ([x, y, width, height], across) = (*area, radius * 2);
                 region.add(x, y, width, height);
                 if *cut != Cut::Drawn {
                     region.add(x + radius, y + radius, width - across, height - across);
+                }
+                if *ear > 0 {
+                    region.add(x - ear, *joint, width + ear * 2, *ear);
                 }
                 if *cut != Cut::Whole {
                     region.subtract(x, y, width, height);

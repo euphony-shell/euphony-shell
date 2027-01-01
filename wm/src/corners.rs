@@ -62,7 +62,7 @@ fn compile(renderer: &mut GlesRenderer) -> Option<GlesTexProgram> {
     ];
     renderer
         .compile_custom_texture_shader(SHADER, &uniforms)
-        .inspect_err(|error| eprintln!("windows keep sharp corners: {error}"))
+        .inspect_err(|error| log!("windows keep sharp corners: {error}"))
         .ok()
 }
 

@@ -52,7 +52,7 @@ fn open(places: Vec<PathBuf>) -> io::Result<()> {
 
 fn show(addresses: &[String], inside: bool) {
     if let Err(error) = open(places(addresses, inside)) {
-        eprintln!("cannot show a folder: {error}");
+        log!("cannot show a folder: {error}");
     }
 }
 

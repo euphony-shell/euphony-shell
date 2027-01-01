@@ -344,7 +344,7 @@ impl Desk {
             .call_method(Some(SERVICE), adapter, Some(ADAPTER), method, &())
             .await;
         if let Err(error) = asked {
-            eprintln!("cannot look for Bluetooth devices: {error}");
+            log!("cannot look for Bluetooth devices: {error}");
         }
     }
 
@@ -375,7 +375,7 @@ impl Desk {
                 };
                 let name = (ADAPTER, "Powered");
                 if let Err(error) = bus::set(&self.connection, SERVICE, &adapter, name, on).await {
-                    eprintln!("Bluetooth did not change: {error}");
+                    log!("Bluetooth did not change: {error}");
                 }
             }
             Wish::Tap(path) => self.tap(path),
@@ -413,7 +413,7 @@ impl Desk {
             && !refused
             && !was_canceled(&error)
         {
-            eprintln!("a Bluetooth device refused: {error}");
+            log!("a Bluetooth device refused: {error}");
             self.ether.trouble = Some((path, paired));
         }
     }
@@ -450,7 +450,7 @@ impl Desk {
             if due.is_some_and(|due| due <= Instant::now()) {
                 due = None;
                 if let Err(error) = zbus::block_on(self.refresh()) {
-                    eprintln!("the Bluetooth devices are unknown: {error}");
+                    log!("the Bluetooth devices are unknown: {error}");
                     self.ether = Ether::default();
                 }
                 zbus::block_on(self.search());
@@ -475,7 +475,7 @@ pub fn serve(report: impl Fn(Ether) + Send + 'static) -> mpsc::Sender<Wish> {
     thread::spawn(move || match zbus::block_on(Desk::open(&tell)) {
         Ok(desk) => desk.follow(&heard, report),
         Err(error) => {
-            eprintln!("Bluetooth cannot be reached: {error}");
+            log!("Bluetooth cannot be reached: {error}");
             report(Ether::default());
         }
     });

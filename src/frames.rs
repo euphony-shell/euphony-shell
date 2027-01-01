@@ -55,7 +55,7 @@ impl Frames {
         paint(&mut canvas);
         let changed = canvas.into_changed();
         if let Err(error) = buffer.attach_to(surface) {
-            eprintln!("failed to attach a frame: {error}");
+            log!("failed to attach a frame: {error}");
             return false;
         }
         for &[left, top, right, bottom] in self.shown.iter().chain(&changed) {
@@ -93,7 +93,7 @@ impl Frames {
         paint(&mut canvas);
         *stale = [0; 4];
         if let Err(error) = buffer.attach_to(surface) {
-            eprintln!("failed to attach a frame: {error}");
+            log!("failed to attach a frame: {error}");
             return false;
         }
         let [left, top, right, bottom] = changed;
@@ -121,7 +121,7 @@ impl Frames {
                 Some(self.frames.len() - 1)
             }
             Err(error) => {
-                eprintln!("failed to allocate a frame: {error}");
+                log!("failed to allocate a frame: {error}");
                 None
             }
         }

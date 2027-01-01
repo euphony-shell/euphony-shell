@@ -1,5 +1,8 @@
 use std::{
     ffi::{c_char, c_int, c_long},
+    fs::File,
+    io::{self, Read},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,6 +33,12 @@ const MONTHS: [&str; 12] = [
 ];
 
 const DAY: i64 = 86_400;
+const MINUTE: i64 = 60;
+const WALL_CLOCK: c_int = 0;
+const NEVER_WAITS: c_int = 0o4000;
+const CLOSED_ON_EXEC: c_int = 0o2000000;
+const AT_A_TIME: c_int = 1;
+const TOLD_WHEN_SET: c_int = 2;
 
 static TWELVE_HOUR: AtomicBool = AtomicBool::new(false);
 
@@ -48,8 +57,61 @@ struct Tm {
     zone: *const c_char,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Alarm {
+    every: [i64; 2],
+    at: [i64; 2],
+}
+
 unsafe extern "C" {
+    fn tzset();
     fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+    fn timerfd_create(clock: c_int, flags: c_int) -> c_int;
+    fn timerfd_settime(timer: c_int, flags: c_int, new: *const Alarm, old: *mut Alarm) -> c_int;
+}
+
+pub struct EachMinute(File);
+
+impl EachMinute {
+    pub fn begin() -> io::Result<Self> {
+        let timer = unsafe { timerfd_create(WALL_CLOCK, NEVER_WAITS | CLOSED_ON_EXEC) };
+        if timer < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let minutes = Self(unsafe { File::from_raw_fd(timer) });
+        minutes.wait_for_the_next()?;
+        Ok(minutes)
+    }
+
+    pub fn passed(&self) -> io::Result<()> {
+        let _ = (&self.0).read(&mut [0; 8]);
+        self.wait_for_the_next()
+    }
+
+    fn wait_for_the_next(&self) -> io::Result<()> {
+        let now = now().unwrap_or_default();
+        self.wait_until(now - now % MINUTE + MINUTE)
+    }
+
+    fn wait_until(&self, seconds: i64) -> io::Result<()> {
+        let alarm = Alarm {
+            at: [seconds, 0],
+            ..Alarm::default()
+        };
+        let flags = AT_A_TIME | TOLD_WHEN_SET;
+        let timer = self.0.as_raw_fd();
+        match unsafe { timerfd_settime(timer, flags, &alarm, std::ptr::null_mut()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+impl AsFd for EachMinute {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
 }
 
 pub fn count_to_twelve(twelve: bool) {
@@ -106,6 +168,7 @@ pub struct LocalTime {
 
 impl LocalTime {
     pub fn now() -> Option<Self> {
+        unsafe { tzset() };
         Self::at(now()?)
     }
 
@@ -184,14 +247,6 @@ pub fn when(seconds: i64) -> Option<String> {
     Some(format!("{day}, {}", then.time_label()))
 }
 
-pub fn until_next_minute() -> Duration {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let into_minute = Duration::new(elapsed.as_secs() % 60, elapsed.subsec_nanos());
-    Duration::from_secs(60) - into_minute
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,8 +313,14 @@ mod tests {
     }
 
     #[test]
-    fn next_minute_is_within_a_minute() {
-        let wait = until_next_minute();
-        assert!(wait > Duration::ZERO && wait <= Duration::from_secs(60));
+    fn a_minute_that_passed_during_sleep_is_told_at_once() {
+        let minutes = EachMinute::begin().unwrap();
+        let told = || (&minutes.0).read(&mut [0; 8]).is_ok();
+        assert!(!told());
+        minutes.wait_until(now().unwrap() - 5).unwrap();
+        assert!(told());
+        minutes.wait_until(now().unwrap() - 5).unwrap();
+        minutes.passed().unwrap();
+        assert!(!told());
     }
 }

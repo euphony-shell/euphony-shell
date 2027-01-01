@@ -2,12 +2,18 @@
 members = ["core", "share", "wm"]
 default-members = [".", "core", "share", "wm"]
 
+[workspace.lints.clippy]
+print_stderr = "deny"
+
 [package]
 name = "euphony-ui"
 default-run = "euphony-ui"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
 
 [features]
 desk = []

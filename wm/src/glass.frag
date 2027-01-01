@@ -15,32 +15,69 @@ uniform vec3 base;
 uniform sampler2D mask;
 uniform vec4 seat;
 uniform float full;
+uniform float frost;
+uniform vec2 ears[4];
 out vec4 color;
 
-float box(vec2 place, int index) {
-    vec2 middle = boxes[index].zw * 0.5;
-    vec2 beyond = abs(place - boxes[index].xy - middle) - middle + bends[index];
-    return min(max(beyond.x, beyond.y), 0.0) + length(max(beyond, 0.0)) - bends[index];
+float away_from(vec2 place, vec4 shape, float turn) {
+    vec2 middle = shape.zw * 0.5;
+    vec2 beyond = abs(place - shape.xy - middle) - middle + turn;
+    return min(max(beyond.x, beyond.y), 0.0) + length(max(beyond, 0.0)) - turn;
+}
+
+float flowing(vec2 place, int index, float away) {
+    float turn = ears[index].x;
+    if (turn <= 0.0)
+        return away;
+    vec4 shape = boxes[index];
+    float under = place.y - ears[index].y;
+    float aside = abs(place.x - shape.x - shape.z * 0.5) - shape.z * 0.5 - turn;
+    float both = max(turn, min(away, under)) - length(max(turn - vec2(away, under), 0.0));
+    return min(away, max(both, aside));
 }
 
 float edge(vec2 place) {
-    float nearest = box(place, 0);
+    float nearest = flowing(place, 0, away_from(place, boxes[0], bends[0]));
     for (int index = 1; index < count; index++)
-        nearest = min(nearest, box(place, index));
+        nearest = min(nearest, flowing(place, index, away_from(place, boxes[index], bends[index])));
     return nearest;
 }
 
-float thickness(vec2 place) {
-    float nearest = box(place, 0);
-    vec2 size = boxes[0].zw;
-    for (int index = 1; index < count; index++) {
-        float other = box(place, index);
-        if (other < nearest) {
-            nearest = other;
-            size = boxes[index].zw;
-        }
+vec2 part(vec2 place, int index) {
+    vec4 shape = boxes[index];
+    float small = min(shape.z, shape.w) * 0.5;
+    if (shape.y <= 0.0)
+        shape += vec4(0.0, -shape.w, 0.0, shape.w);
+    return vec2(flowing(place, index, away_from(place, shape, bends[index])), small);
+}
+
+float stillness(vec2 place) {
+    float still = 1.0;
+    for (int index = 0; index < count; index++) {
+        float turn = ears[index].x;
+        if (turn <= 0.0)
+            continue;
+        vec4 shape = boxes[index];
+        vec2 corner = vec2(abs(place.x - shape.x - shape.z * 0.5) - shape.z * 0.5,
+                           place.y - ears[index].y);
+        still *= smoothstep(turn, turn * 3.0, length(corner));
     }
-    return min(size.x, size.y) * 0.5;
+    return still;
+}
+
+vec2 join(vec2 one, vec2 other) {
+    if (max(one.x, other.x) >= 0.0)
+        return one.x < other.x ? one : other;
+    vec2 deep = vec2(one.x * one.x, other.x * other.x);
+    float both = deep.x + deep.y;
+    return vec2(-sqrt(both), (one.y * deep.x + other.y * deep.y) / both);
+}
+
+vec2 body(vec2 place) {
+    vec2 joined = part(place, 0);
+    for (int index = 1; index < count; index++)
+        joined = join(joined, part(place, index));
+    return joined;
 }
 
 float ink(vec2 place) {
@@ -77,32 +114,40 @@ void main() {
     float bend = (1.0 - sqrt(max(1.0 - near * near, 0.0))) * liquid;
     vec2 away = lean * bend * 56.0 * unit;
 #else
-    float depth = edge(place);
-    float shown = clamp(0.5 - depth, 0.0, 1.0);
+    float shown = clamp(0.5 - edge(place), 0.0, 1.0);
 #ifdef FADED
     shown *= ink(place);
 #endif
     if (shown <= 0.0)
         discard;
 
-    vec2 lean = vec2(edge(place + vec2(1.0, 0.0)) - edge(place - vec2(1.0, 0.0)),
-                     edge(place + vec2(0.0, 1.0)) - edge(place - vec2(0.0, 1.0)));
-    lean /= max(length(lean), 0.0001);
-    float small = thickness(place);
-    float rim = min(46.0 * unit, small * 0.95);
-    float near = clamp(1.0 + depth / rim, 0.0, 1.0);
-    float bend = (1.0 - sqrt(max(1.0 - near * near, 0.0))) * liquid;
-    vec2 away = lean * bend * min(120.0 * unit, small * 1.7);
-    float line = smoothstep(-1.6 * unit, -0.4 * unit, depth);
+    vec2 lean = vec2(0.0);
+    vec2 away = vec2(0.0);
+    float near = 0.0;
+    float line = 0.0;
+    if (liquid > 0.0) {
+        lean = vec2(body(place + vec2(1.0, 0.0)).x - body(place - vec2(1.0, 0.0)).x,
+                    body(place + vec2(0.0, 1.0)).x - body(place - vec2(0.0, 1.0)).x);
+        lean /= max(length(lean), 0.0001);
+        vec2 within = body(place);
+        float depth = within.x;
+        float small = within.y;
+        float rim = min(46.0 * unit, small * 0.95);
+        near = clamp(1.0 + depth / rim, 0.0, 1.0) * stillness(place);
+        float bend = (1.0 - sqrt(max(1.0 - near * near, 0.0))) * liquid;
+        away = lean * bend * min(120.0 * unit, small * 1.7);
+        line = smoothstep(-1.6 * unit, -0.4 * unit, depth);
+    }
 #endif
 
     vec3 seen = vec3(0.0);
-    if (liquid < 1.0)
-        seen += behind(soft, place) * (1.0 - liquid);
-    if (liquid > 0.0)
-        seen += liquid * vec3(behind(clear, place - away * 1.05).r,
-                              behind(clear, place - away).g,
-                              behind(clear, place - away * 0.95).b);
+    float crisp = liquid * (1.0 - frost * (1.0 - near * near * near * near));
+    if (crisp < 1.0)
+        seen += behind(soft, place - away) * (1.0 - crisp);
+    if (crisp > 0.0)
+        seen += crisp * vec3(behind(clear, place - away * 1.05).r,
+                             behind(clear, place - away).g,
+                             behind(clear, place - away * 0.95).b);
 
     float light = dot(seen, vec3(0.299, 0.587, 0.114));
     seen = clamp(mix(vec3(light), seen, mix(1.45, 1.22, liquid)), 0.0, 1.0);

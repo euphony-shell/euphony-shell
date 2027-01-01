@@ -110,10 +110,6 @@ impl Params {
 }
 
 impl Parser {
-    pub fn is_calm(&self) -> bool {
-        self.state == State::Ground && self.wanted == 0
-    }
-
     pub fn feed(&mut self, bytes: &[u8], act: &mut impl Act) {
         let mut rest = bytes;
         while let Some((&byte, after)) = rest.split_first() {

@@ -44,7 +44,7 @@ impl WlrLayerShellHandler for Euphony {
         };
         let panel = LayerSurface::new(surface, namespace);
         if let Err(error) = layer_map_for_output(&output).map_layer(&panel) {
-            eprintln!("cannot show a panel: {error}");
+            log!("cannot show a panel: {error}");
         }
     }
 

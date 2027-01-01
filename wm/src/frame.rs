@@ -505,7 +505,7 @@ impl Scene<'_> {
                 );
                 match arrow {
                     Ok(arrow) => elements.push(arrow.into()),
-                    Err(error) => eprintln!("cannot draw the pointer: {error}"),
+                    Err(error) => log!("cannot draw the pointer: {error}"),
                 }
             }
         }
@@ -610,7 +610,10 @@ where
             return;
         }
         let scale = self.scale;
-        let shapes: Vec<_> = glass::wanted(surface)
+        let wishes = glass::wanted(surface);
+        let tallest = wishes.iter().map(|wish| wish.area.size.h).max();
+        let frost = glass::frost(tallest.unwrap_or_default());
+        let shapes: Vec<_> = wishes
             .into_iter()
             .take(GLASS_SHAPES)
             .map(|mut wish| {
@@ -619,7 +622,7 @@ where
             })
             .collect();
         glass::with_marks(surface, |marks| {
-            self.push_pane(&marks[0], shapes, None, 1.0);
+            self.push_pane(&marks[0], shapes, None, (1.0, frost));
         });
     }
 
@@ -668,7 +671,7 @@ where
             return Vec::new();
         };
         let screen = self.area.size.to_physical_precise_round(self.scale);
-        let look = (screen, self.scale.x, alpha);
+        let look = (screen, self.scale.x, alpha, 0.0);
         glass::with_marks(surface, |marks| {
             let panes = marks.iter().zip(&wishes).filter_map(|(mark, wish)| {
                 let mask = (wish.cut != Cut::Whole).then(|| Mask {
@@ -677,9 +680,9 @@ where
                     commit,
                     cut: wish.cut,
                 });
-                let (mut shape, bend) = bent(wish, self.scale);
-                shape.loc += seat.loc.to_f64();
-                Pane::new(mark, tools, vec![(shape, bend)], None, mask, look)
+                let mut shape = bent(wish, self.scale);
+                shape.area.loc += seat.loc.to_f64();
+                Pane::new(mark, tools, vec![shape], None, mask, look)
             });
             panes.collect()
         })
@@ -690,10 +693,10 @@ where
         mark: &Mark,
         shapes: Vec<glass::Bent<Physical>>,
         part: Option<Rectangle<i32, Physical>>,
-        alpha: f32,
+        (alpha, frost): (f32, f32),
     ) {
         let screen = self.area.size.to_physical_precise_round(self.scale);
-        let look = (screen, self.scale.x, alpha);
+        let look = (screen, self.scale.x, alpha, frost);
         let pane = self
             .tools
             .and_then(|tools| Pane::new(mark, tools, shapes, part, None, look));
@@ -719,7 +722,16 @@ where
             let far = self.physical(bar.loc + bar.size.to_point());
             Rectangle::new(corner, (far - corner).to_size())
         });
-        self.push_pane(&title.glass, vec![(round.clip, round.radius)], part, alpha);
+        self.push_pane(
+            &title.glass,
+            vec![glass::Bent {
+                area: round.clip,
+                bend: round.radius,
+                ear: (0.0, 0.0),
+            }],
+            part,
+            (alpha, 0.0),
+        );
     }
 
     fn physical(&self, at: Point<f64, Logical>) -> Point<i32, Physical> {
@@ -914,7 +926,7 @@ where
                 Some(round) => Element::FramedStrip(Rounded::new(strip, round)),
                 None => strip.into(),
             }),
-            Err(error) => eprintln!("cannot draw a title: {error}"),
+            Err(error) => log!("cannot draw a title: {error}"),
         }
     }
 
@@ -961,8 +973,12 @@ where
 }
 
 fn bent(wish: &Wish<Logical>, scale: Scale<f64>) -> glass::Bent<Physical> {
-    let bend = f64::from(wish.bend) * scale.x;
-    (wish.area.to_f64().to_physical(scale), bend)
+    let grown = |edge: i32| f64::from(edge) * scale.x;
+    glass::Bent {
+        area: wish.area.to_f64().to_physical(scale),
+        bend: grown(wish.bend),
+        ear: (grown(wish.ear.0), grown(wish.ear.1)),
+    }
 }
 
 fn tree_of(surface: &WlSurface) -> Vec<WlSurface> {

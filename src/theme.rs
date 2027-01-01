@@ -222,7 +222,7 @@ impl Choices {
         let lines = lists::read_from(file)?;
         let (choices, problems) = Self::parse(&lines);
         for problem in problems {
-            eprintln!("{} ignores {problem:?}", file.display());
+            log!("{} ignores {problem:?}", file.display());
         }
         Some(choices)
     }

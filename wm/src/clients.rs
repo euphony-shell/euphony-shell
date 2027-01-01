@@ -28,7 +28,7 @@ fn wish(window: &Window) -> &Wish {
 
 fn report<E: std::fmt::Display>(result: Result<(), E>) {
     if let Err(error) = result {
-        eprintln!("cannot reach an X11 window: {error}");
+        log!("cannot reach an X11 window: {error}");
     }
 }
 

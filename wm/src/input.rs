@@ -345,7 +345,7 @@ impl Euphony {
                     match inlay::typing(&window) {
                         Some((surface, _)) => {
                             if let Err(error) = surface.close() {
-                                eprintln!("cannot close an X11 window: {error}");
+                                log!("cannot close an X11 window: {error}");
                             }
                         }
                         None => self.ask_to_close(&window),

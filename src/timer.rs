@@ -119,7 +119,7 @@ pub fn remember(countdown: Option<&Countdown>) {
         },
     };
     if let Err(error) = kept {
-        eprintln!("cannot remember the timer: {error}");
+        log!("cannot remember the timer: {error}");
     }
 }
 
@@ -132,7 +132,7 @@ pub fn ring() {
             .stderr(Stdio::null())
             .status();
         if let Err(error) = played {
-            eprintln!("the timer cannot be heard: {error}");
+            log!("the timer cannot be heard: {error}");
         }
     });
 }

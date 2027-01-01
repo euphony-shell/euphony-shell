@@ -408,7 +408,7 @@ impl View {
         match Session::open(&self.start.words, folder, self.pty_size(), &self.wake) {
             Ok(session) => self.session = Some(session),
             Err(error) => {
-                eprintln!("cannot start the shell: {error}");
+                log!("cannot start the shell: {error}");
                 self.failed.store(true, Ordering::Relaxed);
                 self.closed = true;
             }
@@ -805,7 +805,7 @@ impl View {
             Wish::Tell { title, body } => notes::send(NAME, ID, title, body),
             Wish::Window(words) => match std::env::current_exe() {
                 Ok(own) => launch(own, &words),
-                Err(error) => eprintln!("cannot find myself: {error}"),
+                Err(error) => log!("cannot find myself: {error}"),
             },
         }
     }

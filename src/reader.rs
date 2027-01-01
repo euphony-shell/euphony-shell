@@ -1006,7 +1006,7 @@ impl App for Reader {
         }
         let text = self.draft.text().to_owned();
         if let Err(error) = pages::rescue(&self.file, text, self.old) {
-            eprintln!("the unsaved words are lost: {error}");
+            log!("the unsaved words are lost: {error}");
         }
     }
 
@@ -1596,6 +1596,7 @@ mod tests {
         for _ in 0..20 {
             sheets.desk.app.write("x");
         }
-        println!("one letter takes {:?}", begun.elapsed() / 20);
+        let letter = begun.elapsed() / 20;
+        assert!(letter < Duration::from_millis(100), "{letter:?}");
     }
 }

@@ -9,6 +9,7 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
+        keyboard::LedState,
         pointer::{CursorImageStatus, Focus},
     },
     output::Output,
@@ -163,7 +164,7 @@ fn wait_until_drawn(state: &Euphony, surface: &WlSurface) {
     });
     match planned {
         Ok(_) => add_blocker(surface, unfinished),
-        Err(error) => eprintln!("cannot wait for a picture: {error}"),
+        Err(error) => log!("cannot wait for a picture: {error}"),
     }
 }
 
@@ -185,7 +186,7 @@ fn greet_popup(state: &Euphony, surface: &WlSurface) {
         && !popup.is_initial_configure_sent()
         && let Err(error) = popup.send_configure()
     {
-        eprintln!("cannot open a popup: {error}");
+        log!("cannot open a popup: {error}");
     }
 }
 
@@ -267,7 +268,7 @@ impl XdgShellHandler for Euphony {
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         self.fit_popup(&surface, positioner);
         if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface)) {
-            eprintln!("cannot follow a popup: {error}");
+            log!("cannot follow a popup: {error}");
         }
     }
 
@@ -438,6 +439,12 @@ impl SeatHandler for Euphony {
         set_data_device_focus(&self.display, seat, client.clone());
         set_primary_focus(&self.display, seat, client);
     }
+
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, lights: LedState) {
+        if let Some(hardware) = &mut self.hardware {
+            hardware.light_keys(lights);
+        }
+    }
 }
 
 impl DmabufHandler for Euphony {
@@ -458,7 +465,7 @@ impl DmabufHandler for Euphony {
         if !usable {
             notifier.failed();
         } else if let Err(error) = notifier.successful::<Self>() {
-            eprintln!("cannot accept a GPU buffer: {error}");
+            log!("cannot accept a GPU buffer: {error}");
         }
     }
 }
@@ -523,7 +530,7 @@ impl SelectionHandler for Euphony {
         if let Some(wm) = self.x11.wm()
             && let Err(error) = wm.new_selection(target, source.map(|source| source.mime_types()))
         {
-            eprintln!("X11 windows cannot see the clipboard: {error}");
+            log!("X11 windows cannot see the clipboard: {error}");
         }
     }
 
@@ -542,7 +549,7 @@ impl SelectionHandler for Euphony {
         if let Some(wm) = self.x11.wm()
             && let Err(error) = wm.send_selection(target, kind, output)
         {
-            eprintln!("cannot paste from an X11 window: {error}");
+            log!("cannot paste from an X11 window: {error}");
         }
     }
 }

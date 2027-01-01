@@ -177,7 +177,7 @@ fn record(
                 if looked.elapsed() > FILM_PULSE {
                     looked = Instant::now();
                     if free_space(folder).is_some_and(|room| room < FILM_ROOM) {
-                        eprintln!("the disk is nearly full, the recording ends here");
+                        log!("the disk is nearly full, the recording ends here");
                         remote.ask("cut")?;
                     }
                 }
@@ -248,7 +248,7 @@ fn film(wish: &str, sound: bool) -> Result<PathBuf, Box<dyn Error>> {
         return Err(ended.err().unwrap_or("nothing was recorded".into()));
     }
     if let Err(error) = ended {
-        eprintln!("the recording ended early: {error}");
+        log!("the recording ended early: {error}");
     }
     settle(&draft, &folder, &stamp)
 }
@@ -264,7 +264,7 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn Error>> {
     let news = match film(&wish.join(" "), sound) {
         Ok(path) => format!("filmed {}", path.display()),
         Err(error) => {
-            eprintln!("failed to record: {error}");
+            log!("failed to record: {error}");
             format!("unfilmed {error}")
         }
     };

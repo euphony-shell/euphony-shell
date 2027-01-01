@@ -1,3 +1,6 @@
+#[macro_use]
+extern crate euphony_ui;
+
 use std::{
     cell::RefCell, collections::HashMap, env, error::Error, fs, future::poll_fn, os::fd::OwnedFd,
     pin::Pin, rc::Rc, sync::mpsc, thread, time::Instant,
@@ -146,7 +149,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let last = inbox.try_iter().last().unwrap_or(first);
             let kept = fs::write(&fresh, last).and_then(|()| fs::rename(&fresh, &file));
             if let Err(error) = kept {
-                eprintln!("a picture was not kept: {error}");
+                log!("a picture was not kept: {error}");
             }
         }
     });
@@ -159,7 +162,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .state_changed({
             let (seen, main) = (seen.clone(), main.clone());
             move |_, _, old, new| {
-                eprintln!("viewer: {old:?} to {new:?}");
+                log!("viewer: {old:?} to {new:?}");
                 let ended = matches!(new, StreamState::Error(_) | StreamState::Unconnected);
                 if ended || (seen.borrow().count > 0 && new == StreamState::Paused) {
                     main.quit();

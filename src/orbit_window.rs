@@ -199,7 +199,7 @@ impl Window {
         }
         for request in self.orbit.missing_icons() {
             if self.icons.send(request).is_err() {
-                eprintln!("icons can no longer be loaded");
+                log!("icons can no longer be loaded");
             }
         }
         let Some(frames) = &mut self.frames else {
@@ -282,7 +282,7 @@ impl Window {
         if self.orbit.favorites() != before
             && let Err(error) = favorites::save(self.orbit.favorites())
         {
-            eprintln!("failed to save favorites: {error}");
+            log!("failed to save favorites: {error}");
         }
     }
 
@@ -307,14 +307,14 @@ impl Window {
         match action {
             Some(Action::Launch(app)) => {
                 if let Err(error) = app.launch() {
-                    eprintln!("failed to launch {}: {error}", app.name);
+                    log!("failed to launch {}: {error}", app.name);
                 }
             }
             Some(Action::Focus(window)) => {
                 let asked =
                     Remote::connect().and_then(|remote| remote.tell(&[&format!("focus {window}")]));
                 if let Err(error) = asked {
-                    eprintln!("failed to switch to window {window}: {error}");
+                    log!("failed to switch to window {window}: {error}");
                 }
             }
             None => return,
@@ -380,7 +380,7 @@ impl CaptureHandler for Window {
     fn captured(&mut self, id: String, picture: Option<Picture>) {
         let image = picture.and_then(Picture::shrink);
         if image.is_none() {
-            eprintln!("failed to capture window {id}");
+            log!("failed to capture window {id}");
         }
         self.orbit.add_preview(&id, image);
         self.redraw();
@@ -405,7 +405,7 @@ impl LayerShellHandler for Window {
             match Frames::new(&self.shm, width, height) {
                 Ok(frames) => self.frames = Some(frames),
                 Err(error) => {
-                    eprintln!("failed to allocate frames: {error}");
+                    log!("failed to allocate frames: {error}");
                     self.exit = true;
                     return;
                 }

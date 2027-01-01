@@ -220,7 +220,7 @@ pub fn serve(report: impl Fn(Option<Track>) + Send + 'static) -> mpsc::Sender<Wi
         let desk = match zbus::block_on(Desk::open(&tell)) {
             Ok(desk) => desk,
             Err(error) => {
-                eprintln!("music cannot be followed: {error}");
+                log!("music cannot be followed: {error}");
                 return;
             }
         };
@@ -261,7 +261,7 @@ async fn listen(connection: Connection, rules: Vec<MatchRule<'static>>, tell: mp
     let mut messages = match hear(&connection, &rules).await {
         Ok(messages) => messages,
         Err(error) => {
-            eprintln!("music cannot be followed: {error}");
+            log!("music cannot be followed: {error}");
             return;
         }
     };
@@ -472,7 +472,7 @@ impl Desk {
         if let Some(file) = lists::runtime(PLAYER_FILE)
             && let Err(error) = lists::write_to(&file, std::slice::from_ref(&player.name))
         {
-            eprintln!("the picked player cannot be remembered: {error}");
+            log!("the picked player cannot be remembered: {error}");
         }
     }
 
@@ -488,7 +488,7 @@ impl Desk {
             &(),
         ));
         if let Err(error) = asked {
-            eprintln!("the music player did not answer: {error}");
+            log!("the music player did not answer: {error}");
         }
     }
 
@@ -516,7 +516,7 @@ impl Desk {
         };
         match asked {
             Ok(_) => self.sought = Some((place, Instant::now())),
-            Err(error) => eprintln!("the music player did not answer: {error}"),
+            Err(error) => log!("the music player did not answer: {error}"),
         }
     }
 

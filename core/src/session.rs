@@ -125,7 +125,7 @@ impl Session {
 
     pub fn fit(&self, size: Size) {
         if let Err(error) = fit(&self.file, size) {
-            eprintln!("cannot tell the program its size: {error}");
+            log!("cannot tell the program its size: {error}");
         }
     }
 
@@ -152,6 +152,6 @@ pub fn launch(program: impl Into<OsString>, words: &[OsString]) {
         Ok(mut child) => {
             thread::spawn(move || child.wait());
         }
-        Err(error) => eprintln!("cannot start {}: {error}", program.display()),
+        Err(error) => log!("cannot start {}: {error}", program.display()),
     }
 }

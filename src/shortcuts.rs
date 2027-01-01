@@ -521,7 +521,7 @@ pub fn load() -> (Shortcuts, usize) {
     let lines = lists::read(SHORTCUTS_FILE).unwrap_or_default();
     let (shortcuts, problems) = Shortcuts::parse(&lines);
     for problem in &problems {
-        eprintln!("the shortcuts ignore {problem:?}");
+        log!("the shortcuts ignore {problem:?}");
     }
     (shortcuts, problems.len())
 }

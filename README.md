@@ -67,7 +67,19 @@ cargo build --release
 
 ## Trying the window manager
 
-It runs from a text terminal, as a normal user. Photos, wallpapers and most thumbnails need `bubblewrap` and `ffmpeg`: `sudo apt install bubblewrap ffmpeg`. The terminal application is Core, which is part of this repository. [foot](https://codeberg.org/dnkl/foot) takes over if Core cannot start.
+It runs from a text terminal, as a normal user. Euphony leaves some work to programs that most desktops already have. Without one of them, only its own part is missing:
+
+| Package | Needed for |
+|---|---|
+| `bubblewrap`, `ffmpeg` | Photos, wallpapers and most thumbnails. `ffmpeg` also records the screen |
+| `swaylock` | The lock screen that takes over if the own one keeps crashing |
+| `foot` | The terminal that takes over if Core cannot start |
+| `xwayland` | X11 applications |
+| `wireplumber`, `pipewire-bin` | Volume, and the sound of the timer |
+| `network-manager`, `bluez` | Wi-Fi and Bluetooth |
+| `playerctl` | The media keys |
+| `polkitd` | Administrator passwords |
+| `dconf-cli` | Telling GTK applications which window buttons to draw |
 
 `wm/run.sh` is a development script for systems that use `cosmic-greeter`. It stops the login screen, starts the window manager from `tty3`, and brings the login screen back when you leave. Give it a number to stop after that many minutes.
 

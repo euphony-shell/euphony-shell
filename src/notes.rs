@@ -82,12 +82,12 @@ pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Rep
         let connection = match connected {
             Ok(connection) => connection,
             Err(error) => {
-                eprintln!("notifications are shown by something else: {error}");
+                log!("notifications are shown by something else: {error}");
                 return;
             }
         };
         if let Err(error) = zbus::block_on(guide::join(&connection)) {
-            eprintln!("folders are shown by something else: {error}");
+            log!("folders are shown by something else: {error}");
         }
         for reply in inbox {
             let nobody = None::<&str>;
@@ -108,7 +108,7 @@ pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Rep
                 )),
             };
             if let Err(error) = sent {
-                eprintln!("an application missed the end of its notification: {error}");
+                log!("an application missed the end of its notification: {error}");
             }
         }
     });
@@ -125,7 +125,7 @@ pub fn send(app: &'static str, icon: &'static str, title: String, body: String) 
                 .await
         });
         if let Err(error) = told {
-            eprintln!("cannot send a notification: {error}");
+            log!("cannot send a notification: {error}");
         }
     });
 }

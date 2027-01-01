@@ -1,3 +1,6 @@
+#[macro_use]
+extern crate euphony_ui;
+
 pub mod anchor;
 pub mod carry;
 pub mod charger;
@@ -14,7 +17,7 @@ pub mod drag;
 pub mod film;
 pub mod focus;
 pub mod frame;
-pub mod glass;
+mod glass;
 pub mod gpus;
 pub mod guard;
 pub mod handlers;
