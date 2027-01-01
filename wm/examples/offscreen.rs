@@ -4,6 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{File, Permissions},
     io::{BufRead, BufReader, Read, Write},
+    net::Shutdown,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         io::OwnedFd,
@@ -24,11 +25,15 @@ use greetd::Greetd;
 
 use euphony_shell::{
     clients::surface_of,
-    config::{HEALTH_MARK, LOCK_STATE, SPARE_TERMINAL, TERMINAL},
+    config::{
+        DRIVER_RECORD, HEALTH_MARK, LOCK_STATE, LOCKER_RETRY, SPARE_TERMINAL, TERMINAL,
+        TYPING_PAUSE,
+    },
     focus::KeyFocus,
     frame::{Element, backdrop},
     gpus::{self, Unseen},
     guard::Ward,
+    inlay,
     input::{LEFT_BUTTON, RIGHT_BUTTON},
     login::{Login, Purpose},
     state::Euphony,
@@ -63,32 +68,40 @@ use smithay::{
             UnusedEvent,
         },
         renderer::{
-            Bind, ExportMem, Offscreen, Renderer,
+            Bind, ExportMem, ImportDma as _, Offscreen, Renderer,
             damage::OutputDamageTracker,
             element::{
                 Element as _, Id, Kind,
                 memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             },
             gles::{GlesRenderbuffer, GlesRenderer},
+            sync::SyncPoint,
             utils::{CommitCounter, with_renderer_surface_state},
         },
     },
     desktop::Window,
     output::{Mode, Output, PhysicalProperties, Subpixel},
-    reexports::calloop::EventLoop,
+    reexports::calloop::{EventLoop, Interest},
     reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as Decoration,
     reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State,
-    reexports::wayland_server::Resource,
+    reexports::wayland_server::{Resource, backend::GlobalId},
     utils::{DeviceFd, Logical, Point, Rectangle, Size, Transform},
-    wayland::idle_inhibit::IdleInhibitHandler,
+    wayland::{
+        dmabuf::{DmabufFeedbackBuilder, get_dmabuf},
+        idle_inhibit::IdleInhibitHandler,
+    },
 };
 use zbus::object_server::SignalEmitter;
 
 const SIZE: (i32, i32) = (1920, 1080);
 const REFRESH: i32 = 60_000;
-const PARTS: [&str; 29] = [
+const PARTS: [&str; 35] = [
+    "glass",
+    "panes",
     "bar",
+    "horizon",
     "games",
+    "busy",
     "tools",
     "index",
     "changes",
@@ -103,6 +116,7 @@ const PARTS: [&str; 29] = [
     "film",
     "symmetry",
     "picks",
+    "carry",
     "power",
     "settings",
     "hidden",
@@ -116,6 +130,7 @@ const PARTS: [&str; 29] = [
     "share",
     "both",
     "radios",
+    "steady",
 ];
 const PARTS_AT_ONCE: usize = 6;
 const PROFILES: &str = r#"case "$*" in *Profiles*)
@@ -131,6 +146,11 @@ const UNSEEN_LIMIT: u64 = 80;
 const BIG_FILE: u64 = 384 << 20;
 const PATIENCE: Duration = Duration::from_secs(5);
 const WATCH: Duration = Duration::from_secs(10);
+const HEAVY_ROUNDS: u32 = 3000;
+const STEADY_WRITER: &str = "foot sh -c 'while sleep 0.01; do date +%N; done'";
+const STEADY_WARMTH: u64 = 5_000;
+const STEADY_FRAMES: u64 = 40_000;
+const STEADY_LIMIT: u64 = 6;
 const HALFWAY: Duration = Duration::from_millis(75);
 const STEP: Duration = Duration::from_millis(16);
 
@@ -185,12 +205,25 @@ struct Studio {
     target: GlesRenderbuffer,
     tracker: OutputDamageTracker,
     output: Output,
+    global: GlobalId,
+    gpu: DrmNode,
     photos: u32,
     pictures: bool,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    gpus::stop_driver_record();
     let mut arguments = std::env::args().skip(1);
+    if std::env::var_os("OFFSCREEN_GLOBALS").is_some() {
+        return list_globals();
+    }
+    if let Some(address) = std::env::var_os("OFFSCREEN_SAY") {
+        let mut stream = UnixStream::connect(address)?;
+        stream.write_all(format!("{}\n", arguments.collect::<Vec<_>>().join(" ")).as_bytes())?;
+        stream.shutdown(Shutdown::Write)?;
+        std::io::copy(&mut stream, &mut std::io::sink())?;
+        return Ok(());
+    }
     let gpu = arguments
         .next()
         .ok_or("usage: offscreen GPU [PICTURE [COMMAND]]")?;
@@ -239,6 +272,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             check_titles(&mut studio, &picture)?;
             check_own_buttons(&mut studio)?;
             check_doors(&mut studio, &picture)?;
+            check_typing_pause(&mut studio)?;
+            check_strangers(&mut studio)?;
         }
         "hidden" => {
             check_hidden(&mut studio)?;
@@ -246,11 +281,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         "launcher" => return check_launcher(&mut studio, &picture),
         "bar" => return check_bar(&mut studio, &picture),
+        "horizon" => return check_horizon(&mut studio, &picture),
         "games" => {
             check_games(&mut studio)?;
             check_visits(&mut studio)?;
+            check_inlays(&mut studio)?;
             return check_frameless(&mut studio);
         }
+        "busy" => return check_busy(&mut studio),
+        "steady" => return check_steady(&mut studio),
+        "glass" => return check_glass(&mut studio, &picture),
+        "panes" => return check_lock_panes(&mut studio, &picture),
         "tools" => return check_tools(&mut studio, &picture),
         "settings" => return check_settings(&mut studio),
         "power" => return check_modes(&mut studio),
@@ -269,6 +310,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "core" => return check_core(&mut studio, &picture),
         "changes" => return check_changes(&mut studio, &picture),
         "picks" => return check_picks(&mut studio, &picture),
+        "carry" => return check_carry(&mut studio, &picture),
         "film" => return check_film(&mut studio, &picture),
         "lock" => {
             check_lock(&mut studio, &picture)?;
@@ -363,6 +405,135 @@ fn main() -> Result<(), Box<dyn Error>> {
     })?;
     println!("ok: Ctrl+Alt+Backspace leaves");
     Ok(())
+}
+
+const LOCKING: &str = "ext_session_lock_manager_v1";
+const HIDDEN: [&str; 6] = [
+    LOCKING,
+    "zwlr_layer_shell_v1",
+    "ext_foreign_toplevel_list_v1",
+    "ext_image_copy_capture_manager_v1",
+    "ext_output_image_capture_source_manager_v1",
+    "ext_foreign_toplevel_image_capture_source_manager_v1",
+];
+
+fn list_globals() -> Result<(), Box<dyn Error>> {
+    let folder = std::env::var("XDG_RUNTIME_DIR")?;
+    let display = std::env::var("WAYLAND_DISPLAY")?;
+    for name in globals(&Path::new(&folder).join(display))? {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+fn globals(address: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut stream = UnixStream::connect(address)?;
+    let ask = |opcode: u32, id: u32| [1, 12 << 16 | opcode, id];
+    let words = [ask(1, 2), ask(0, 3)].concat();
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    stream.write_all(&bytes)?;
+    let mut reader = BufReader::new(stream);
+    let number =
+        |bytes: &[u8]| -> Result<u32, Box<dyn Error>> { Ok(u32::from_ne_bytes(bytes.try_into()?)) };
+    let mut names = Vec::new();
+    loop {
+        let mut head = [0; 8];
+        reader.read_exact(&mut head)?;
+        let (object, word) = (number(&head[..4])?, number(&head[4..])?);
+        let mut body = vec![0; (word >> 16) as usize - head.len()];
+        reader.read_exact(&mut body)?;
+        match (object, word & 0xffff) {
+            (3, 0) => return Ok(names),
+            (2, 0) => {
+                let length = number(&body[4..8])? as usize;
+                let name = body
+                    .get(8..8 + length.saturating_sub(1))
+                    .ok_or("a broken name")?;
+                names.push(String::from_utf8_lossy(name).into_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_strangers(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let address = Path::new(&std::env::var("XDG_RUNTIME_DIR")?).join(&studio.state.socket);
+    let ours = std::thread::spawn(move || globals(&address).map_err(|error| error.to_string()));
+    let mut lister = Command::new(std::env::current_exe()?)
+        .env("OFFSCREEN_GLOBALS", "1")
+        .env("WAYLAND_DISPLAY", &studio.state.socket)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let begun = Instant::now();
+    while !ours.is_finished() || lister.try_wait()?.is_none() {
+        studio.step()?;
+        assert!(begun.elapsed() < PATIENCE, "the lists never came");
+    }
+    let ours = ours.join().map_err(|_| "the list broke")??;
+    let mut seen = String::new();
+    lister
+        .stdout
+        .take()
+        .ok_or("no list")?
+        .read_to_string(&mut seen)?;
+    let seen: Vec<&str> = seen.lines().collect();
+    assert!(seen.contains(&"xdg_wm_base"), "{seen:?}");
+    for hidden in HIDDEN {
+        let shown = ours.iter().any(|name| name == hidden);
+        assert_eq!(shown, hidden != LOCKING, "{hidden} for Euphony");
+        assert!(!seen.contains(&hidden), "{hidden} is offered to everyone");
+    }
+    println!("ok: only the lock screen may lock, even among the programs of Euphony");
+    println!("ok: other applications see no panels, no lock, no window list and no screen");
+    Ok(())
+}
+
+fn check_typing_pause(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let typed = studio.state.active_window().ok_or("nothing to type in")?;
+    let keyboard = studio.state.seat.get_keyboard().unwrap();
+    let before: Vec<Window> = studio.state.space.elements().cloned().collect();
+    studio.state.launch(SPARE_TERMINAL);
+    let begun = Instant::now();
+    let arrived = loop {
+        let fresh = studio
+            .state
+            .space
+            .elements()
+            .find(|window| !before.contains(window));
+        if let Some(window) = fresh {
+            break window.clone();
+        }
+        studio.tap(&[SHIFT]);
+        studio.pause(Duration::from_millis(80))?;
+        assert!(
+            begun.elapsed() < PATIENCE,
+            "the second terminal never opened"
+        );
+    };
+    for _ in 0..4 {
+        assert_eq!(studio.state.active_window().as_ref(), Some(&typed));
+        assert_eq!(keyboard.current_focus(), KeyFocus::of(&typed));
+        assert_eq!(studio.state.space.elements().last(), Some(&typed));
+        studio.tap(&[SHIFT]);
+        studio.pause(Duration::from_millis(300))?;
+    }
+    println!("ok: a window that opens while typing waits below it");
+    studio.tap(&[SHIFT]);
+    let last = Instant::now();
+    studio.wait_for("it takes the keyboard once typing pauses", |state| {
+        state.active_window().as_ref() == Some(&arrived)
+    })?;
+    let waited = last.elapsed();
+    assert!(
+        waited + Duration::from_millis(50) >= TYPING_PAUSE,
+        "{waited:?}"
+    );
+    assert_eq!(keyboard.current_focus(), KeyFocus::of(&arrived));
+    println!("ok: it takes the keyboard {waited:?} after the last key");
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("it closes", |state| {
+        state.space.elements().count() == before.len()
+    })
 }
 
 fn check_windows(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
@@ -1321,7 +1492,7 @@ fn check_login(gpu: &str, picture: &str) -> Result<(), Box<dyn Error>> {
         std::fs::create_dir_all(made)?;
     }
     meet_moon()?;
-    write_settings("clock = 12")?;
+    write_settings("clock = 12\nmaterial = liquid")?;
     let file = wallpaper::place().ok_or("no config folder")?;
     let scenery = folder.join("scenery.png");
     let made = Command::new("ffmpeg")
@@ -1409,6 +1580,8 @@ fn check_login(gpu: &str, picture: &str) -> Result<(), Box<dyn Error>> {
         "ok: it comes out of black in {} steps and says it is ready",
         shades.len()
     );
+    assert!(!panes(&mut studio).is_empty());
+    println!("ok: the login screen is made of the glass that was chosen");
     studio.save(&format!("{picture}.rest.ppm"))?;
     studio.pause(Duration::from_secs(1))?;
     assert!(!studio.state.animating());
@@ -1720,6 +1893,8 @@ fn check_front(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
         playing: true,
         song: 0,
         art: format!("file://{art}"),
+        place: STARTED,
+        site: "https://www.youtube.com/watch",
     };
     let connection = zbus::block_on(
         zbus::connection::Builder::session()
@@ -1806,6 +1981,8 @@ fn check_front(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
         playing: true,
         song: 1,
         art: format!("file://{art}"),
+        place: STARTED,
+        site: "https://www.youtube.com/watch",
     };
     let films = zbus::block_on(
         zbus::connection::Builder::session()
@@ -1848,6 +2025,33 @@ fn check_front(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     studio.pause(Duration::from_millis(600))?;
     assert!(playing());
     println!("ok: the music can be paused without opening the lock");
+    let place = || {
+        let jukebox = connection
+            .object_server()
+            .interface::<_, Jukebox>("/org/mpris/MediaPlayer2");
+        zbus::block_on(async { jukebox.await.unwrap().get().await.place })
+    };
+    let at = |share: f64| Point::from((812.0 + 296.0 * share, 716.5));
+    studio.state.move_pointer(at(0.2), InputTime::now());
+    studio.pause(Duration::from_millis(300))?;
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Pressed, InputTime::now());
+    for step in 1..=12 {
+        let share = 0.2 + 0.3 * f64::from(step) / 12.0;
+        studio.state.move_pointer(at(share), InputTime::now());
+        studio.step()?;
+    }
+    studio.pause(Duration::from_millis(300))?;
+    studio.save(&format!("{picture}.line.ppm"))?;
+    assert_eq!(place(), STARTED);
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Released, InputTime::now());
+    studio.pause(Duration::from_millis(500))?;
+    assert!((place() - 120_000_000).abs() < 5_000_000, "{}", place());
+    assert!(shut(&studio.state));
+    println!("ok: the line of a song can be dragged on the lock too");
     studio.click((836.0, 668.0).into())?;
     studio.pause(Duration::from_millis(250))?;
     studio.save(&format!("{picture}.growing.ppm"))?;
@@ -1919,6 +2123,24 @@ fn check_front(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>>
     studio.pause(Duration::from_millis(500))?;
     assert_eq!(locker_name(&studio.state).as_deref(), Some("swaylock"));
     studio.save(&format!("{picture}.spare.ppm"))?;
+    for _ in 0..2 {
+        let old = studio.state.guard.process(Ward::Locker).unwrap();
+        signal("-KILL", old)?;
+        let begun = Instant::now();
+        while studio
+            .state
+            .guard
+            .process(Ward::Locker)
+            .is_none_or(|new| new == old)
+        {
+            studio.step()?;
+            assert!(studio.state.lock.is_on());
+            assert_ne!(studio.pixel(inside)?, content);
+            assert!(begun.elapsed() < LOCKER_RETRY + PATIENCE, "it gave up");
+        }
+        studio.wait_for("the lock screen returns", shut)?;
+    }
+    println!("ok: a lock screen that keeps failing never opens the screen");
     force_open(studio)?;
     studio.wait_for("and the way out works there too", open)?;
     studio.pause(Duration::from_millis(500))?;
@@ -2535,6 +2757,145 @@ fn check_bar(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     studio
         .state
         .move_pointer((600.0, 400.0).into(), InputTime::now());
+    Ok(())
+}
+
+fn check_horizon(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    const LAPTOP: &str = "screens = offscreen 0,0 eDP-1 1920,0";
+    let (here, other) = (studio.output.clone(), screen("eDP-1"));
+    let global = other.create_global::<Euphony>(&studio.state.display);
+    studio.state.space.map_output(&other, (SIZE.0, 0));
+    write_settings(LAPTOP)?;
+    studio.wait_for("the laptop stands on the right", |state| {
+        state.corner_of(&other) == Some((SIZE.0, 0))
+    })?;
+    let mut components = Command::new("euphony-ui")
+        .env("WAYLAND_DISPLAY", &studio.state.socket)
+        .spawn()?;
+    let barred = |state: &Euphony| {
+        [&here, &other].map(|output| {
+            let whole = state.space.output_geometry(output);
+            whole.is_some() && state.work_area(output) != whole
+        })
+    };
+    studio.wait_for("every screen has a Horizon at first", |state| {
+        barred(state) == [true; 2]
+    })?;
+    let window = studio.state.space.elements().next().unwrap().clone();
+    studio.state.throw(1);
+    studio.pause(Duration::from_millis(900))?;
+    let free = studio.rect(&window);
+    assert!(free.loc.x > SIZE.0, "{free:?}");
+    studio.watch(&other);
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    let below = Rectangle::new((SIZE.0, 32).into(), (SIZE.0, SIZE.1 - 32).into());
+    studio.expect(&window, below)?;
+    assert!(!is_titled(&window));
+    studio.pause(Duration::from_millis(700))?;
+    studio.save(&format!("{picture}.with.ppm"))?;
+
+    write_settings(&format!("{LAPTOP}\nwithout-horizon = eDP-1"))?;
+    studio.pause(Duration::from_millis(120))?;
+    studio.save(&format!("{picture}.leaving.ppm"))?;
+    studio.wait_for("Horizon leaves the laptop and keeps the monitor", |state| {
+        barred(state) == [true, false]
+    })?;
+    studio.pause(Duration::from_millis(700))?;
+    assert_eq!(studio.rect(&window), below);
+    assert!(is_titled(&window));
+    studio.save(&format!("{picture}.without.ppm"))?;
+    println!("ok: a maximized window without Horizon keeps its own title");
+    let button = |x: i32| Point::from((f64::from(SIZE.0 + x), 16.0));
+    studio.click(button(1876))?;
+    studio.follow(&window)?;
+    studio.expect(&window, free)?;
+    println!("ok: the button in that title restores it");
+    studio.tap(&[LOGO, M]);
+    studio.follow(&window)?;
+    studio.expect(&window, below)?;
+    studio.tap(&[LOGO, F11]);
+    studio.follow(&window)?;
+    studio.expect(&window, Rectangle::new((SIZE.0, 0).into(), SIZE.into()))?;
+    assert!(!is_titled(&window));
+    studio.tap(&[LOGO, F11]);
+    studio.follow(&window)?;
+    studio.expect(&window, below)?;
+    println!("ok: fullscreen still has no title");
+    studio.pause(Duration::from_millis(500))?;
+
+    studio.watch(&here);
+    studio.pause(Duration::from_millis(300))?;
+    let empty = studio.colors()?;
+    studio.state.minimize(&window);
+    let mut seen = Vec::new();
+    while !studio.state.stars.flights.is_empty() {
+        studio.step()?;
+        let flight = studio.state.stars.flights.first();
+        let Some(star) = flight.and_then(|flight| flight.star()) else {
+            continue;
+        };
+        let at = (star.center.x as i32, star.center.y as i32);
+        if at.1 > 60 && (40..SIZE.0 - 40).contains(&at.0) {
+            let place = (at.1 * SIZE.0 + at.0) as usize * 3;
+            let now = studio.pixel(at)?;
+            seen.push(now[..3] != empty[place..place + 3]);
+            if seen.len() == 12 {
+                studio.save(&format!("{picture}.crossing.ppm"))?;
+            }
+        }
+    }
+    assert!(seen.len() > 12, "the star never crossed: {}", seen.len());
+    assert!(!seen.contains(&false), "the star is not drawn there");
+    assert_eq!(studio.state.stars_on(&here).count(), 1);
+    assert_eq!(studio.state.stars_on(&other).count(), 0);
+    println!("ok: the star crosses to the Horizon on the other screen");
+    studio.pause(Duration::from_millis(1500))?;
+    assert!(!studio.state.animating());
+    studio.save(&format!("{picture}.star.ppm"))?;
+    studio.press((960.0, 16.0).into(), RIGHT_BUTTON)?;
+    studio.wait_for("that notch calls the window back", |state| {
+        state.space.elements().count() == 1
+    })?;
+    studio.wait_for("the window has landed", |state| {
+        state.stars.flights.is_empty()
+    })?;
+    assert_eq!(studio.rect(&window), below);
+    println!("ok: it returns to the screen it came from");
+
+    studio.watch(&other);
+    studio.state.remove_output(&here);
+    let gone = studio.global.clone();
+    studio.state.display.remove_global::<Euphony>(gone);
+    studio.state.arrange_screens();
+    studio.wait_for("Horizon moves to the only screen left", |state| {
+        barred(state) == [false, true]
+    })?;
+    studio.pause(Duration::from_millis(900))?;
+    assert!(!is_titled(&window));
+    studio.save(&format!("{picture}.alone.ppm"))?;
+    studio.global = here.create_global::<Euphony>(&studio.state.display);
+    studio.state.space.map_output(&here, (SIZE.0 * 2, 0));
+    studio.state.arrange_screens();
+    studio.wait_for("and goes back when the monitor returns", |state| {
+        barred(state) == [true, false]
+    })?;
+    studio.pause(Duration::from_millis(700))?;
+    assert_eq!(studio.rect(&window), below);
+    assert!(is_titled(&window));
+
+    write_settings(LAPTOP)?;
+    studio.wait_for("Horizon returns to every screen", |state| {
+        barred(state) == [true; 2]
+    })?;
+    studio.pause(Duration::from_millis(900))?;
+    assert!(!is_titled(&window));
+    assert_eq!(studio.rect(&window), below);
+    components.kill()?;
+    components.wait()?;
+    studio.watch(&here);
+    studio.state.remove_output(&other);
+    studio.state.display.remove_global::<Euphony>(global);
     Ok(())
 }
 
@@ -3529,6 +3890,22 @@ fn check_symmetry(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Erro
 
     studio.click(page(0))?;
     studio.pause(Duration::from_millis(700))?;
+    studio
+        .state
+        .move_pointer(at(530.0, 480.0), InputTime::now());
+    studio.scroll(600);
+    studio.pause(Duration::from_millis(900))?;
+    studio.save(&format!("{picture}.horizon.ppm"))?;
+    for (what, kept) in [
+        ("a switch takes Horizon off the laptop", [true, false]),
+        ("and the same switch brings it back", [true; 2]),
+    ] {
+        studio.click(at(794.0, 452.0))?;
+        studio.wait_for(what, |state| barred(state) == kept)?;
+        studio.pause(Duration::from_millis(700))?;
+    }
+    studio.scroll(-600);
+    studio.pause(Duration::from_millis(900))?;
     let corners = |state: &Euphony| [&here, &other].map(|output| state.corner_of(output));
     let laptop = at(628.0, 230.0);
     studio.state.move_pointer(laptop, InputTime::now());
@@ -3672,7 +4049,7 @@ fn check_shortcuts(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Err
     studio.save(&format!("{picture}.adding.ppm"))?;
     studio.tap(&[ENTER]);
     studio.wait_for("a new own shortcut asks for its keys", |state| {
-        listening(state) && saved().len() == 2
+        listening(state) && saved().len() == 3
     })?;
     studio.pause(Duration::from_millis(900))?;
     studio.save(&format!("{picture}.added.ppm"))?;
@@ -3837,6 +4214,9 @@ fn check_canvas(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>
     studio.pause(Duration::from_millis(900))?;
     studio.save(&format!("{picture}.fixed.ppm"))?;
 
+    studio.click(page(4))?;
+    studio.pause(Duration::from_millis(900))?;
+    studio.save(&format!("{picture}.material.ppm"))?;
     studio.click(page(3))?;
     studio.pause(Duration::from_millis(900))?;
     studio.click(at(814.0, 455.0))?;
@@ -4632,6 +5012,166 @@ fn check_changes(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error
     Ok(())
 }
 
+fn check_carry(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let home = &lists::locate("home").ok_or("no config folder")?;
+    furnish(home)?;
+    let has = |name: &str| home.join(name).exists();
+    let rest = Duration::from_millis(500);
+    let mut index = open_index(&studio.state, home, None)?;
+    studio.wait_for("Index opens to drag files", |state| {
+        state.space.elements().count() == 2
+    })?;
+    studio.pause(Duration::from_millis(1200))?;
+    let window = studio.state.active_window().unwrap();
+    let corner = Point::from((40, 80));
+    studio
+        .state
+        .space
+        .map_element(window.clone(), corner, false);
+    studio.pause(rest)?;
+    let near = |slot: i32| corner.to_f64() + tile(slot);
+    let before = inventory(home)?;
+
+    studio.lift(near(2))?;
+    studio.carry(near(2), near(0))?;
+    studio.pause(rest)?;
+    assert!(studio.state.carries.holding());
+    let carried = |studio: &Studio| {
+        let mut all = studio.state.carries.iter();
+        all.next().map(|carry| (carry.place(), carry.alpha()))
+    };
+    let (place, alpha) = carried(studio).ok_or("nothing is drawn under the pointer")?;
+    assert_eq!(alpha, 1.0);
+    let aside = place - near(0);
+    assert!(aside.x.abs() < 20.0 && aside.y.abs() < 20.0, "{aside:?}");
+    println!("ok: the file hangs under the pointer");
+    studio.save(&format!("{picture}.over.ppm"))?;
+    studio.let_go();
+    studio.wait_for("a file dropped on a folder goes into it", |_| {
+        has("Documents/notes.txt") && !has("notes.txt")
+    })?;
+    studio.wait_for("and its picture fades away", |state| {
+        !state.carries.moving()
+    })?;
+    studio.pause(rest)?;
+    studio.tap(&[CTRL, Z]);
+    studio.wait_for("Ctrl+Z brings it back", |_| {
+        has("notes.txt") && !has("Documents/notes.txt")
+    })?;
+    studio.pause(rest)?;
+
+    let bare = corner.to_f64() + Point::from((640.0, 520.0));
+    for escape in [false, true] {
+        studio.lift(near(2))?;
+        studio.carry(near(2), if escape { near(0) } else { bare })?;
+        studio.pause(rest)?;
+        let (from, _) = carried(studio).unwrap();
+        if escape {
+            studio.tap(&[ESCAPE]);
+        } else {
+            studio.let_go();
+        }
+        let mut last = from;
+        let mut largest = 0.0_f64;
+        let mut steps = 0;
+        while let Some((at, alpha)) = carried(studio) {
+            let gone = at - last;
+            largest = largest.max(gone.x.hypot(gone.y));
+            assert!((0.0..=1.0).contains(&alpha));
+            (last, steps) = (at, steps + 1);
+            studio.pause_paced(Duration::from_millis(6))?;
+            assert!(steps < 600, "it never returns");
+        }
+        let way = (near(2) - last) + aside;
+        println!("returned in {steps} frames, at most {largest:.0} pixels each, {way:?} short");
+        assert!(steps > 10 && way.x.abs() < 3.0 && way.y.abs() < 3.0);
+        if escape {
+            studio.let_go();
+        }
+        studio.pause(rest)?;
+        assert_eq!(inventory(home)?, before);
+    }
+    println!("ok: a refused file and Escape both return it without a change");
+
+    studio.lift(near(2))?;
+    studio.carry(near(2), near(0))?;
+    studio.pause(rest)?;
+    studio.key(CTRL, KeyState::Pressed);
+    studio.pause(rest)?;
+    studio.save(&format!("{picture}.copy.ppm"))?;
+    studio.let_go();
+    studio.key(CTRL, KeyState::Released);
+    studio.wait_for("Ctrl copies, even when the pointer stands still", |_| {
+        has("Documents/notes.txt")
+    })?;
+    studio.pause(rest)?;
+    assert!(has("notes.txt"));
+
+    let mut other = open_index(&studio.state, home, Some(&home.join("Documents")))?;
+    studio.wait_for("a second window opens beside it", |state| {
+        state.space.elements().count() == 3
+    })?;
+    studio.pause(Duration::from_millis(1200))?;
+    let second = studio.state.active_window().unwrap();
+    let across = Point::from((corner.x + 760, corner.y + 420));
+    studio.state.space.map_element(second.clone(), across, true);
+    let far = across.to_f64() + Point::from((640.0, 560.0));
+    studio.click(near(3))?;
+    studio.key(CTRL, KeyState::Pressed);
+    studio.click(near(1))?;
+    studio.key(CTRL, KeyState::Released);
+    studio.pause(rest)?;
+    studio.lift(near(3))?;
+    studio.carry(near(3), far)?;
+    studio.pause(rest)?;
+    studio.save(&format!("{picture}.across.ppm"))?;
+    studio.let_go();
+    studio.wait_for("several things go to the other window together", |_| {
+        has("Documents/page 2.md") && has("Documents/Pictures/red.png")
+    })?;
+    studio.pause(rest)?;
+    assert!(!has("page 2.md") && !has("Pictures"));
+    let kept = std::fs::read(home.join("Documents/notes.txt"))?;
+    std::fs::write(home.join("notes.txt"), "another")?;
+    studio.pause(rest)?;
+    studio.lift(near(1))?;
+    studio.carry(near(1), far)?;
+    studio.pause(rest)?;
+    studio.let_go();
+    studio.pause(Duration::from_millis(900))?;
+    studio.save(&format!("{picture}.taken.ppm"))?;
+    assert!(has("notes.txt") && std::fs::read(home.join("Documents/notes.txt"))? == kept);
+    println!("ok: a taken name is asked about before anything moves");
+    studio.state.focus(Some(second.clone()));
+    studio.tap(&[ESCAPE]);
+    studio.pause(rest)?;
+    assert!(has("notes.txt"));
+    studio.check_rest(&window)?;
+    studio.check_rest(&second)?;
+
+    studio.lift(near(1))?;
+    studio.carry(near(1), far)?;
+    studio.pause(rest)?;
+    index.kill()?;
+    index.wait()?;
+    studio.wait_for("a program may end while its file is carried", |state| {
+        state.space.elements().count() == 2
+    })?;
+    studio.pause(rest)?;
+    studio.let_go();
+    studio.wait_for("and nothing stays under the pointer", |state| {
+        !state.carries.moving() && !state.carries.holding()
+    })?;
+    assert!(has("notes.txt") && other.try_wait()?.is_none());
+    studio.state.focus(Some(second));
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("the other window closes", |state| {
+        state.space.elements().count() == 1
+    })?;
+    assert!(other.wait()?.success());
+    Ok(())
+}
+
 fn check_picks(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
     let home = lists::locate("home").ok_or("no config folder")?;
     furnish(&home)?;
@@ -4807,10 +5347,34 @@ struct Jukebox {
     playing: bool,
     song: usize,
     art: String,
+    place: i64,
+    site: &'static str,
 }
+
+const STARTED: i64 = 61_000_000;
+const SONG_ID: &str = "/org/mpris/MediaPlayer2/song";
 
 #[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
 impl Jukebox {
+    #[zbus(signal)]
+    async fn seeked(teller: &SignalEmitter<'_>, place: i64) -> zbus::Result<()>;
+
+    async fn set_position(
+        &mut self,
+        id: zbus::ObjectPath<'_>,
+        place: i64,
+        #[zbus(signal_emitter)] teller: SignalEmitter<'_>,
+    ) {
+        assert_eq!(id.as_str(), SONG_ID);
+        self.place = place;
+        Self::seeked(&teller, place).await.unwrap();
+    }
+
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        true
+    }
+
     async fn play_pause(&mut self, #[zbus(signal_emitter)] teller: SignalEmitter<'_>) {
         self.playing = !self.playing;
         self.playback_status_changed(&teller).await.unwrap();
@@ -4838,7 +5402,7 @@ impl Jukebox {
 
     #[zbus(property)]
     fn position(&self) -> i64 {
-        61_000_000
+        self.place
     }
 
     #[zbus(property)]
@@ -4848,6 +5412,11 @@ impl Jukebox {
         HashMap::from([
             ("xesam:title".into(), owned(title.into())),
             ("xesam:artist".into(), owned(vec!["Orchestra"].into())),
+            ("xesam:url".into(), owned(self.site.into())),
+            (
+                "mpris:trackid".into(),
+                owned(zbus::ObjectPath::try_from(SONG_ID).unwrap().into()),
+            ),
             ("mpris:artUrl".into(), owned(self.art.as_str().into())),
             ("mpris:length".into(), owned(240_000_000_i64.into())),
         ])
@@ -5118,15 +5687,15 @@ fn check_live(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> 
     let rest = share_of(components.id());
     let checked = check_music(studio, picture, &folder, components.id())
         .and_then(|jukebox| check_errands(studio, picture, &jukebox).map(|()| jukebox))
-        .and_then(|jukebox| check_timer(studio, picture, &kept).map(|()| jukebox));
+        .and_then(|jukebox| check_timer(studio, picture, &kept).map(|()| jukebox))
+        .and_then(|jukebox| check_silence(studio, picture, jukebox));
     println!(
         "ok: the components use {rest} at rest and {} after",
         share_of(components.id())
     );
     components.kill()?;
     components.wait()?;
-    let jukebox = checked?;
-    zbus::block_on(jukebox.close())?;
+    checked?;
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     std::fs::write(&kept, format!("until {} 60\n", now.as_millis() + 3000))?;
@@ -5182,6 +5751,8 @@ fn check_music(
         playing: true,
         song: 0,
         art: format!("file://{}", art.replace(' ', "%20")),
+        place: STARTED,
+        site: "https://www.youtube.com/watch",
     };
     assert!(!is_art(studio.pixel(MUSIC_ART)?));
     let (notch, manager) = work_during(studio, program)?;
@@ -5234,6 +5805,39 @@ fn check_music(
     assert_eq!(state(), (true, 1));
     println!("ok: the buttons reach the music player");
 
+    let [x, y, across, down] = Touch::Line.frame(960.0).map(f64::from);
+    let at = |share: f64| Point::from((x + 4.0 + (across - 8.0) * share, y + down / 2.0));
+    let lit = |studio: &mut Studio, share: f64| -> Result<bool, Box<dyn Error>> {
+        let at = at(share);
+        Ok(studio.pixel((at.x as i32, at.y as i32))?[0] > 150)
+    };
+    let place = || zbus::block_on(jukebox.get()).place;
+    studio.state.move_pointer(at(0.1), InputTime::now());
+    studio.pause(Duration::from_millis(500))?;
+    assert!(lit(studio, 0.1)? && !lit(studio, 0.5)?);
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Pressed, InputTime::now());
+    for step in 1..=12 {
+        let share = 0.1 + 0.65 * f64::from(step) / 12.0;
+        studio.state.move_pointer(at(share), InputTime::now());
+        studio.step()?;
+    }
+    studio.pause(Duration::from_millis(500))?;
+    studio.save(&format!("{picture}.music-held.ppm"))?;
+    assert!(lit(studio, 0.7)? && !lit(studio, 0.8)?);
+    assert_eq!(place(), STARTED, "it jumped before it was let go");
+    studio
+        .state
+        .press_button(LEFT_BUTTON, ButtonState::Released, InputTime::now());
+    for _ in 0..40 {
+        studio.step()?;
+        assert!(lit(studio, 0.7)?, "the line went back");
+    }
+    assert!((place() - 180_000_000).abs() < 1_500_000, "{}", place());
+    println!("ok: the line of a song can be dragged and the player follows");
+    zbus::block_on(jukebox.get_mut()).place = STARTED;
+
     let other = format!("{folder}/other art.ppm");
     let mut pixels = b"P6\n64 64\n255\n".to_vec();
     pixels.extend([40, 90, 200].repeat(64 * 64));
@@ -5242,6 +5846,8 @@ fn check_music(
         playing: true,
         song: 1,
         art: format!("file://{}", other.replace(' ', "%20")),
+        place: STARTED,
+        site: "https://www.youtube.com/watch",
     };
     let second = zbus::block_on(
         zbus::connection::Builder::session()
@@ -5426,6 +6032,41 @@ fn check_timer(studio: &mut Studio, picture: &str, kept: &Path) -> Result<(), Bo
     Ok(())
 }
 
+fn check_silence(
+    studio: &mut Studio,
+    picture: &str,
+    jukebox: zbus::Connection,
+) -> Result<(), Box<dyn Error>> {
+    zbus::block_on(jukebox.close())?;
+    studio.pause(Duration::from_millis(1200))?;
+    assert!(!is_art(studio.pixel(POD)?), "the music outlives its player");
+    let is_open = |studio: &mut Studio| -> Result<bool, Box<dyn Error>> {
+        for x in 800..1120 {
+            if studio.pixel((x, 134))?[..3].iter().all(|part| *part > 150) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    assert!(!is_open(studio)?);
+    studio
+        .state
+        .move_pointer((960.0, 16.0).into(), InputTime::now());
+    studio.pause(Duration::from_millis(1100))?;
+    for (page, turn) in [1.0, 1.0, 1.0, -1.0, -1.0, 1.0].into_iter().enumerate() {
+        studio.roll(&[turn])?;
+        studio.pause(Duration::from_millis(500))?;
+        studio.save(&format!("{picture}.silent-{page}.ppm"))?;
+        assert!(is_open(studio)?, "turn {page} closed the notch");
+        assert!(!is_art(studio.pixel(TILE_ART)?), "a song without a player");
+    }
+    println!("ok: when the player is gone the notch still turns through the rest");
+    studio.state.move_pointer(IDLE.into(), InputTime::now());
+    studio.pause(Duration::from_millis(1400))?;
+    assert!(!is_open(studio)?);
+    Ok(())
+}
+
 fn check_the_end(
     studio: &mut Studio,
     picture: &str,
@@ -5464,6 +6105,7 @@ fn check_film(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> 
     studio.pause(Duration::from_millis(1500))?;
     let checked = check_notch_film(studio, picture)
         .and_then(|()| check_whole_film(studio, picture))
+        .and_then(|()| check_covered_film(studio, picture))
         .and_then(|()| check_part_film(studio, picture))
         .and_then(|()| check_lost_film(studio, picture));
     for child in [&mut index, &mut components] {
@@ -5956,6 +6598,7 @@ fn check_whole_film(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Er
     let dot = (SIZE.0 / 2 - 74 - 78 + 20, 16);
     let red = |seen: [u8; 4]| seen[0] > 200 && seen[1] < 120;
     assert!(!red(studio.pixel(dot)?));
+    let bare = wings(&studio.colors()?);
     let begun = Instant::now();
     let mut recorder = start_film(&studio.state, "0 0 1920 1080")?;
     studio.wait_for("the whole screen is being recorded", filming)?;
@@ -6012,6 +6655,10 @@ fn check_whole_film(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Er
         std::fs::copy(&films[0], format!("{picture}.whole.mp4"))?;
     }
     let shown = last_picture(&films[0])?;
+    assert_ne!(wings(&meant), bare);
+    let (_, mean) = apart(&wings(&shown), &bare);
+    assert!(mean < 2.0, "the sign is in the film: {mean:.2}");
+    println!("ok: the film shows Horizon as if nothing was recorded");
     let start = 44 * SIZE.0 as usize * 3;
     let (mut most, mut all) = (0, 0_u64);
     for (shown, meant) in shown[start..].iter().zip(&meant[start..]) {
@@ -6022,6 +6669,54 @@ fn check_whole_film(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Er
     let mean = all as f64 / (shown.len() - start) as f64;
     println!("ok: the film differs by {mean:.2} of 255 on average, {most} at most");
     assert!(mean < 2.0, "the film looks different");
+    Ok(())
+}
+
+fn wings(colors: &[u8]) -> Vec<u8> {
+    let middle = SIZE.0 as usize / 2;
+    let rows = colors
+        .as_chunks::<{ SIZE.0 as usize * 3 }>()
+        .0
+        .iter()
+        .take(44);
+    rows.flat_map(|row| {
+        let side = |from: usize| &row[from * 3..(from + 90) * 3];
+        [side(middle - 164), side(middle + 74)].concat()
+    })
+    .collect()
+}
+
+fn check_covered_film(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let dot = (SIZE.0 / 2 - 74 - 78 + 20, 16);
+    let red = |seen: [u8; 4]| seen[0] > 200 && seen[1] < 120;
+    studio.pause(NOTE_SECONDS + Duration::from_millis(900))?;
+    studio.tap(&[LOGO, F11]);
+    studio.pause(Duration::from_millis(1500))?;
+    let bare = studio.colors()?;
+    studio.save(&format!("{picture}.covered-before.ppm"))?;
+    let mut recorder = start_film(&studio.state, "0 0 1920 1080")?;
+    studio.wait_for("a fullscreen window is being recorded", |state| {
+        state.film.is_some()
+    })?;
+    studio.pause(Duration::from_millis(1800))?;
+    studio.save(&format!("{picture}.covered-sign.ppm"))?;
+    assert!(red(studio.pixel(dot)?), "no sign above a fullscreen window");
+    println!("ok: a recording is told above a fullscreen window");
+    studio.tap(&[LOGO, CTRL, R]);
+    let begun = Instant::now();
+    while recorder.try_wait()?.is_none() {
+        studio.step()?;
+        assert!(begun.elapsed() < PATIENCE, "the recorder never finished");
+    }
+    studio.pause(Duration::from_millis(900))?;
+    assert!(!red(studio.pixel(dot)?), "the sign stays");
+    let film = films()?.pop().ok_or("no film was saved")?;
+    let (_, mean) = apart(&last_picture(&film)?, &bare);
+    assert!(mean < 2.0, "the film shows more than the window: {mean:.2}");
+    println!("ok: and the film shows only the window");
+    std::fs::remove_file(film)?;
+    studio.tap(&[LOGO, F11]);
+    studio.pause(NOTE_SECONDS + Duration::from_millis(900))?;
     Ok(())
 }
 
@@ -6113,9 +6808,15 @@ fn check_lost_film(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Err
         std::env::var("XDG_RUNTIME_DIR")?,
         studio.state.socket.display()
     );
-    let mut stranger = UnixStream::connect(&address)?;
-    stranger.write_all(b"film offscreen 0 0 640 480\n")?;
-    studio.pause(Duration::from_millis(200))?;
+    let mut stranger = Command::new(std::env::current_exe()?)
+        .env("OFFSCREEN_SAY", &address)
+        .args(["film", "offscreen", "0", "0", "640", "480"])
+        .spawn()?;
+    studio.pause(Duration::from_millis(500))?;
+    assert!(
+        stranger.try_wait()?.is_some(),
+        "the program was not answered"
+    );
     assert!(over(&studio.state));
     println!("ok: another program may not record the screen");
 
@@ -6136,7 +6837,10 @@ fn check_lost_film(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Err
         let _ = ear.read_to_end(&mut heard);
         assert!(begun.elapsed() < PATIENCE, "nobody hears of the failure");
     }
-    recorder.wait()?;
+    while recorder.try_wait()?.is_none() {
+        studio.step()?;
+        assert!(begun.elapsed() < PATIENCE, "the recorder never ends");
+    }
     assert_eq!(films()?.len(), count);
     println!("ok: without an encoder it says so and leaves nothing behind");
     studio.pause(Duration::from_millis(1200))?;
@@ -6444,6 +7148,426 @@ fn check_visits(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(ended(), "0", "a short X11 visit was cut off");
     println!("ok: X11 applications that open one after another are never cut off");
+    Ok(())
+}
+
+fn check_busy(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let desk = studio.state.space.elements().next().unwrap().clone();
+    let formats = studio.renderer.dmabuf_formats();
+    let feedback = DmabufFeedbackBuilder::new(studio.gpu.dev_id(), formats).build()?;
+    let display = studio.state.display.clone();
+    studio
+        .state
+        .dmabuf_state
+        .create_global_with_default_feedback::<Euphony>(&display, &feedback);
+    let script = format!("{}/heavy.py", std::env::var("XDG_CONFIG_HOME")?);
+    std::fs::write(&script, include_str!("pretend_heavy.py"))?;
+    studio.state.launch(&format!(
+        "env DBUS_SESSION_BUS_ADDRESS=disabled: SDL_VIDEODRIVER=wayland python3 {script} {HEAVY_ROUNDS}"
+    ));
+    studio.wait_for("a program that keeps the GPU busy opens", |state| {
+        state.space.elements().count() == 2
+    })?;
+    let window = studio.state.active_window().unwrap();
+    assert_ne!(window, desk);
+    let surface = surface_of(&window).unwrap();
+    let picture = || {
+        with_renderer_surface_state(&surface, |state| {
+            let buffer = state.buffer()?;
+            Some((state.current_commit(), get_dmabuf(buffer).cloned().ok()?))
+        })
+        .flatten()
+    };
+    let (mut last, mut pictures, mut unfinished) = (None, 0, 0);
+    let begun = Instant::now();
+    let middle = studio.rect(&window).to_f64().loc + Point::from((300.0, 300.0));
+    while begun.elapsed() < PATIENCE {
+        let along = f64::from(pictures % 100);
+        let at = middle + Point::from((along, 0.0));
+        studio.state.move_pointer(at, InputTime::now());
+        studio.step()?;
+        if let Some((commit, picture)) = picture()
+            && last != Some(commit)
+        {
+            last = Some(commit);
+            pictures += 1;
+            unfinished += u32::from(picture.generate_blocker(Interest::READ).is_ok());
+        }
+    }
+    println!("{pictures} pictures from the busy program, {unfinished} taken too early");
+    assert!(pictures > 10);
+    assert_eq!(unfinished, 0);
+    println!("ok: a picture is only used once the GPU has finished it");
+    Ok(())
+}
+
+fn check_steady(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    studio.state.launch(STEADY_WRITER);
+    studio.wait_for("a terminal that never stops writing opens", |state| {
+        state.space.elements().count() == 2
+    })?;
+    let mut draw = |pictures: u64| -> Result<(), Box<dyn Error>> {
+        let (mut drawn, mut along) = (0, 0_u32);
+        while drawn < pictures {
+            along = (along + 1) % 400;
+            let at = (700.0 + f64::from(along), 500.0).into();
+            studio.state.move_pointer(at, InputTime::now());
+            if let Some(work) = studio.draw(Duration::ZERO)? {
+                work.wait()?;
+                drawn += 1;
+            }
+        }
+        Ok(())
+    };
+    draw(STEADY_WARMTH)?;
+    let before = own_memory()?;
+    draw(STEADY_FRAMES)?;
+    let grown = own_memory()?.saturating_sub(before);
+    println!("{STEADY_FRAMES} pictures made memory grow by {grown} bytes");
+    assert!(grown < STEADY_FRAMES * STEADY_LIMIT, "{grown} bytes");
+    println!("ok: drawing for a long time does not eat memory");
+    let window = studio.state.active_window().unwrap();
+    let program = process_of(&studio.state, &window)?;
+    let given = std::fs::read(format!("/proc/{program}/environ"))?;
+    assert!(!String::from_utf8_lossy(&given).contains(DRIVER_RECORD));
+    println!("ok: applications do not get the driver setting of the window manager");
+    Ok(())
+}
+
+fn own_memory() -> Result<u64, Box<dyn Error>> {
+    let sums = std::fs::read_to_string("/proc/self/smaps_rollup")?;
+    let held = sums
+        .lines()
+        .find_map(|line| line.strip_prefix("Anonymous:"))
+        .and_then(|held| held.split_whitespace().next())
+        .ok_or("the system does not tell how much memory is used")?;
+    Ok(held.parse::<u64>()? * 1024)
+}
+
+fn panes(studio: &mut Studio) -> Vec<CommitCounter> {
+    let scene = studio.state.scene();
+    let elements: Vec<Element<GlesRenderer>> = scene.elements(&mut studio.renderer, &studio.output);
+    let glass = elements
+        .iter()
+        .filter(|element| matches!(element, Element::Glass(_)));
+    glass.map(|element| element.current_commit()).collect()
+}
+
+fn check_lock_panes(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let folder = PathBuf::from(std::env::var("XDG_CONFIG_HOME")?);
+    let half = SIZE.0 as usize / 2;
+    let image = Image {
+        pixels: (0..SIZE.0 as usize * SIZE.1 as usize)
+            .map(|index| match (index % half) / 24 % 2 {
+                0 => [BLUE[2], BLUE[1], BLUE[0], 255],
+                _ => [GREEN[2], GREEN[1], GREEN[0], 255],
+            })
+            .collect(),
+        width: SIZE.0 as usize,
+        height: SIZE.1 as usize,
+    };
+    let wall = folder.join("stripes.png");
+    pngs::write(File::create(&wall)?, &image, &[])?;
+    let file = wallpaper::place().ok_or("no config folder")?;
+    wallpaper::hang(&wall, (SIZE.0 as u32, SIZE.1 as u32), &file)?;
+    let shut = |state: &Euphony| state.lock.is_confirmed() && state.lock_target().is_some();
+    let open = |state: &Euphony| !state.lock.is_on() && !state.lock.moving();
+    let clock = |studio: &mut Studio| -> Result<Vec<[u8; 4]>, Box<dyn Error>> {
+        (600..1320).map(|x| studio.pixel((x, 330))).collect()
+    };
+    let now = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    while !(1..30).contains(&(now() % 60)) {
+        studio.step()?;
+    }
+    let mut looks = Vec::new();
+    let mut times = Vec::new();
+    for (name, settings, wanted) in [
+        ("solid", "material = solid", 0),
+        ("off", "material = liquid\nglass-lock = no", 1),
+        ("blur", "material = blur", 3),
+        (
+            "liquid",
+            "material = liquid\nglass-windows = no\nglass-horizon = no",
+            2,
+        ),
+    ] {
+        write_settings(settings)?;
+        studio.pause(Duration::from_millis(900))?;
+        studio.state.lock_screen();
+        studio.wait_for(&format!("it locks with {name}"), shut)?;
+        studio.save(&format!("{picture}.{name}-soon.ppm"))?;
+        studio.pause(Duration::from_millis(2600))?;
+        studio.save(&format!("{picture}.{name}.ppm"))?;
+        assert_eq!(panes(studio).len(), wanted, "{name}");
+        looks.push(clock(studio)?);
+        times.push(now() % 3600);
+        assert!(!studio.state.animating());
+        studio.wait_for_stillness()?;
+        let still = panes(studio);
+        studio.run(20)?;
+        assert_eq!(panes(studio), still);
+        studio.tap(&[LEFT]);
+        studio.pause(Duration::from_millis(250))?;
+        studio.save(&format!("{picture}.{name}-waking.ppm"))?;
+        studio.pause(Duration::from_millis(1500))?;
+        studio.save(&format!("{picture}.{name}-awake.ppm"))?;
+        let cards = panes(studio).len();
+        let more = wanted > 0 && name != "off";
+        assert_eq!(cards > wanted, more, "{name} {cards}");
+        force_open(studio)?;
+        studio.wait_for("it opens", open)?;
+        studio.pause(Duration::from_millis(300))?;
+    }
+    let pairs = looks[0].iter().zip(&looks[1]).enumerate();
+    let apart = pairs.filter(|(_, (a, b))| {
+        let far = a.iter().zip(*b).map(|(a, b)| a.abs_diff(*b)).max();
+        far >= Some(40)
+    });
+    let apart: Vec<_> = apart.collect();
+    assert!(apart.len() < 20, "seen at {times:?}, apart: {apart:?}");
+    println!("ok: the lock stays as it was when glass is off there");
+    assert!(looks[2] != looks[0] && looks[3] != looks[0] && looks[2] != looks[3]);
+    println!("ok: the clock, the date, the calendar and the cards of the lock are glass");
+    Ok(())
+}
+
+fn check_glass(studio: &mut Studio, picture: &str) -> Result<(), Box<dyn Error>> {
+    let folder = PathBuf::from(std::env::var("XDG_CONFIG_HOME")?);
+    let (wall, half) = (folder.join("wall.png"), SIZE.0 as usize / 2);
+    let image = Image {
+        pixels: (0..SIZE.0 as usize * SIZE.1 as usize)
+            .map(|index| match index % (SIZE.0 as usize) < half {
+                true => [BLUE[2], BLUE[1], BLUE[0], 255],
+                false => [RED[2], RED[1], RED[0], 255],
+            })
+            .collect(),
+        width: SIZE.0 as usize,
+        height: SIZE.1 as usize,
+    };
+    pngs::write(File::create(&wall)?, &image, &[])?;
+    let file = wallpaper::place().ok_or("no config folder")?;
+    wallpaper::hang(&wall, (SIZE.0 as u32, SIZE.1 as u32), &file)?;
+    let terminal = studio.state.space.elements().next().unwrap().clone();
+    let mut horizon = Command::new("euphony-ui")
+        .env("WAYLAND_DISPLAY", &studio.state.socket)
+        .spawn()?;
+    studio.state.launch("euphony-ui canvas material");
+    studio.wait_for("Canvas opens on the page about glass", |state| {
+        state.space.elements().count() == 2
+    })?;
+    studio.pause(Duration::from_millis(1500))?;
+    let window = studio.state.active_window().unwrap();
+    assert_ne!(window, terminal);
+    let place = studio.rect(&window);
+    assert!(place.loc.x < half as i32 && place.loc.x + place.size.w > half as i32);
+    let floor = place.loc.y + place.size.h - 12;
+    let left = (half as i32 - 60, floor);
+    let right = (half as i32 + 60, floor);
+    let apart =
+        |[a, b]: [[u8; 4]; 2]| i32::from(b[0].abs_diff(a[0])) + i32::from(b[2].abs_diff(a[2]));
+    studio.state.minimize(&terminal);
+    studio.pause(Duration::from_millis(900))?;
+    studio.state.focus(Some(window.clone()));
+    studio.wait_for_stillness()?;
+    assert_eq!(panes(studio), []);
+    let solid = [studio.pixel(left)?, studio.pixel(right)?];
+    assert!(apart(solid) < 4, "{solid:?}");
+    println!("ok: nothing is made of glass until someone asks for it");
+    studio.save(&format!("{picture}.solid.ppm"))?;
+
+    let mut sides = Vec::new();
+    for material in ["blur", "liquid"] {
+        write_settings(&format!("material = {material}"))?;
+        studio.pause(Duration::from_millis(90))?;
+        studio.save(&format!("{picture}.{material}-soon.ppm"))?;
+        studio.pause(Duration::from_millis(1200))?;
+        assert!(panes(studio).len() >= 2);
+        let seen = [studio.pixel(left)?, studio.pixel(right)?];
+        assert!(apart(seen) > 40, "{seen:?}");
+        studio.save(&format!("{picture}.{material}.ppm"))?;
+        println!("ok: {material} lets the wallpaper through");
+        let middle = studio.pixel((half as i32 + 3, floor))?;
+        sides.push(apart([middle, seen[1]]));
+        assert!(!studio.state.animating());
+        studio.check_rest(&window)?;
+    }
+    assert!(sides[0] > sides[1] + 10, "{sides:?}");
+    println!("ok: blur softens an edge that liquid keeps");
+
+    let still = panes(studio);
+    studio.run(20)?;
+    assert_eq!(panes(studio), still);
+    println!("ok: glass at rest is not drawn again");
+
+    let title = place.loc.to_f64() + Point::from((400.0, -16.0));
+    studio.drag(LEFT_BUTTON, title, (260.0, 120.0).into())?;
+    studio.pause(Duration::from_millis(700))?;
+    studio.save(&format!("{picture}.dragged.ppm"))?;
+
+    write_settings("material = liquid\nsee-through = no")?;
+    studio.pause(Duration::from_millis(1200))?;
+    let place = studio.rect(&window);
+    let inside = (
+        place.loc.x + place.size.w - 30,
+        place.loc.y + place.size.h - 30,
+    );
+    let kept = studio.pixel(inside)?;
+    assert!(apart([kept, solid[0]]) < 6, "{kept:?} {solid:?}");
+    studio.save(&format!("{picture}.kept.ppm"))?;
+    println!("ok: the inside of a window can stay solid");
+
+    for (place, wanted) in [("windows", 1), ("horizon", 1)] {
+        write_settings(&format!("material = liquid\nglass-{place} = no"))?;
+        studio.pause(Duration::from_millis(1200))?;
+        studio.save(&format!("{picture}.no-{place}.ppm"))?;
+        assert_eq!(panes(studio).len(), wanted, "{place}");
+        let kept = studio.pixel(inside)?;
+        assert_eq!(apart([kept, solid[0]]) < 6, place == "windows", "{kept:?}");
+    }
+    println!("ok: Horizon and windows are chosen apart");
+    write_settings("material = liquid")?;
+    studio.pause(Duration::from_millis(1200))?;
+
+    let notch = Point::from((f64::from(SIZE.0) / 2.0, 16.0));
+    studio.state.move_pointer(notch, InputTime::now());
+    studio.pause(Duration::from_millis(140))?;
+    studio.save(&format!("{picture}.opening.ppm"))?;
+    studio.pause(Duration::from_millis(1100))?;
+    studio.save(&format!("{picture}.open.ppm"))?;
+
+    horizon.kill()?;
+    horizon.wait()?;
+    Ok(())
+}
+
+fn check_inlays(studio: &mut Studio) -> Result<(), Box<dyn Error>> {
+    let desk = studio.state.space.elements().next().unwrap().clone();
+    let folder = std::env::var("XDG_CONFIG_HOME")?;
+    let (script, notes) = (format!("{folder}/inlay.py"), format!("{folder}/inlay"));
+    std::fs::write(&script, include_str!("pretend_inlay.py"))?;
+    let said = |who: &str| -> (i32, i32) {
+        let text = std::fs::read_to_string(format!("{notes}{who}")).unwrap_or_default();
+        let mut numbers = text.split(' ').map(|number| number.parse().unwrap_or(-1));
+        (numbers.next().unwrap_or(-1), numbers.next().unwrap_or(-1))
+    };
+    let turn = |studio: &mut Studio, by: f64| -> Result<(), Box<dyn Error>> {
+        for _ in 0..60 {
+            let by = Point::from((by, 0.0));
+            studio.state.nudge_pointer(by, by, InputTime::now());
+            studio.step()?;
+        }
+        studio.pause(Duration::from_millis(200))
+    };
+    let press = |studio: &mut Studio, at: Point<i32, Logical>| -> Result<(), Box<dyn Error>> {
+        studio.state.move_pointer(at.to_f64(), InputTime::now());
+        studio.pause(Duration::from_millis(200))?;
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            studio
+                .state
+                .press_button(LEFT_BUTTON, state, InputTime::now());
+        }
+        studio.pause(Duration::from_millis(300))
+    };
+    studio.state.launch(&format!(
+        "env DBUS_SESSION_BUS_ADDRESS=disabled: SDL_VIDEODRIVER=x11 python3 {script} {notes}"
+    ));
+    studio.wait_for("a game opens inside an editor", |state| {
+        state
+            .space
+            .elements()
+            .any(|window| inlay::typing(window).is_some())
+    })?;
+    studio.pause(Duration::from_millis(800))?;
+    let editor = studio.state.active_window().unwrap();
+    assert!(studio.state.x11.menus.is_empty());
+    assert_eq!(studio.state.space.elements().count(), 2);
+    let game_color = [48, 80, 112];
+    let editor_color = [112, 32, 32];
+    let color = |studio: &mut Studio, at: Point<i32, Logical>| -> Result<[u8; 3], Box<dyn Error>> {
+        let [r, g, b, _] = studio.pixel((at.x, at.y))?;
+        Ok([r, g, b])
+    };
+    let spots = |studio: &Studio| {
+        let corner = studio.rect(&editor).loc;
+        let (game, outside) = (Point::from((300, 230)), Point::from((40, 40)));
+        (corner + game, corner + outside)
+    };
+    let (inside, outside) = spots(studio);
+    assert_eq!(color(studio, inside)?, game_color);
+    assert_eq!(color(studio, outside)?, editor_color);
+
+    studio.tap(&[S]);
+    studio.pause(Duration::from_millis(200))?;
+    assert_eq!((said("").0, said(".game").0), (0, 1));
+    println!("ok: a game inside an editor hears the keyboard when it opens");
+    press(studio, outside)?;
+    studio.tap(&[S]);
+    studio.pause(Duration::from_millis(200))?;
+    assert_eq!((said("").0, said(".game").0), (1, 1));
+    turn(studio, 1.0)?;
+    assert_ne!(studio.state.pointer_location(), outside.to_f64());
+    press(studio, inside)?;
+    studio.tap(&[S]);
+    studio.pause(Duration::from_millis(200))?;
+    assert_eq!((said("").0, said(".game").0), (1, 2));
+    println!("ok: a click chooses between the editor and its game");
+
+    let before = said(".game").1;
+    turn(studio, 40.0)?;
+    assert_eq!(studio.state.pointer_location(), inside.to_f64());
+    let turned = said(".game").1 - before;
+    assert!((2300..=2500).contains(&turned), "{turned}");
+    println!("ok: a game inside an editor holds the pointer");
+
+    let corner = studio.state.space.element_location(&editor).unwrap();
+    let aside = corner + Point::from((-160, 70));
+    studio.state.space.map_element(editor.clone(), aside, true);
+    studio.state.redraw_all();
+    studio.pause(Duration::from_millis(400))?;
+    let (inside, outside) = spots(studio);
+    assert_eq!(color(studio, inside)?, game_color);
+    assert_eq!(color(studio, outside)?, editor_color);
+    let game = inlay::typing(&editor).unwrap().0;
+    let host = editor.x11_surface().unwrap().last_configure();
+    assert_eq!(game.last_configure().loc - host.loc, Point::from((100, 80)));
+    println!("ok: the game moves together with its editor");
+
+    let place = studio.rect(&desk);
+    studio.state.space.map_element(
+        desk.clone(),
+        inside - Point::from((place.size.w / 2, place.size.h / 2)),
+        true,
+    );
+    studio.state.focus(Some(desk.clone()));
+    studio.pause(Duration::from_millis(400))?;
+    assert_ne!(color(studio, inside)?, game_color);
+    println!("ok: another window covers the editor and its game");
+    studio
+        .state
+        .space
+        .map_element(desk.clone(), place.loc, false);
+
+    studio.state.focus(Some(editor.clone()));
+    studio.pause(Duration::from_millis(300))?;
+    studio.tap(&[S]);
+    studio.pause(Duration::from_millis(200))?;
+    assert_eq!(said(".game").0, 3);
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("Super+Q closes the game", |_| {
+        inlay::typing(&editor).is_none()
+    })?;
+    studio.pause(Duration::from_millis(400))?;
+    assert_eq!(color(studio, inside)?, editor_color);
+    assert_eq!(studio.state.active_window(), Some(editor.clone()));
+    studio.tap(&[S]);
+    studio.pause(Duration::from_millis(200))?;
+    assert_eq!(said("").0, 2);
+    println!("ok: the editor stays and gets the keyboard back");
+    studio.tap(&[LOGO, Q]);
+    studio.wait_for("the editor closes", |state| {
+        state.space.elements().count() == 1
+    })?;
+    studio.state.focus(Some(desk));
     Ok(())
 }
 
@@ -6785,12 +7909,13 @@ impl Studio {
     fn open_for(gpu: &str, purpose: Purpose) -> Result<Self, Box<dyn Error>> {
         let event_loop = EventLoop::try_new()?;
         let mut state = Euphony::new(&event_loop, "offscreen", purpose)?;
+        let node = DrmNode::from_path(gpu)?;
         let device = File::options().read(true).write(true).open(gpu)?;
         let display = unsafe { EGLDisplay::new(GbmDevice::new(device)?)? };
         let mut renderer = unsafe { GlesRenderer::new(EGLContext::new(&display)?)? };
         let target = renderer.create_buffer(Fourcc::Abgr8888, Size::from(SIZE))?;
         let output = screen("offscreen");
-        output.create_global::<Euphony>(&state.display);
+        let global = output.create_global::<Euphony>(&state.display);
         state.space.map_output(&output, (0, 0));
         Ok(Self {
             event_loop,
@@ -6799,13 +7924,24 @@ impl Studio {
             target,
             tracker: OutputDamageTracker::from_output(&output),
             output,
+            global,
+            gpu: node,
             photos: 0,
             pictures: false,
         })
     }
 
+    fn watch(&mut self, output: &Output) {
+        self.output = output.clone();
+        self.tracker = OutputDamageTracker::from_output(output);
+    }
+
     fn step(&mut self) -> Result<(), Box<dyn Error>> {
-        self.event_loop.dispatch(STEP, &mut self.state)?;
+        self.draw(STEP).map(drop)
+    }
+
+    fn draw(&mut self, patience: Duration) -> Result<Option<SyncPoint>, Box<dyn Error>> {
+        self.event_loop.dispatch(patience, &mut self.state)?;
         self.state.advance_motions();
         for photo in std::mem::take(&mut self.state.photos) {
             photo.develop(&mut self.renderer, self.state.scene());
@@ -6816,19 +7952,18 @@ impl Studio {
             .scene()
             .elements(&mut self.renderer, &self.output);
         let mut frame = self.renderer.bind(&mut self.target)?;
-        let shown = self
-            .tracker
-            .render_output(&mut self.renderer, &mut frame, 1, &elements, backdrop())?
-            .damage
-            .is_some();
+        let drawn =
+            self.tracker
+                .render_output(&mut self.renderer, &mut frame, 1, &elements, backdrop())?;
+        let work = drawn.damage.is_some().then_some(drawn.sync);
         self.state.notice_login(&self.output);
-        if shown {
+        if work.is_some() {
             self.state.screen_painted(&self.output);
         }
         self.state.send_frames(&self.output);
         self.state.roll_film(&mut self.renderer);
         self.state.after_events();
-        Ok(())
+        Ok(work)
     }
 
     fn drawn(&mut self, window: &Window) -> Option<CommitCounter> {
@@ -6970,6 +8105,35 @@ impl Studio {
             share.unwrap_or_default()
         );
         Ok(())
+    }
+
+    fn lift(&mut self, at: Point<f64, Logical>) -> Result<(), Box<dyn Error>> {
+        self.state.move_pointer(at, InputTime::now());
+        self.run(3)?;
+        let now = InputTime::now();
+        self.state
+            .press_button(LEFT_BUTTON, ButtonState::Pressed, now);
+        self.run(4)
+    }
+
+    fn carry(
+        &mut self,
+        from: Point<f64, Logical>,
+        to: Point<f64, Logical>,
+    ) -> Result<(), Box<dyn Error>> {
+        for step in 1..=40 {
+            let share = f64::from(step) / 40.0;
+            let at = from + (to - from).upscale(share);
+            self.state.move_pointer(at, InputTime::now());
+            self.pause_paced(Duration::from_millis(7))?;
+        }
+        Ok(())
+    }
+
+    fn let_go(&mut self) {
+        let now = InputTime::now();
+        self.state
+            .press_button(LEFT_BUTTON, ButtonState::Released, now);
     }
 
     fn click(&mut self, at: Point<f64, Logical>) -> Result<(), Box<dyn Error>> {

@@ -58,6 +58,7 @@ use crate::{
     cursor,
     drag::{Drag, Edges},
     focus::KeyFocus,
+    inlay,
     snap::snapped,
     state::Euphony,
 };
@@ -416,6 +417,7 @@ impl Euphony {
             {
                 eprintln!("cannot place an X11 window: {error}");
             }
+            inlay::carry(window, wanted.loc);
         }
     }
 
@@ -441,10 +443,13 @@ impl Euphony {
     }
 
     pub fn raise_x11(&mut self, window: &Window) {
-        if let (Some(surface), Some(wm)) = (window.x11_surface(), self.x11.wm.as_mut())
-            && let Err(error) = wm.raise_window(surface)
-        {
-            eprintln!("cannot raise an X11 window: {error}");
+        let (Some(surface), Some(wm)) = (window.x11_surface(), self.x11.wm.as_mut()) else {
+            return;
+        };
+        for surface in std::iter::once(surface.clone()).chain(inlay::each(window)) {
+            if let Err(error) = wm.raise_window(&surface) {
+                eprintln!("cannot raise an X11 window: {error}");
+            }
         }
     }
 
@@ -478,6 +483,20 @@ impl Euphony {
         self.redraw_all();
     }
 
+    fn refresh_inlays(&mut self) {
+        self.refresh_keyboard();
+        self.refresh_pointer();
+        self.redraw_all();
+    }
+
+    fn drop_inlay(&mut self, surface: &X11Surface) {
+        let mut windows = self.every_window();
+        if windows.any(|window| inlay::remove(&window, surface)) {
+            drop(windows);
+            self.refresh_inlays();
+        }
+    }
+
     fn drag_x11(&mut self, surface: &X11Surface, drag: Drag) {
         let start = self
             .seat
@@ -500,7 +519,7 @@ impl XWaylandShellHandler for Euphony {
                 window.on_commit();
                 self.welcome(window);
             }
-            _ => self.redraw_all(),
+            _ => self.refresh_inlays(),
         }
     }
 }
@@ -531,7 +550,14 @@ impl XwmHandler for Euphony {
         {
             eprintln!("cannot size an X11 window: {error}");
         }
-        if is_note(&surface) {
+        let host = self
+            .every_window()
+            .find(|window| inlay::fits(window, &surface));
+        if let Some(host) = host {
+            inlay::put(&host, surface);
+            self.raise_x11(&host);
+            self.refresh_inlays();
+        } else if is_note(&surface) {
             self.show_x11_menu(surface);
         } else if self.x11_window(&surface).is_none() {
             self.arriving.push(Window::new_x11_window(surface));
@@ -544,6 +570,7 @@ impl XwmHandler for Euphony {
 
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
         self.x11.menus.retain(|menu| menu != &surface);
+        self.drop_inlay(&surface);
         if let Some(window) = self.x11_window(&surface) {
             self.window_gone(&window);
         }
@@ -556,6 +583,7 @@ impl XwmHandler for Euphony {
 
     fn destroyed_window(&mut self, _xwm: XwmId, surface: X11Surface) {
         self.x11.menus.retain(|menu| menu != &surface);
+        self.drop_inlay(&surface);
         if let Some(window) = self.x11_window(&surface) {
             self.window_gone(&window);
         }
@@ -603,7 +631,10 @@ impl XwmHandler for Euphony {
         if let Err(error) = surface.configure(wanted) {
             eprintln!("cannot answer an X11 window: {error}");
         }
-        if self.x11.menus.contains(&surface) {
+        let inlaid = self
+            .every_window()
+            .any(|window| inlay::follow(&window, &surface, wanted));
+        if inlaid || self.x11.menus.contains(&surface) {
             self.redraw_all();
         }
     }

@@ -1015,7 +1015,7 @@ impl App for View {
     fn draw(&self, sheet: &mut Sheet) {
         let [r, g, b] = self.term.colors.ground;
         let whole = [0.0, 0.0, self.size.0, self.size.1];
-        sheet.panel(whole, 0.0, [r, g, b, 255], 1.0);
+        sheet.ground(whole, 0.0, [r, g, b, 255]);
         let (across, tall) = self.cell();
         let width = self.term.columns as f32 * across;
         let tone = Tone {

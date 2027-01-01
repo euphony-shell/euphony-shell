@@ -39,12 +39,13 @@ use smithay::{
         wayland_server::backend::GlobalId,
     },
     utils::DeviceFd,
-    wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState},
+    wayland::dmabuf::DmabufFeedbackBuilder,
 };
 
 use crate::{
     charger,
-    config::{SLOW_FRAME, STUCK_AFTER},
+    config::{LATE_FRAME, LOST_AFTER, SLOW_FRAME},
+    doubt::make_sure,
     frame::{Element, Scene, backdrop},
     gpus::{self, Gpus, Painter, Unseen},
     login::Purpose,
@@ -58,7 +59,6 @@ type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
 type Manager = DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>;
 
 pub struct Hardware {
-    pub dmabuf_state: DmabufState,
     session: LibSeatSession,
     libinput: Libinput,
     inputs: Vec<Device>,
@@ -89,6 +89,7 @@ struct Screen {
     global: GlobalId,
     drm: DrmOutput<Allocator, Exporter, (), DrmDeviceFd>,
     stage: Stage,
+    doubted: Option<Instant>,
     dirty: bool,
     retry: Retry,
     drawn: Option<CommitCounter>,
@@ -165,7 +166,6 @@ pub fn start(purpose: Purpose) -> Result<(EventLoop<'static, Euphony>, Euphony),
     }
     let running = session.is_active();
     state.hardware = Some(Hardware {
-        dmabuf_state: DmabufState::new(),
         session,
         libinput,
         inputs: Vec::new(),
@@ -253,6 +253,7 @@ fn render_node(node: DrmNode) -> DrmNode {
 
 impl Card {
     fn restart(&mut self) {
+        let started = Instant::now();
         if let Err(error) = self.manager.device_mut().reset_state() {
             eprintln!("{}: cannot reset: {error}", self.node);
         }
@@ -262,6 +263,11 @@ impl Card {
             }
         }
         self.drop_unfinished_frames();
+        eprintln!(
+            "{}: the reset took {} ms",
+            self.node,
+            started.elapsed().as_millis()
+        );
     }
 
     fn drop_unfinished_frames(&self) {
@@ -371,8 +377,7 @@ impl Euphony {
             .single_renderer(&hardware.main_gpu)?
             .dmabuf_formats();
         let feedback = DmabufFeedbackBuilder::new(hardware.main_gpu.dev_id(), formats).build()?;
-        hardware
-            .dmabuf_state
+        self.dmabuf_state
             .create_global_with_default_feedback::<Self>(&self.display, &feedback);
         Ok(())
     }
@@ -574,6 +579,7 @@ impl Euphony {
                 output,
                 drm,
                 stage: Stage::Idle,
+                doubted: None,
                 dirty: false,
                 retry: Retry::default(),
                 drawn: None,
@@ -597,18 +603,21 @@ impl Euphony {
             return;
         }
         let turn = hardware.turn;
-        let mut stuck = Vec::new();
+        let mut doubts = Vec::new();
         for device in &mut hardware.devices {
             for (crtc, screen) in &mut device.screens {
                 if outputs.contains(&screen.output) {
                     screen.dirty = true;
-                    if matches!(screen.stage, Stage::Shown(since) if since.elapsed() > STUCK_AFTER)
+                    if let Stage::Shown(since) = screen.stage
+                        && since.elapsed() > LOST_AFTER
+                        && screen.doubted.replace(since) != Some(since)
                     {
-                        stuck.push(Place {
+                        let place = Place {
                             node: device.node,
                             crtc: *crtc,
                             turn,
-                        });
+                        };
+                        doubts.push((place, since));
                     }
                     if screen.stage == Stage::Idle {
                         screen.stage = Stage::Planned;
@@ -624,19 +633,35 @@ impl Euphony {
                 }
             }
         }
-        for place in stuck {
-            if let Some(device) = self
-                .hardware
-                .as_mut()
-                .and_then(|hardware| hardware.device(place.node))
-            {
-                device.restart();
-            }
-            self.draw_failed(
-                place,
-                &*Box::<dyn Error>::from("the last frame never appeared"),
+        for (place, since) in doubts {
+            make_sure(
+                &self.handle,
+                move |state| state.awaits(place, since),
+                move |state| state.revive(place),
             );
         }
+    }
+
+    fn awaits(&mut self, place: Place, since: Instant) -> bool {
+        self.hardware
+            .as_mut()
+            .filter(|hardware| hardware.running && !hardware.dark)
+            .and_then(|hardware| hardware.screen(place))
+            .is_some_and(|screen| screen.stage == Stage::Shown(since))
+    }
+
+    fn revive(&mut self, place: Place) {
+        if let Some(device) = self
+            .hardware
+            .as_mut()
+            .and_then(|hardware| hardware.device(place.node))
+        {
+            device.restart();
+        }
+        self.draw_failed(
+            place,
+            &*Box::<dyn Error>::from("the last frame never appeared"),
+        );
     }
 
     fn draw(&mut self, place: Place) {
@@ -667,6 +692,7 @@ impl Euphony {
             pointer,
             cursor: &self.cursor,
             arrow: &self.arrow,
+            carries: &self.carries,
             motions: &self.motions,
             desks: &self.desks,
             preview: self.preview.as_ref(),
@@ -684,6 +710,7 @@ impl Euphony {
             lock: &self.lock,
             night: &self.night,
             login: self.login.as_ref(),
+            filmed: false,
         };
         let output = screen.output.clone();
         let started = Instant::now();
@@ -813,8 +840,15 @@ impl Euphony {
         else {
             return;
         };
-        if !matches!(screen.stage, Stage::Shown(_)) {
+        let Stage::Shown(since) = screen.stage else {
             return;
+        };
+        if since.elapsed() > LATE_FRAME {
+            eprintln!(
+                "{}: a frame took {} ms to appear",
+                screen.output.name(),
+                since.elapsed().as_millis()
+            );
         }
         screen.retry.succeeded();
         screen.stage = Stage::Idle;

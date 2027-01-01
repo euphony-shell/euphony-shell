@@ -1,8 +1,10 @@
 #!/bin/bash
 here=$(dirname "$(realpath "$0")")
 store=$(realpath -m "${XDG_DATA_HOME:-$HOME/.local/share}/euphony")
-if [ -z "$EUPHONY_WM" ] && [ "$here" != "$store" ] && [ -x "$store/session.sh" ]; then
-    exec "$store/session.sh" "$@"
+if [ -z "$EUPHONY_WM" ] && [ ! -d "$here/versions" ]; then
+    for place in /usr/local/lib/euphony "$store"; do
+        [ ! -x "$place/session.sh" ] || exec "$place/session.sh" "$@"
+    done
 fi
 if [ "$1" != inside ]; then
     exec "${SHELL:-/bin/sh}" -l -c 'exec "$0" inside' "$here/session.sh"
@@ -49,14 +51,25 @@ share_portals() {
     export XDG_DESKTOP_PORTAL_DIR=$own
 } 2>> "$log"
 
+chosen() {
+    local name
+    for name in "$(readlink "$store/current")" "$(readlink "$here/current")"; do
+        name=${name##*/}
+        [ -z "$name" ] || [ ! -x "$here/versions/$name/euphony-shell" ] || {
+            echo "$name"
+            return
+        }
+    done
+    return 1
+}
+
 choose() {
     if [ -n "$EUPHONY_WM" ]; then
         version=development
         wm=$(realpath -m "$EUPHONY_WM")
         tools=$(realpath -m "$here/../target/release")
-    elif [ -x "$store/current/euphony-shell" ]; then
-        tools=$(realpath "$store/current")
-        version=$(basename "$tools")
+    elif version=$(chosen); then
+        tools=$here/versions/$version
         wm=$tools/euphony-shell
     else
         version=unsaved
@@ -83,6 +96,8 @@ trap finish EXIT
 trap 'exit 1' TERM HUP INT
 echo $$ > "$run/session"
 export EUPHONY_LOCK_STATE=$run/lock
+export EUPHONY_INSTALLED=$here/versions
+mkdir -p "$store/healthy"
 share_portals
 crashes=()
 returned=
@@ -93,7 +108,7 @@ while true; do
     echo "=== $(date '+%F %T') $version" >> "$log"
     forget_session
     export EUPHONY_HEALTH_MARK=
-    [ ! -d "$store/versions/$version" ] || EUPHONY_HEALTH_MARK=$store/versions/$version/healthy
+    [ ! -d "$here/versions/$version" ] || EUPHONY_HEALTH_MARK=$store/healthy/$version
     [ -z "$returned" ] || announce "$returned" &
     returned=
     begun=$SECONDS

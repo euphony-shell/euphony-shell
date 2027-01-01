@@ -1,7 +1,14 @@
 #!/bin/bash
 here=$(dirname "$(realpath "$0")")
 store=$(realpath -m "${XDG_DATA_HOME:-$HOME/.local/share}/euphony")
-versions=$store/versions
+root=${EUPHONY_ROOT:-}
+programs=$root/usr/local/lib/euphony
+[ ! -d "$here/versions" ] || programs=$here
+versions=$programs/versions
+entry=$root/usr/share/wayland-sessions/euphony.desktop
+command=$root/usr/local/bin/euphony
+tools=(euphony-shell euphony-ui euphony-core euphony-share)
+scripts=(session.sh euphony phone.sh)
 run=${XDG_RUNTIME_DIR:-/run/user/$UID}/euphony-session
 kept=5
 shopt -s nullglob
@@ -23,15 +30,11 @@ current() {
 }
 
 point_to() {
-    ln -sfn "versions/$1" "$store/current.new" && mv -T "$store/current.new" "$store/current"
+    ln -sfn "$versions/$1" "$store/current.new" && mv -T "$store/current.new" "$store/current"
 }
 
 record() {
     echo "$(date '+%F %T') $*" >> "$store/history"
-}
-
-place_script() {
-    install -m 755 "$here/$1" "$store/$1.new" && mv "$store/$1.new" "$store/$1"
 }
 
 place_files() {
@@ -47,13 +50,10 @@ place_files() {
 place_apps() {
     local applications=${store%/*}/applications file name
     local openers=${XDG_CONFIG_HOME:-$HOME/.config}/euphony-mimeapps.list
-    mkdir -p "$store/icons" "$applications" || return 1
-    for file in "$here"/apps/*.svg; do
-        install -m 644 "$file" "$store/icons" || return 1
-    done
+    mkdir -p "$applications" || return 1
     for file in "$here"/apps/*.desktop; do
         name=${file##*/}
-        sed "s|@icons@|$store/icons|; s|@tools@|$store/current|" "$file" \
+        sed "s|@icons@|$programs/apps|; s|@tools@|$store/current|" "$file" \
             > "$applications/$name.new" &&
             mv "$applications/$name.new" "$applications/$name" || return 1
     done
@@ -111,8 +111,8 @@ desktops() {
 describe() {
     local text=$1
     [ "$1" != "$(current)" ] || text="$text  current"
-    [ ! -e "$versions/$1/healthy" ] || text="$text  healthy"
-    [ ! -e "$versions/$1/broken" ] || text="$text  broken"
+    [ ! -e "$store/healthy/$1" ] || text="$text  healthy"
+    [ ! -e "$store/broken/$1" ] || text="$text  broken"
     echo "$text"
 }
 
@@ -132,6 +132,9 @@ status() {
     for version in $(list); do
         echo "  $(describe "$version")"
     done
+    version=$(cat "$store/ready/version" 2> /dev/null)
+    [ -z "$version" ] || [ -e "$versions/$version" ] ||
+        echo "Waiting for sudo wm/euphony install: $version"
     if [ -s "$store/history" ]; then
         echo "Last events:"
         tail -n 5 "$store/history" | sed 's/^/  /'
@@ -139,62 +142,142 @@ status() {
 }
 
 save() {
-    local source=$here/.. wm id count=0 good=0 version running script tool same=yes
-    local tools=(euphony-ui euphony-core euphony-share)
-    running=$(cat "$run/version" 2> /dev/null)
+    local source=$here/.. next=$store/arriving wm script tool id
     wm=$source/target/release/euphony-shell
     [ "$source/target/measure/release/euphony-shell" -ot "$wm" ] ||
         wm=$source/target/measure/release/euphony-shell
-    for tool in "${tools[@]}"; do
+    for tool in "${tools[@]:1}"; do
         [ -x "$source/target/release/$tool" ] || wm=
     done
     [ -x "$wm" ] ||
         fail "Build it first, then run wm/euphony save from the source folder."
-    for script in session.sh euphony phone.sh; do
+    for script in "${scripts[@]}" login/start login/setup; do
         bash -n "$here/$script" || fail "The scripts are damaged, nothing was saved."
     done
-    mkdir -p "$versions" || exit 1
-    for script in session.sh euphony phone.sh; do
-        place_script "$script" || fail "The scripts could not be saved."
-    done
-    place_apps || fail "The applications could not be added to Orbit."
-    place_files "$store/portals" "$here"/portal/* || fail "Screen sharing could not be added."
-    place_files "$store" "$source/core/shell/core.zsh" || fail "The shell file could not be saved."
-    cmp -s "$wm" "$store/current/euphony-shell" || same=
-    for tool in "${tools[@]}"; do
-        cmp -s "$source/target/release/$tool" "$store/current/$tool" || same=
-    done
-    if [ "$same" ]; then
-        echo "This build is already saved as $(current)."
-        return
-    fi
     id=$(date +%F_%H-%M-%S)
-    rm -rf "$store/arriving"
-    mkdir "$store/arriving" &&
-        cp "$wm" "$store/arriving/euphony-shell" &&
-        cp "${tools[@]/#/$source/target/release/}" "$store/arriving/" &&
-        sync "$store/arriving"/* &&
-        mv -T "$store/arriving" "$versions/$id" &&
-        point_to "$id" || fail "The build could not be saved."
-    record "$id saved"
+    rm -rf "$next"
+    mkdir -p "$next/programs" &&
+        cp "${tools[@]/#/$source/target/release/}" "$next/programs/" &&
+        cp "$wm" "$next/programs/euphony-shell" &&
+        cp "${scripts[@]/#/$here/}" "$here/euphony.desktop" "$source/core/shell/core.zsh" "$next/" &&
+        cp -r "$here"/{apps,portal,login} "$next/" &&
+        echo "$id" > "$next/version" &&
+        sync -f "$next" &&
+        rm -rf "$store/ready" &&
+        mv -T "$next" "$store/ready" || fail "The build could not be saved."
+    echo "Saved as $id. Put it in place with: sudo wm/euphony install"
+}
+
+needs_root() {
+    [ -n "$root" ] || [ "$(id -u)" = 0 ] || fail "This needs sudo."
+}
+
+is_complete() {
+    local name
+    [[ $(cat "$1/version") =~ ^[0-9]{4}(-[0-9]{2}){2}_[0-9]{2}(-[0-9]{2}){2}$ ]] || return 1
+    [ -z "$(find "$1" ! -type f ! -type d)" ] || return 1
+    for name in "${tools[@]}"; do
+        [ -s "$1/programs/$name" ] && [ -x "$1/programs/$name" ] || return 1
+    done
+    for name in "${scripts[@]}" login/start login/setup; do
+        [ -s "$1/$name" ] && bash -n "$1/$name" || return 1
+    done
+    [ -s "$1/euphony.desktop" ] && [ -s "$1/core.zsh" ] && [ -d "$1/apps" ] && [ -d "$1/portal" ]
+}
+
+is_installed() {
+    local tool
+    for tool in "${tools[@]}"; do
+        cmp -s "$1/programs/$tool" "$programs/current/$tool" || return 1
+    done
+}
+
+install_ready() {
+    local user=$SUDO_USER next=$programs/arriving home id name version
+    needs_root
+    [ -n "$user" ] && [ "$user" != root ] || fail "Run it with sudo from your own account."
+    home=$(getent passwd "$user" | cut -d: -f6)
+    umask 022
+    set -o pipefail
+    rm -rf "$next"
+    mkdir -p "$next" "$versions" "${command%/*}" "${entry%/*}" || exit 1
+    sudo -u "$user" tar -C "$home/.local/share/euphony/ready" -cf - . |
+        tar -C "$next" --no-same-owner --no-same-permissions -xf - ||
+        fail "Save a build first: wm/euphony save"
+    is_complete "$next" || fail "The saved build is damaged, nothing was changed."
+    if is_installed "$next"; then
+        id=$(basename "$(readlink "$programs/current")")
+    else
+        id=$(cat "$next/version")
+        rm -rf "${versions:?}/$id"
+        mv -T "$next/programs" "$versions/$id" || fail "The programs could not be placed."
+    fi
+    for name in "${scripts[@]}" core.zsh; do
+        mv -f "$next/$name" "$programs/$name" || fail "The scripts could not be placed."
+    done
+    for name in apps portal login; do
+        rm -rf "${programs:?}/$name"
+        mv -T "$next/$name" "$programs/$name" || fail "The files could not be placed."
+    done
+    sed "s|@SESSION@|$programs/session.sh|" "$next/euphony.desktop" > "$entry.new" &&
+        mv "$entry.new" "$entry" &&
+        ln -sfn "$programs/euphony" "$command" &&
+        ln -sfn "versions/$id" "$programs/current.new" &&
+        mv -T "$programs/current.new" "$programs/current" &&
+        sync -f "$programs" || fail "The version could not be put in place."
+    rm -rf "$next"
+    sudo -H -u "$user" "$programs/euphony" adopt "$id" ||
+        fail "The version is in place, but your account does not use it yet."
+    for version in $(sudo -H -u "$user" "$programs/euphony" surplus); do
+        [[ ! $version =~ ^[0-9][0-9a-z_-]+$ ]] || rm -rf "${versions:?}/$version"
+    done
+    echo "Installed $id. It is used after euphony restart or the next login."
+    [ ! -d "$programs-login" ] || "$programs/login/setup" install ||
+        fail "The login screen keeps its older version."
+}
+
+adopt() {
+    local name
+    [ -x "$versions/$1/euphony-shell" ] || fail "There is no version named '$1'."
+    mkdir -p "$store" || exit 1
+    place_apps || fail "The applications could not be added to Orbit."
+    place_files "$store/portals" "$programs"/portal/* || fail "Screen sharing could not be added."
+    for name in "${scripts[@]}" core.zsh; do
+        [ ! -e "$store/$name" ] ||
+            { ln -sfn "$programs/$name" "$store/$name.new" && mv -T "$store/$name.new" "$store/$name"; } ||
+            fail "The older scripts could not be replaced."
+    done
+    [ "$1" != "$(current)" ] || [ "$(readlink "$store/current")" != "$versions/$1" ] || return 0
+    point_to "$1" && record "$1 installed"
+}
+
+surplus() {
+    local count=0 good=0 version running
+    running=$(cat "$run/version" 2> /dev/null)
     for version in $(list); do
         count=$((count + 1))
-        if [ -e "$versions/$version/healthy" ]; then
+        if [ -e "$store/healthy/$version" ]; then
             good=$((good + 1))
             [ "$good" -gt 2 ] || continue
         fi
-        [ "$version" != "$running" ] || continue
-        [ "$count" -le "$kept" ] || rm -r "${versions:?}/$version"
+        [ "$version" != "$running" ] && [ "$version" != "$(current)" ] || continue
+        [ "$count" -le "$kept" ] || echo "$version"
     done
-    echo "Saved as $id. It is used after euphony restart or the next login."
+}
+
+remove() {
+    needs_root
+    rm -rf "$programs"
+    rm -f "$command" "$entry"
+    echo "Euphony is gone from the login screen. Your settings and the log are still there."
 }
 
 fall_back() {
     local version
-    touch "$versions/$1/broken" 2> /dev/null
-    rm -f "$versions/$1/healthy"
+    mkdir -p "$store/broken" && touch "$store/broken/$1"
+    rm -f "$store/healthy/$1"
     for version in $(list); do
-        if [ "$version" != "$1" ] && [ -e "$versions/$version/healthy" ]; then
+        if [ "$version" != "$1" ] && [ -e "$store/healthy/$version" ]; then
             point_to "$version" || return 1
             record "$1 kept crashing, back to $version"
             echo "$version"
@@ -214,7 +297,7 @@ back() {
     local version now
     now=$(current)
     for version in $(list); do
-        if [[ $version < $now ]] && [ -e "$versions/$version/healthy" ]; then
+        if [[ $version < $now ]] && [ -e "$store/healthy/$version" ]; then
             use "$version"
             return
         fi
@@ -223,9 +306,9 @@ back() {
 }
 
 use() {
-    [ -n "$1" ] && [ -x "$versions/$1/euphony-shell" ] || fail "There is no version named '$1'."
+    [ -n "$1" ] && [[ $1 != */* ]] && [ -x "$versions/$1/euphony-shell" ] || fail "There is no version named '$1'."
     point_to "$1" || fail "The version could not be changed."
-    rm -f "$versions/$1/broken"
+    rm -f "$store/broken/$1"
     record "changed to $1"
     if process wm euphony-shell > /dev/null; then
         restart
@@ -277,8 +360,9 @@ unlock() {
 }
 
 case $1 in
-    updates | unlock | status | save | restart | back | login | dismiss) "$1" ;;
-    use | call) "$1" "$2" ;;
+    updates | unlock | status | save | surplus | restart | back | login | dismiss | remove) "$1" ;;
+    use | call | adopt) "$1" "$2" ;;
+    install) install_ready ;;
     fall-back) fall_back "$2" ;;
-    *) fail "Usage: euphony status | updates | unlock | restart | back | login | use VERSION | call DESKTOP | dismiss | save" ;;
+    *) fail "Usage: euphony status | updates | unlock | restart | back | login | use VERSION | call DESKTOP | dismiss | save | install | remove" ;;
 esac

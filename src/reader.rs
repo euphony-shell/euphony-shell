@@ -20,6 +20,7 @@ use crate::{
     letters::{joins, width},
     mono::{Face, Ink, Mono},
     pages::{self, Page, Refusal, Stamp},
+    paths::shown,
     question::Question,
     scroll::Scroll,
     sheet::{Frame, Sheet},
@@ -342,7 +343,7 @@ impl Reader {
     }
 
     fn name(&mut self) {
-        let name = self.file.file_name().unwrap_or_default().to_string_lossy();
+        let name = shown(self.file.file_name().unwrap_or_default());
         self.title = Some(match (self.cut, self.marked) {
             (true, _) => format!("{name} (only the first 16 MB)"),
             (_, true) => format!("{name} (edited)"),
@@ -917,7 +918,7 @@ impl App for Reader {
 
     fn draw(&self, sheet: &mut Sheet) {
         let whole = [0.0, 0.0, self.size.0, self.size.1];
-        sheet.panel(whole, 0.0, ground(self.awake.value), 1.0);
+        sheet.ground(whole, 0.0, ground(self.awake.value));
         let shown = self.shown.value.clamp(0.0, 1.0);
         if let Some(words) = self.trouble {
             let look = style(14.0, Weight::MEDIUM, theme().muted, Align::Center);
@@ -993,6 +994,20 @@ impl App for Reader {
 
     fn closed(&self) -> bool {
         self.closed
+    }
+
+    fn keeps_drafts(&self) -> bool {
+        true
+    }
+
+    fn set_aside(&mut self) {
+        if self.closed || !self.draft.is_changed() {
+            return;
+        }
+        let text = self.draft.text().to_owned();
+        if let Err(error) = pages::rescue(&self.file, text, self.old) {
+            eprintln!("the unsaved words are lost: {error}");
+        }
     }
 
     fn may_close(&mut self) -> bool {

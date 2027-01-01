@@ -81,7 +81,8 @@ impl Style {
             let files = font.files.iter();
             lines.extend(files.map(|file| format!("font-file = {}", file.display())));
         }
-        lists::write_to(file, &lines)
+        let strange = |line: &str| !Self::parse(&[line.to_owned()]).1.is_empty();
+        lists::renew(file, &lines, strange)
     }
 
     fn parse(lines: &[String]) -> (Self, Vec<&str>) {

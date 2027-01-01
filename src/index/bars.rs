@@ -9,6 +9,7 @@ use crate::{
     config::{INK_CHOSEN, INK_HEAT, INK_LINE, INK_REST, Rgba},
     folder::Order,
     leaf::{Column, EDGE, Leaf, NAME_LEFT, columns},
+    paths::shown,
     rooms::{Room, name_of},
     sheet::{Frame, Sheet},
     spring::Spring,
@@ -134,7 +135,7 @@ fn arrow((x, y): Point, turn: f32) -> Option<Outline> {
 
 fn ways(folder: &Path) -> Vec<&Path> {
     let names_itself = |folder: &Path| {
-        let own = folder.file_name().map(|name| name.to_string_lossy());
+        let own = folder.file_name().map(shown);
         own.is_none_or(|own| own != name_of(folder))
     };
     let mut ways = Vec::new();
@@ -378,10 +379,11 @@ impl Index {
         let ground = self.ground();
         let near = |hidden: f32| (hidden / 20.0).clamp(0.0, 1.0);
         let (above, below) = (near(leaf.scroll.offset()), near(leaf.scroll.below()));
+        let mist = theme().glass.mist();
         let (step, count) = FADE;
         for place in 0..count {
             let away = step * place as f32;
-            let strength = 1.0 - (place as f32 + 0.5) / count as f32;
+            let strength = (1.0 - (place as f32 + 0.5) / count as f32) * mist;
             let top = [x, y + away, width, step];
             let bottom = [x, y + height - away - step, width, step];
             sheet.panel(top, 0.0, ground, strength * above);

@@ -27,12 +27,11 @@ is_installed() {
 }
 
 install_all() {
-    local user home from file
+    local user from file
     user=$(account) || exit 1
-    home=$(getent passwd "$user" | cut -d: -f6)
-    from=$home/.local/share/euphony/current
+    from=$root/usr/local/lib/euphony/current
     for file in euphony-shell euphony-ui; do
-        [ -x "$from/$file" ] || fail "Save a build first: wm/euphony save"
+        [ -x "$from/$file" ] || fail "Install Euphony first: sudo wm/euphony install"
     done
     bash -n "$here/start" || fail "The start script is damaged, nothing was installed."
     getent passwd "$greeter" > /dev/null || fail "There is no $greeter here."
@@ -49,7 +48,8 @@ install_all() {
         install -d -m 755 -o "$greeter" "$data/state" || fail "The files could not be placed."
     sudo -H -u "$user" env EUPHONY_LOGIN_LOOK="$data/euphony" \
         "$programs/euphony-ui" login dress || fail "The look could not be copied."
-    echo "Installed for $user. The daily login screen is unchanged until: setup on"
+    echo "The login screen of $user is installed."
+    [ -e "$switch" ] || echo "It is not used until: setup on"
 }
 
 turn_on() {

@@ -3,7 +3,7 @@ use std::{
     fs::{self, DirBuilder, File},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::{
@@ -33,15 +33,15 @@ fn on_a_drive() -> String {
 
 impl Can {
     fn open(place: PathBuf, top: Option<PathBuf>) -> io::Result<Self> {
-        for folder in ["files", "info"] {
+        let folders = ["files", "info"].map(|folder| place.join(folder));
+        let known = [&place, &folders[0], &folders[1]];
+        if known.into_iter().any(|folder| folder.is_symlink()) {
+            return Err(io::Error::other("this Trash is somewhere else"));
+        }
+        for folder in folders {
             let mut builder = DirBuilder::new();
             builder.recursive(true).mode(0o700);
-            builder.create(place.join(folder))?;
-        }
-        if place.symlink_metadata()?.is_symlink() {
-            return Err(io::Error::other(
-                "the Trash of this drive is somewhere else",
-            ));
+            builder.create(folder)?;
         }
         Ok(Self { place, top })
     }
@@ -144,8 +144,19 @@ impl Trash {
         let can = Can::of(kept)?;
         let note = fs::read_to_string(can.note(kept.file_name()?.as_ref())).ok()?;
         let place = note.lines().find_map(|line| line.strip_prefix("Path="))?;
-        let place = can.top.unwrap_or_default().join(decode(place));
-        place.is_absolute().then_some(place)
+        let place = decode(place);
+        let climbs = |part: Component| part == Component::ParentDir;
+        if place.is_relative() != can.top.is_some() || place.components().any(climbs) {
+            return None;
+        }
+        let Some(top) = can.top else {
+            return Some(place);
+        };
+        let place = top.join(place);
+        let top = fs::canonicalize(top).ok()?;
+        let folder = fs::canonicalize(place.parent()?);
+        let away = folder.is_ok_and(|folder| !folder.starts_with(top));
+        (!away).then_some(place)
     }
 
     pub fn forget(&self, kept: &Path) {
@@ -228,6 +239,49 @@ mod tests {
         assert!(!home.join("letters").exists());
         assert_eq!(fs::read_dir(home.join("Trash/info")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(trash.files()).unwrap().count(), 0);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_drive_only_gives_back_to_itself() {
+        let (home, trash) = room("drive");
+        let drive = home.join("drive");
+        let place = drive.join(on_a_drive());
+        for folder in ["files", "info"] {
+            fs::create_dir_all(place.join(folder)).unwrap();
+        }
+        fs::create_dir(drive.join("songs")).unwrap();
+        symlink(home.join("letters"), drive.join("way")).unwrap();
+        let kept = place.join("files/a");
+        let letters = home.join("letters");
+        let away = letters.join("a").display().to_string();
+        for (told, wanted) in [
+            ("songs/a", Some(drive.join("songs/a"))),
+            ("gone/a", Some(drive.join("gone/a"))),
+            ("../letters/a", None),
+            ("songs/%2E%2E/%2E%2E/letters/a", None),
+            ("way/a", None),
+            (&away, None),
+        ] {
+            let note = format!("[Trash Info]\nPath={told}\n");
+            fs::write(place.join("info/a.trashinfo"), note).unwrap();
+            assert_eq!(trash.origin(&kept), wanted, "{told}");
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_trash_that_leads_away_is_left_alone() {
+        let (home, _) = room("away");
+        let place = home.join("Trash");
+        symlink(home.join("letters"), &place).unwrap();
+        assert!(Can::open(place.clone(), None).is_err());
+        assert_eq!(fs::read_dir(home.join("letters")).unwrap().count(), 1);
+        fs::remove_file(&place).unwrap();
+        fs::create_dir(&place).unwrap();
+        symlink(home.join("letters"), place.join("files")).unwrap();
+        assert!(Can::open(place.clone(), None).is_err());
+        assert!(!place.join("info").exists());
         fs::remove_dir_all(home).unwrap();
     }
 

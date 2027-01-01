@@ -4,11 +4,11 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
 use crate::{
     config::{LOCK_WALLPAPER_FILE, WALLPAPER_FILE, WALLPAPER_LARGEST, WALLPAPER_LEAST},
+    confined::confined,
     lists,
     places::Area,
     thumbs::CAREFULLY,
@@ -104,7 +104,8 @@ pub fn hang(picture: &Path, size: (u32, u32), file: &Path) -> io::Result<()> {
     let written = File::create(&draft).and_then(|mut file| {
         writeln!(file, "{MARK} {} {} {}", size.0, size.1, name.len())?;
         file.write_all(name)?;
-        file.write_all(&pixels)
+        file.write_all(&pixels)?;
+        file.sync_all()
     });
     written
         .and_then(|()| fs::rename(&draft, file))
@@ -127,15 +128,12 @@ pub fn cover(picture: &Path, (width, height): (u32, u32), way: &str) -> io::Resu
         "scale={width}:{height}:force_original_aspect_ratio=increase:\
          flags={way},crop={width}:{height}"
     );
-    let made = Command::new(CAREFULLY[0])
-        .args(&CAREFULLY[1..])
+    let made = confined(&CAREFULLY, picture, None)
         .args(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"])
         .args(["-protocol_whitelist", "file", "-threads", "1", "-i"])
         .arg(address)
         .args(["-frames:v", "1", "-filter_threads", "1", "-vf", &fit])
         .args(["-threads", "1", "-pix_fmt", "bgr0", "-f", "rawvideo", "-"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()?;
     let whole = made.stdout.len() == width as usize * height as usize * 4;
     if made.status.success() && whole {

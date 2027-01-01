@@ -16,8 +16,10 @@ use euphony_ui::{
     },
     frames::Frames,
     front::{Front, Order, Spot, View},
+    glass::{self, Panes},
     greeter::{self, Greeter, Session},
     image::Image,
+    material::{self, Place},
     music::{self, Track, Wish},
     pam::{Pam, Verdict},
     power::Power,
@@ -29,11 +31,13 @@ use euphony_ui::{
     spring::FrameClock,
     style,
     text::{Text, capitalized},
-    theme, vitals,
+    theme::{self, Theme},
+    vitals,
     wallpaper::{self, QUICK, Wallpaper},
     wayland_handlers,
 };
 use smithay_client_toolkit::{
+    background_effect::{BackgroundEffectHandler, BackgroundEffectState},
     compositor::{CompositorState, FrameCallbackData},
     output::OutputState,
     reexports::{
@@ -100,6 +104,7 @@ struct Screen {
     output: wl_output::WlOutput,
     lock: SessionLockSurface,
     backdrop: Backdrop,
+    panes: Panes,
     content: Content,
     haze: Option<Haze>,
     album: Option<Haze>,
@@ -119,6 +124,7 @@ struct Locker {
     shm: Shm,
     compositor: CompositorState,
     stage: Stage,
+    effects: BackgroundEffectState,
     modifiers: Option<WpAlphaModifierV1>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -278,7 +284,6 @@ pub fn login() -> Result<(), Box<dyn Error>> {
 }
 
 fn run(checker: Checker, user: String, account: String) -> Result<(), Box<dyn Error>> {
-    theme::set(theme::load());
     settings::follow_clock();
     let style = style::wear();
     let profile = Profile::ours();
@@ -294,6 +299,12 @@ fn run(checker: Checker, user: String, account: String) -> Result<(), Box<dyn Er
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<Locker> = events.handle();
+    let effects = glass::look_for(&globals, &queue, Place::Lock);
+    let horizon = theme::load_for(material::here().map(|_| Place::Horizon));
+    theme::set(Theme {
+        panel: horizon.panel,
+        ..theme::load()
+    });
     let mut event_loop: EventLoop<Locker> = EventLoop::try_new()?;
     let handle = event_loop.handle();
     WaylandSource::new(connection.clone(), events).insert(handle.clone())?;
@@ -343,6 +354,7 @@ fn run(checker: Checker, user: String, account: String) -> Result<(), Box<dyn Er
 
     let time = LocalTime::now().ok_or("the time is unknown")?;
     let mut front = Front::new(name, time);
+    front.follow_horizon(horizon.glass);
     front.set_face(profile.as_ref().and_then(Profile::face));
     front.set_charge(vitals::charge());
     if let Some((sessions, chosen)) = porch {
@@ -356,6 +368,7 @@ fn run(checker: Checker, user: String, account: String) -> Result<(), Box<dyn Er
         shm: Shm::bind(&globals, &queue)?,
         compositor,
         stage,
+        effects,
         modifiers: globals.bind(&queue, 1..=1, Silent).ok(),
         pointer: None,
         keyboard: None,
@@ -449,6 +462,7 @@ impl Locker {
         Screen {
             output,
             backdrop,
+            panes: Panes::new(&self.effects, &content.surface, queue),
             content,
             haze,
             album,
@@ -636,10 +650,10 @@ impl Locker {
             .show(&self.queue, [0, 0, width, height], self.front.shade());
         let mut marks = Vec::with_capacity(screen.shown.len());
         let target = Target::Marks(&mut marks);
-        self.front.draw(
-            &mut Sheet::new(target, &mut self.text, &mut self.lines, screen.size),
-            view,
-        );
+        let mut sheet = Sheet::new(target, &mut self.text, &mut self.lines, screen.size);
+        self.front.draw(&mut sheet, view);
+        let panes = std::mem::take(&mut sheet.panes);
+        screen.panes.show(&self.compositor, panes);
         marks.sort_unstable();
         let changed = difference(&screen.shown, &marks);
         let surface = &screen.content.surface;
@@ -738,6 +752,23 @@ impl Locker {
         }
     }
 
+    fn hold_line(&mut self, surface: &wl_surface::WlSurface, at: (f64, f64)) {
+        let screen = self.screens.iter().find(|screen| {
+            screen.lock.wl_surface() == surface || screen.content.surface == *surface
+        });
+        if let Some(view) = screen.and_then(|screen| screen.view.as_ref()) {
+            self.front.hold_line(view, at.0 as f32);
+            self.dirty = true;
+        }
+    }
+
+    fn release_line(&mut self) {
+        if let Some(wish) = self.front.release_line() {
+            let _ = self.music.send(wish);
+            self.dirty = true;
+        }
+    }
+
     fn on_scroll(&mut self, scroll: &AxisScroll) {
         let steps = if scroll.value120 != 0 {
             scroll.value120 as f32 / 120.0
@@ -774,6 +805,14 @@ fn large_art(path: &std::path::Path) -> Option<Image> {
         width: LOCK_ART as usize,
         height: LOCK_ART as usize,
     })
+}
+
+impl BackgroundEffectHandler for Locker {
+    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
+        &mut self.effects
+    }
+
+    fn update_capabilities(&mut self) {}
 }
 
 impl SessionLockHandler for Locker {
@@ -844,14 +883,28 @@ impl PointerHandler for Locker {
             let spot = self.spot(&event.surface, event.position);
             match &event.kind {
                 PointerEventKind::Motion { .. } => {
-                    self.dirty |= self.front.point(spot);
+                    if self.front.holds_line() {
+                        self.hold_line(&event.surface, event.position);
+                    } else {
+                        self.dirty |= self.front.point(spot);
+                    }
                     if self.sways {
                         self.follow(&event.surface, event.position);
                     }
                 }
                 PointerEventKind::Axis { vertical, .. } => self.on_scroll(vertical),
-                PointerEventKind::Leave { .. } => self.dirty |= self.front.point(None),
+                PointerEventKind::Leave { .. } => {
+                    self.release_line();
+                    self.dirty |= self.front.point(None);
+                }
+                PointerEventKind::Release { button, .. } if *button == BTN_LEFT => {
+                    self.release_line();
+                    self.dirty |= self.front.point(spot);
+                }
                 PointerEventKind::Press { button, .. } if *button == BTN_LEFT => {
+                    if spot == Some(Spot::Line) {
+                        self.hold_line(&event.surface, event.position);
+                    }
                     if let Some(spot) = spot {
                         match self.front.press(spot) {
                             Some(Order::Music(wish)) => {

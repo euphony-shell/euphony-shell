@@ -7,7 +7,10 @@ use std::{
     path::Path,
 };
 
-use crate::kinds::{FOLDER, Kind, Kinds, LOST, ODD};
+use crate::{
+    kinds::{FOLDER, Kind, Kinds, LOST, ODD},
+    paths::shown,
+};
 
 const UNITS: [&str; 5] = ["KB", "MB", "GB", "TB", "PB"];
 
@@ -52,7 +55,7 @@ unsafe extern "C" {
 
 impl Entry {
     pub fn words(&self) -> Cow<'_, str> {
-        self.name.to_string_lossy()
+        shown(&self.name)
     }
 
     pub fn hidden(&self) -> bool {

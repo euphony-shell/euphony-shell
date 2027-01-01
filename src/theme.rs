@@ -6,6 +6,8 @@ use crate::{
         Rgba, THEME_FILE,
     },
     lists,
+    material::{self, Glass, PLAIN, Place},
+    settings,
 };
 
 pub type Rgb = [u8; 3];
@@ -26,6 +28,7 @@ pub struct Theme {
     pub card: Rgba,
     pub line: Rgba,
     pub corners: f32,
+    pub glass: Glass,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -55,6 +58,7 @@ pub const READY: [(&str, [Rgb; 3]); 9] = [
     ("Daybreak", [[122, 79, 208], [244, 241, 248], [34, 26, 46]]),
     ("Paper", [[168, 76, 40], [247, 241, 231], [42, 33, 27]]),
 ];
+const MUTED_ON_GLASS: f32 = 0.45;
 const SOLID: u8 = 255;
 
 static CURRENT: RwLock<Option<Theme>> = RwLock::new(None);
@@ -71,9 +75,17 @@ pub fn set(theme: Theme) {
 }
 
 pub fn load() -> Theme {
+    load_for(material::here())
+}
+
+pub fn load_for(place: Option<Place>) -> Theme {
     let file = lists::locate(THEME_FILE);
     let choices = file.and_then(|file| Choices::read(&file));
-    choices.unwrap_or(DEFAULT).theme()
+    let theme = choices.unwrap_or(DEFAULT).theme();
+    match place {
+        Some(place) => theme.behind(Glass::chosen(&settings::load().finish, place)),
+        None => theme,
+    }
 }
 
 pub fn blend(from: Theme, to: Theme, share: f32) -> Theme {
@@ -94,6 +106,7 @@ pub fn blend(from: Theme, to: Theme, share: f32) -> Theme {
         card: color(|theme| theme.card),
         line: color(|theme| theme.line),
         corners: from.corners + (to.corners - from.corners) * share,
+        glass: from.glass.blend(to.glass, share),
     }
 }
 
@@ -157,6 +170,20 @@ pub fn code([r, g, b]: Rgb) -> String {
 }
 
 impl Theme {
+    pub fn behind(self, glass: Glass) -> Self {
+        if glass.is_plain() {
+            return Self { glass, ..self };
+        }
+        let [r, g, b, _] = self.panel;
+        let panel = [r, g, b, (glass.veil * 255.0).round() as u8];
+        Self {
+            panel,
+            muted: shade(self.muted, self.text, MUTED_ON_GLASS),
+            glass,
+            ..self
+        }
+    }
+
     pub fn buttons(&self, awake: f32) -> [Rgba; 3] {
         let asleep = shade(self.muted, self.title_active, BUTTON_ASLEEP);
         BUTTON_SHADES.map(|depth| {
@@ -201,7 +228,7 @@ impl Choices {
     }
 
     pub fn save(self, file: &Path) -> io::Result<()> {
-        lists::write_to(
+        lists::renew(
             file,
             &[
                 format!("accent = {}", code(self.accent)),
@@ -210,6 +237,7 @@ impl Choices {
                 format!("opacity = {}", self.opacity),
                 format!("corners = {}", self.corners),
             ],
+            |_| true,
         )
     }
 
@@ -270,6 +298,7 @@ impl Choices {
             card,
             line: solid(shade(text, self.accent, 0.3)),
             corners: f32::from(self.corners),
+            glass: PLAIN,
         }
     }
 }

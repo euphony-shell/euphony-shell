@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use euphony_ui::{
     config::COLLAPSED,
+    places::with_horizon,
     style::{pace, seat},
 };
 use smithay::{
@@ -36,6 +37,7 @@ pub struct Flight {
     pub window: Window,
     pub place: Rectangle<i32, Logical>,
     screen: String,
+    home: String,
     notch: Point<f64, Logical>,
     route: Route,
     locking: bool,
@@ -74,6 +76,10 @@ impl Flight {
         self.screen == output.name()
     }
 
+    pub fn passes(&self, output: &Output) -> bool {
+        self.is_on(output) || self.home != self.screen
+    }
+
     pub fn progress(&self) -> f64 {
         self.progress
     }
@@ -105,7 +111,13 @@ impl Flight {
 
     fn stretch(&self) -> f64 {
         let usual = FLIGHT_SECONDS * (SWALLOWED - LAUNCHED);
-        (self.route.length() / STAR_SPEED / usual).max(1.0)
+        let length = self.route.length();
+        let length = if self.locking {
+            length.min(LOCK_ROUTE)
+        } else {
+            length
+        };
+        (length / STAR_SPEED / usual).max(1.0)
     }
 
     fn path(&self, progress: f64) -> Point<f64, Logical> {
@@ -208,20 +220,6 @@ impl Stars {
             .chain(leaving.map(|flight| &flight.window))
     }
 
-    pub fn count_on(&self, screen: &str) -> usize {
-        self.minimized
-            .iter()
-            .filter(|minimized| minimized.screen == screen && !self.flying(&minimized.window))
-            .count()
-    }
-
-    pub fn latest_on(&self, screen: &str) -> Option<Window> {
-        self.minimized
-            .iter()
-            .rfind(|minimized| minimized.screen == screen)
-            .map(|minimized| minimized.window.clone())
-    }
-
     pub fn forget(&mut self, window: &Window) {
         self.minimized
             .retain(|minimized| &minimized.window != window);
@@ -282,7 +280,63 @@ impl Stars {
     }
 }
 
+type Landing = (String, Point<f64, Logical>, Rectangle<i32, Logical>);
+
+fn apart(from: Rectangle<i32, Logical>, to: Rectangle<i32, Logical>) -> i64 {
+    let gap = middle(from) - middle(to);
+    (gap.x * gap.x + gap.y * gap.y) as i64
+}
+
 impl Euphony {
+    fn horizons(&self) -> Vec<Output> {
+        let outputs: Vec<&Output> = self.space.outputs().collect();
+        let names: Vec<String> = outputs.iter().map(|output| output.name()).collect();
+        let main = self.choices.main_screen.as_deref();
+        let chosen = with_horizon(&self.choices.without_horizon, main, &names);
+        let chosen = outputs.into_iter().zip(chosen).filter(|(_, on)| *on);
+        chosen.map(|(output, _)| output.clone()).collect()
+    }
+
+    pub fn has_horizon(&self, output: &Output) -> bool {
+        self.horizons().contains(output)
+    }
+
+    fn horizon_for(&self, output: &Output) -> Option<Output> {
+        let horizons = self.horizons();
+        if horizons.contains(output) {
+            return Some(output.clone());
+        }
+        let here = self.space.output_geometry(output)?;
+        horizons
+            .into_iter()
+            .min_by_key(|other| Some(apart(here, self.space.output_geometry(other)?)))
+    }
+
+    pub fn is_served(&self, output: &Output, horizon: &Output) -> bool {
+        self.horizon_for(output).as_ref() == Some(horizon)
+    }
+
+    pub fn stars_on(&self, horizon: &Output) -> impl Iterator<Item = &Window> {
+        let screens: Vec<String> = self
+            .space
+            .outputs()
+            .filter(|output| self.is_served(output, horizon))
+            .map(Output::name)
+            .collect();
+        self.stars
+            .minimized
+            .iter()
+            .filter(move |minimized| screens.contains(&minimized.screen))
+            .map(|minimized| &minimized.window)
+    }
+
+    fn landing(&self, output: &Output, besides: &Window) -> Option<Landing> {
+        let home = self.horizon_for(output)?;
+        let area = self.space.output_geometry(output)?;
+        let whole = area.merge(self.space.output_geometry(&home)?);
+        Some((home.name(), self.notch_on(&home, besides)?, whole))
+    }
+
     pub fn fly_for_lock(&mut self, leaving: bool) {
         let now: Duration = self.clock.now().into();
         self.stars
@@ -305,14 +359,11 @@ impl Euphony {
                 .take(LOCK_FLIGHTS)
                 .cloned()
                 .collect();
-            let Some(area) = self.space.output_geometry(&output) else {
-                continue;
-            };
             let mut notches = None;
             for (turn, window) in windows.into_iter().enumerate() {
-                let (Some(place), Some(notch)) = (
+                let (Some(place), Some((home, notch, area))) = (
                     self.space.element_geometry(&window),
-                    self.notch_on(&output, &window),
+                    self.landing(&output, &window),
                 ) else {
                     continue;
                 };
@@ -321,6 +372,7 @@ impl Euphony {
                     window,
                     place,
                     screen: output.name(),
+                    home: home.clone(),
                     notch,
                     route,
                     locking: true,
@@ -328,10 +380,10 @@ impl Euphony {
                     leaving,
                     at: now + LOCK_STAGGER * turn as u32,
                 });
-                notches = Some(notch);
+                notches = Some((home, notch));
             }
-            if let Some(notch) = notches.filter(|_| !leaving) {
-                self.ripple(output.name(), notch);
+            if let Some((home, notch)) = notches.filter(|_| !leaving) {
+                self.ripple(home, notch);
             }
         }
     }
@@ -356,9 +408,9 @@ impl Euphony {
         let Some(output) = self.screen_of(window) else {
             return;
         };
-        let (Some(place), Some(notch), Some(area)) = (
+        let (Some(place), Some((home, notch, whole)), Some(area)) = (
             self.space.element_geometry(window),
-            self.notch_on(&output, window),
+            self.landing(&output, window),
             self.space.output_geometry(&output),
         ) else {
             return;
@@ -374,11 +426,12 @@ impl Euphony {
             flight.leaving = true;
             flight.locking = false;
         } else {
-            let route = self.stars.route(place, notch, area, f64::INFINITY);
+            let route = self.stars.route(place, notch, whole, f64::INFINITY);
             self.stars.flights.push(Flight {
                 window: window.clone(),
                 place,
                 screen: output.name(),
+                home,
                 notch,
                 route,
                 locking: false,
@@ -425,9 +478,9 @@ impl Euphony {
             self.stars.minimized.push(minimized);
             return true;
         };
-        let (Some(area), Some(notch)) = (
+        let (Some(area), Some((home, notch, whole))) = (
             self.space.output_geometry(&output),
-            self.notch_on(&output, window),
+            self.landing(&output, window),
         ) else {
             return true;
         };
@@ -449,11 +502,12 @@ impl Euphony {
             flight.advance(now);
             flight.leaving = false;
         } else {
-            let route = self.stars.route(place, notch, area, f64::INFINITY);
+            let route = self.stars.route(place, notch, whole, f64::INFINITY);
             self.stars.flights.push(Flight {
                 window: window.clone(),
                 place,
                 screen: output.name(),
+                home: home.clone(),
                 notch,
                 route,
                 locking: false,
@@ -461,7 +515,7 @@ impl Euphony {
                 leaving: false,
                 at: now,
             });
-            self.ripple(output.name(), notch);
+            self.ripple(home, notch);
         }
         self.focus(Some(window.clone()));
         true
@@ -489,7 +543,7 @@ impl Euphony {
             let before = flight.progress;
             flight.advance(now);
             if flight.leaving && before < SWALLOWED && flight.progress >= SWALLOWED {
-                arrived.push((flight.screen.clone(), flight.notch));
+                arrived.push((flight.home.clone(), flight.notch));
             }
             !flight.rests() || (flight.locking && flight.leaving && locked)
         });

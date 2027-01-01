@@ -13,7 +13,7 @@ use smithay::{
     xwayland::X11Surface,
 };
 
-use crate::{clients::surface_of, state::Euphony};
+use crate::{clients::surface_of, inlay, state::Euphony};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyFocus {
@@ -23,6 +23,9 @@ pub enum KeyFocus {
 
 impl KeyFocus {
     pub fn of(window: &Window) -> Option<Self> {
+        if let Some((x11, surface)) = inlay::typing(window) {
+            return Some(Self::X11(Box::new(x11), surface));
+        }
         let surface = surface_of(window)?;
         Some(match window.x11_surface() {
             Some(x11) => Self::X11(Box::new(x11.clone()), surface),

@@ -1,7 +1,11 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    fs::read_to_string,
+    fs::{self, File, read_to_string},
+    io,
+    os::fd::AsFd,
+    path::Path,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -12,7 +16,7 @@ use smithay::{
     utils::{Clock, Monotonic},
 };
 
-use crate::state::Euphony;
+use crate::{config::LONGEST_LOG, state::Euphony};
 
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(100);
@@ -134,6 +138,27 @@ pub fn weigh() {
         sum_of(&sums, "SwapPss:"),
         held_by(&maps, "/dev/nvidiactl")
     );
+    trim_log();
+}
+
+fn trim_log() {
+    thread::spawn(|| {
+        let log = io::stderr().as_fd().try_clone_to_owned();
+        let place = fs::read_link("/proc/self/fd/2");
+        let trimmed = log.and_then(|log| trim(&log.into(), &place?, LONGEST_LOG));
+        if let Err(error) = trimmed {
+            eprintln!("the log keeps growing: {error}");
+        }
+    });
+}
+
+fn trim(log: &File, place: &Path, longest: u64) -> io::Result<()> {
+    let facts = log.metadata()?;
+    if !facts.is_file() || facts.len() <= longest {
+        return Ok(());
+    }
+    fs::copy(place, place.with_added_extension("old"))?;
+    log.set_len(0)
 }
 
 fn sum_of(sums: &str, name: &str) -> u64 {
@@ -168,7 +193,28 @@ fn apps(state: &Euphony, output: &Output) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+
+    #[test]
+    fn a_long_log_is_kept_once_and_begun_again() {
+        let folder = std::env::temp_dir().join(format!("euphony-log-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let place = folder.join("shell.log");
+        let open = || File::options().append(true).create(true).open(&place);
+        let (mut log, mut other) = (open().unwrap(), open().unwrap());
+        log.write_all(b"first\n").unwrap();
+        trim(&log, &place, 6).unwrap();
+        assert_eq!(fs::read(&place).unwrap(), b"first\n");
+        other.write_all(b"second\n").unwrap();
+        trim(&log, &place, 6).unwrap();
+        other.write_all(b"third\n").unwrap();
+        assert_eq!(fs::read(&place).unwrap(), b"third\n");
+        let old = fs::read(folder.join("shell.log.old")).unwrap();
+        assert_eq!(old, b"first\nsecond\n");
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn weighs_what_the_system_reports() {

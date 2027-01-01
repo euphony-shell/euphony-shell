@@ -1,6 +1,11 @@
 use std::{
     io,
-    process::Child,
+    os::{
+        fd::{AsRawFd, BorrowedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    process::{Child, Command},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,7 +17,10 @@ use smithay::{
             generic::Generic,
             timer::{TimeoutAction, Timer},
         },
-        rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open},
+        rustix::{
+            io::{FdFlags, fcntl_setfd},
+            process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open},
+        },
         wayland_server::{Client, DisplayHandle, Resource},
     },
     utils::SERIAL_COUNTER,
@@ -23,12 +31,11 @@ use smithay::{
 use crate::{
     clients::{close, x11_of},
     config::{
-        CLOSE_PATIENCE, COMPONENTS, CRASH_MEMORY, CRASHES_ALLOWED, LOCKER, LOGIN_CRASHES,
-        OWN_LOCK_CRASHES, PANEL_PATIENCE, RETURN_DELAY,
+        CLOSE_PATIENCE, COMPONENTS, CRASH_MEMORY, CRASHES_ALLOWED, LOCKER, LOCKER_RETRY,
+        LOGIN_CRASHES, OWN_LOCK_CRASHES, PANEL_PATIENCE, RETURN_DELAY,
     },
     lock::locker_look,
-    previews::trusted,
-    state::Euphony,
+    state::{Euphony, Visitor, is_trusted},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,9 +120,13 @@ impl Guard {
     }
 }
 
-fn return_delay(crashes: usize) -> Option<Duration> {
+fn return_delay(ward: Ward, crashes: usize) -> Option<Duration> {
     let earlier = u32::try_from(crashes).ok()?.checked_sub(1)?;
-    (crashes <= CRASHES_ALLOWED).then(|| RETURN_DELAY * 2_u32.pow(earlier))
+    match ward {
+        _ if crashes <= CRASHES_ALLOWED => Some(RETURN_DELAY * 2_u32.pow(earlier)),
+        Ward::Locker => Some(LOCKER_RETRY),
+        Ward::Components => None,
+    }
 }
 
 fn end(pid: i32) -> io::Result<()> {
@@ -140,23 +151,20 @@ impl Euphony {
         watched.gave_up = false;
         if let Err(error) = self.watch(ward) {
             eprintln!("cannot start {}: {error}", ward.name());
-            self.guard.watched_mut(ward).gave_up = true;
-            self.lock.stop_waiting();
+            match ward {
+                Ward::Components => self.guard.components.gave_up = true,
+                Ward::Locker => {
+                    self.stay_covered();
+                    self.bring_back(ward);
+                }
+            }
         }
     }
 
     fn watch(&mut self, ward: Ward) -> io::Result<()> {
-        let crashes = self.guard.watched(ward).crashes.len();
         let child = match ward {
             Ward::Components => self.command(COMPONENTS).spawn()?,
-            Ward::Locker if self.login.is_some() => {
-                self.command(COMPONENTS).arg("login").spawn()?
-            }
-            Ward::Locker if crashes < OWN_LOCK_CRASHES => {
-                let own = self.command(COMPONENTS).arg("lock").spawn();
-                own.or_else(|_| self.spare_locker())?
-            }
-            Ward::Locker => self.spare_locker()?,
+            Ward::Locker => self.start_locker()?,
         };
         let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
         self.guard.watched_mut(ward).child = Some(child);
@@ -174,8 +182,42 @@ impl Euphony {
         Ok(())
     }
 
-    fn spare_locker(&self) -> io::Result<Child> {
-        self.command(LOCKER).args(locker_look()).spawn()
+    fn start_locker(&mut self) -> io::Result<Child> {
+        let (ours, theirs) = UnixStream::pair()?;
+        self.display
+            .insert_client(ours, Arc::new(Visitor::locker()))?;
+        if self.login.is_some() {
+            return self
+                .locker_command(COMPONENTS, &theirs)
+                .arg("login")
+                .spawn();
+        }
+        let own = (self.guard.locker.crashes.len() < OWN_LOCK_CRASHES)
+            .then(|| {
+                let mut command = self.locker_command(COMPONENTS, &theirs);
+                command.arg("lock").spawn().ok()
+            })
+            .flatten();
+        match own {
+            Some(child) => Ok(child),
+            None => self
+                .locker_command(LOCKER, &theirs)
+                .args(locker_look())
+                .spawn(),
+        }
+    }
+
+    fn locker_command(&self, program: &str, socket: &UnixStream) -> Command {
+        let mut command = self.command(program);
+        let socket = socket.as_raw_fd();
+        command.env("WAYLAND_SOCKET", socket.to_string());
+        unsafe {
+            command.pre_exec(move || {
+                fcntl_setfd(BorrowedFd::borrow_raw(socket), FdFlags::empty())?;
+                Ok(())
+            });
+        }
+        command
     }
 
     fn is_needed(&self, ward: Ward) -> bool {
@@ -193,7 +235,6 @@ impl Euphony {
         if ward == Ward::Locker && self.login_ended(ended.as_ref().ok().copied()) {
             return;
         }
-        let watched = self.guard.watched_mut(ward);
         match ended {
             Ok(status) if status.success() && !needed => return,
             Ok(status) => eprintln!("{program} ended: {status}"),
@@ -202,19 +243,28 @@ impl Euphony {
         if !needed {
             return;
         }
+        if ward == Ward::Locker {
+            self.stay_covered();
+        }
+        self.bring_back(ward);
+    }
+
+    fn bring_back(&mut self, ward: Ward) {
+        let program = ward.name();
+        let login = self.login.is_some();
+        let watched = self.guard.watched_mut(ward);
         watched
             .crashes
             .retain(|crash| crash.elapsed() < CRASH_MEMORY);
         watched.crashes.push(Instant::now());
-        if self.login.is_some() && watched.crashes.len() >= LOGIN_CRASHES {
+        if login && watched.crashes.len() >= LOGIN_CRASHES {
             self.failed = true;
             self.quit();
             return;
         }
-        let Some(delay) = return_delay(watched.crashes.len()) else {
+        let Some(delay) = return_delay(ward, watched.crashes.len()) else {
             eprintln!("{program} keeps ending, it is left alone until asked for");
             watched.gave_up = true;
-            self.lock.stop_waiting();
             return;
         };
         watched.returning = true;
@@ -270,7 +320,7 @@ impl Euphony {
     }
 
     fn force_close(&mut self, window: &Window) {
-        let title = self.title_of(window);
+        let name = self.app_id_of(window);
         let pid = match window.x11_surface() {
             Some(surface) => surface
                 .get_client_pid()
@@ -284,8 +334,8 @@ impl Euphony {
             ),
         };
         match end(pid.unwrap_or_default()) {
-            Ok(()) => eprintln!("ended \"{title}\", it did not answer"),
-            Err(error) => eprintln!("cannot end \"{title}\": {error}"),
+            Ok(()) => eprintln!("ended \"{name}\", it did not answer"),
+            Err(error) => eprintln!("cannot end \"{name}\": {error}"),
         }
     }
 
@@ -295,9 +345,7 @@ impl Euphony {
         };
         let timer = Timer::from_duration(PANEL_PATIENCE);
         let waiting = self.handle.insert_source(timer, move |_, _, state| {
-            let client = panel
-                .client()
-                .filter(|client| trusted(&state.display, client));
+            let client = panel.client().filter(is_trusted);
             if client.is_some() && state.commanding_panel().as_ref() == Some(&panel) {
                 let pid = process_of(&state.display, client);
                 match end(pid.unwrap_or_default()) {
@@ -319,11 +367,22 @@ mod tests {
 
     #[test]
     fn components_return_more_slowly_until_they_stop() {
-        assert_eq!(return_delay(0), None);
-        assert_eq!(return_delay(1), Some(RETURN_DELAY));
-        assert_eq!(return_delay(2), Some(RETURN_DELAY * 2));
-        assert!(return_delay(CRASHES_ALLOWED).is_some());
-        assert_eq!(return_delay(CRASHES_ALLOWED + 1), None);
+        let delay = |crashes| return_delay(Ward::Components, crashes);
+        assert_eq!(delay(0), None);
+        assert_eq!(delay(1), Some(RETURN_DELAY));
+        assert_eq!(delay(2), Some(RETURN_DELAY * 2));
+        assert!(delay(CRASHES_ALLOWED).is_some());
+        assert_eq!(delay(CRASHES_ALLOWED + 1), None);
+    }
+
+    #[test]
+    fn the_lock_screen_is_never_given_up() {
+        let delay = |crashes| return_delay(Ward::Locker, crashes);
+        assert_eq!(delay(1), Some(RETURN_DELAY));
+        assert!(delay(CRASHES_ALLOWED).is_some_and(|delay| delay <= LOCKER_RETRY));
+        for crashes in [CRASHES_ALLOWED + 1, 1000] {
+            assert_eq!(delay(crashes), Some(LOCKER_RETRY));
+        }
     }
 
     #[test]

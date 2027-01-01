@@ -17,20 +17,24 @@ use crate::{
     canvas::{Canvas, star},
     clock::LocalTime,
     config::{
-        LOCK_ALERTS, LOCK_FAREWELL, LOCK_HAZE, LOCK_HAZE_REACH, LOCK_PULL, LOCK_PULL_REST,
-        LOCK_SHADE, PLAYERS_VISIBLE, Rgba, SWAY_GLIDE,
+        COLLAPSED, LOCK_ALERTS, LOCK_FAREWELL, LOCK_HAZE, LOCK_HAZE_REACH, LOCK_PULL,
+        LOCK_PULL_REST, LOCK_SHADE, PLAYERS_VISIBLE, Rgba, SWAY_GLIDE,
         lock_motion::{
             ALERT, CARD_AWAY, CARD_IN, CHARGE, CHIPS, COVER_AWAY, COVER_BIG, DATE_AWAY, DATE_IN,
             DIGITS_AWAY, DIGITS_IN, FACE, FIELD, HAZE, LEAVING, LINES, NAME, NOTCH, PICK, PULL,
             Pace, Row, SHACKLE,
         },
     },
+    digits,
+    glass::Cut,
     image::{Image, Picture},
+    material::{Glass, PLAIN},
     music::{Track, Wish},
     notch,
     pam::Verdict,
     power::Power,
     sheet::{Frame, Sheet},
+    slider::{Slider, share_of},
     soft,
     spring::Spring,
     text::{Align, Style, Text},
@@ -39,7 +43,7 @@ use crate::{
     widgets::{circle, holds, outline, style},
 };
 
-use dial::{Dial, Pose};
+use dial::{Dial, Pose, RISE};
 use field::Field;
 use pause::Pause;
 use porch::Porch;
@@ -49,6 +53,9 @@ const GROUND: Rgba = [12, 12, 16, 255];
 const GLASS: Rgba = [20, 20, 26, 255];
 const TINT: f32 = 0.46;
 const EDGE: f32 = 0.13;
+const DATE_INK: (f32, f32) = (0.94, 0.8);
+const DIGITS_INK: f32 = 1.25;
+const CLOCK_EDGE: f32 = 16.0;
 const SCREEN: (f32, f32) = (1920.0, 1080.0);
 const UNITS: (f32, f32) = (0.6, 2.0);
 const TIME_TALL: f32 = 330.0;
@@ -59,8 +66,16 @@ const CLOCK_RISE: f32 = 26.0;
 const DAY: (f32, f32) = (33.7, 26.0);
 const ALERT_SIZE: (f32, f32, f32) = (336.0, 62.0, 72.0);
 const SONG: f32 = 46.0;
+const SOURCE: f32 = 104.0;
+const LINE_TALL: f32 = 5.0;
+const LINE_WARM: f32 = 3.0;
+const LINE_REACH: (f32, f32) = (6.0, 8.0);
+const PLAYER_DRIFT: (f32, f32) = (5.0, 3.0);
 const CHIP: (f32, f32, f32) = (118.0, 32.0, 24.0);
 const SIDE_LINES: usize = 9;
+const SIDE: (f32, f32) = (64.0, 84.0);
+const SIDE_CARD: (f32, f32) = (20.0, 20.0);
+const SIDE_FOOT: (f32, f32) = (28.0, 82.0);
 const PULLED: (f32, f32) = (-0.12, 1.12);
 const PULL_WAKES: f32 = 0.3;
 const PULL_KEEPS: f32 = 0.7;
@@ -86,6 +101,7 @@ pub enum Spot {
     Cover,
     Button(Wish),
     Player(u32),
+    Line,
     Session(usize),
     Power(Power),
     Elsewhere,
@@ -108,6 +124,7 @@ struct Alert {
 struct Song {
     title: String,
     artist: String,
+    app: String,
 }
 
 struct Hint {
@@ -156,6 +173,8 @@ pub struct Front {
     cover_away: Spring,
     picked: Spring,
     chips: Spring,
+    slider: Slider,
+    warm: Spring,
     face_in: Spring,
     name_in: Spring,
     field_in: Spring,
@@ -163,6 +182,7 @@ pub struct Front {
     shackle: Spring,
     notch: Spring,
     porch: Option<Porch>,
+    horizon: Glass,
 }
 
 pub struct View {
@@ -310,6 +330,10 @@ impl View {
             let part = [x * share.0, y * share.1, width * share.0, height * share.1];
             soft::crop(&haze, part).map(Picture::new)
         };
+        if !theme().glass.is_plain() {
+            self.haze = Some(haze);
+            return;
+        }
         self.player = plate(self.player_frame(0.0, 0.0));
         self.plates = (0..LOCK_ALERTS)
             .filter_map(|index| plate(self.alert_frame(index as f32)))
@@ -470,6 +494,8 @@ impl Front {
             cover_away: paced(COVER_AWAY),
             picked: paced(PICK),
             chips: paced(CHIPS),
+            slider: Slider::default(),
+            warm: Spring::default(),
             face_in: paced(FACE),
             name_in: paced(NAME),
             field_in: paced(FIELD),
@@ -477,6 +503,7 @@ impl Front {
             shackle: paced(SHACKLE),
             notch: paced(NOTCH),
             porch: None,
+            horizon: PLAIN,
         };
         front.hint.turned.jump(1.0);
         front.covered.jump(1.0);
@@ -495,6 +522,10 @@ impl Front {
         {
             spring.set_target(here);
         }
+    }
+
+    pub fn follow_horizon(&mut self, glass: Glass) {
+        self.horizon = glass;
     }
 
     pub fn stand_guard(&mut self, sessions: Vec<String>, chosen: usize) {
@@ -555,14 +586,18 @@ impl Front {
             self.picked.jump(spot);
         }
         self.picked.set_target(spot);
-        let (title, artist) = (&track.song.title, &track.song.artist);
-        let same = |song: &Song| song.title == *title && song.artist == *artist;
+        if let Some(before) = &self.track {
+            self.slider.follow(before, track);
+        }
+        let (title, artist, app) = (&track.song.title, &track.song.artist, track.app());
+        let same = |song: &Song| song.title == *title && song.artist == *artist && song.app == app;
         if self.song.as_ref().is_some_and(same) {
             return;
         }
         let song = Song {
             title: title.clone(),
             artist: artist.clone(),
+            app: app.to_owned(),
         };
         self.old_song = self.song.replace(song);
         self.sung.jump(f32::from(self.old_song.is_none()));
@@ -820,7 +855,53 @@ impl Front {
                 return Spot::Button(wish);
             }
         }
+        let track = self.track.as_ref().filter(|track| track.seeks);
+        if track.and_then(share_of).is_some() {
+            let [x, y, width, height] = self.line_frame(view);
+            let (across, down) = (LINE_REACH.0 * view.unit, LINE_REACH.1 * view.unit);
+            let whole = [
+                x - across,
+                y - down,
+                width + across * 2.0,
+                height + down * 2.0,
+            ];
+            if holds(whole, at) {
+                return Spot::Line;
+            }
+        }
         Spot::Elsewhere
+    }
+
+    fn line_frame(&self, view: &View) -> Frame {
+        let [x, y, width, _] = self.player_frame(view);
+        let unit = view.unit;
+        let down = between(92.0, 76.0, self.big.value) * unit;
+        [
+            x + 22.0 * unit,
+            y + down,
+            width - 44.0 * unit,
+            LINE_TALL * unit,
+        ]
+    }
+
+    pub fn holds_line(&self) -> bool {
+        self.slider.is_held()
+    }
+
+    pub fn hold_line(&mut self, view: &View, x: f32) {
+        let [left, _, width, _] = self.line_frame(view);
+        let aside = view.drift(PLAYER_DRIFT.0, PLAYER_DRIFT.1).0;
+        if let Some(track) = self.track.as_ref().filter(|_| self.stage != Stage::Open) {
+            self.slider.hold(track, (x - left - aside) / width);
+            self.warm.set_target(1.0);
+        }
+    }
+
+    pub fn release_line(&mut self) -> Option<Wish> {
+        let track = self.track.as_mut()?;
+        let place = self.slider.release(track)?;
+        track.place = Some((place, Instant::now()));
+        Some(Wish::Seek(track.key, place))
     }
 
     fn can(&self, wish: Wish) -> bool {
@@ -839,6 +920,7 @@ impl Front {
         for (heat, wish) in self.heat.iter_mut().zip(WISHES) {
             heat.set_target(f32::from(spot == Some(Spot::Button(wish))));
         }
+        self.warm.set_target(f32::from(spot == Some(Spot::Line)));
         if let Some(porch) = &mut self.porch {
             porch.point(spot);
         }
@@ -855,6 +937,7 @@ impl Front {
                 self.wake();
                 self.big.set_target(1.0 - self.big.target());
             }
+            Spot::Line => {}
             Spot::Button(wish) => return Some(Order::Music(wish)),
             Spot::Player(key) => return Some(Order::Music(Wish::Pick(key))),
             Spot::Session(_) | Spot::Power(_) if self.stage != Stage::Asking => {}
@@ -958,6 +1041,8 @@ impl Front {
             &mut self.cover_away,
             &mut self.picked,
             &mut self.chips,
+            &mut self.slider.slip,
+            &mut self.warm,
             &mut self.face_in,
             &mut self.name_in,
             &mut self.field_in,
@@ -990,6 +1075,8 @@ impl Front {
             &self.cover_away,
             &self.picked,
             &self.chips,
+            &self.slider.slip,
+            &self.warm,
             &self.face_in,
             &self.name_in,
             &self.field_in,
@@ -1033,6 +1120,17 @@ impl Front {
 
     fn draw_clock(&self, sheet: &mut Sheet, view: &View) {
         let unit = view.unit;
+        let glass = theme().glass;
+        let before = sheet.opacity;
+        let (date_ink, digits_ink) = if glass.is_plain() {
+            (DATE_INK.0, 1.0)
+        } else {
+            self.glaze_clock(sheet, view);
+            (
+                DATE_INK.1,
+                (glass.ink() * DIGITS_INK / digits::FAINTEST).min(1.0),
+            )
+        };
         let away = self.date_away.value;
         let turned = clear(view.turned.value);
         let scale = between(1.0, 0.62, away);
@@ -1044,7 +1142,7 @@ impl Front {
                 let height = picture.image.height as f32 * scale;
                 let left = (view.size.0 - width) / 2.0 + aside;
                 let frame = [left, middle - height / 2.0, width, height];
-                let shown = 0.94 * share * clear(self.date.value);
+                let shown = date_ink * share * clear(self.date.value);
                 sheet.picture(picture, frame, 0.0, shown);
             }
         }
@@ -1055,8 +1153,22 @@ impl Front {
             gap: (TIME_TOP - CLOCK_TOP) * unit,
             unit,
         };
+        sheet.opacity = before * digits_ink;
         view.dial
             .draw(sheet, &pose, &self.digits, &self.digits_away);
+        sheet.opacity = before;
+    }
+
+    fn glaze_clock(&self, sheet: &mut Sheet, view: &View) {
+        let unit = view.unit;
+        let late = self.digits.iter().map(|digit| 1.0 - digit.value);
+        let late = late.fold(0.0, f32::max) * RISE;
+        let width = view.dial.width().max(400.0 * unit) + CLOCK_EDGE * 2.0 * unit;
+        let top = DATE.1 - DATE.0 - CLOCK_RISE - CLOCK_EDGE;
+        let bottom = TIME_TOP + TIME_TALL + late + CLOCK_EDGE;
+        let left = (view.size.0 - width) / 2.0;
+        let frame = [left, top * unit, width, (bottom - top) * unit];
+        sheet.glaze(frame, 0.0, Cut::Drawn);
     }
 
     fn draw_notch(&self, sheet: &mut Sheet, view: &View) {
@@ -1065,8 +1177,17 @@ impl Front {
         let grown = Transform::from_translate(-center.0, 0.0)
             .post_scale(swell, 1.0 + (swell - 1.0) * 0.5)
             .post_translate(center.0, 0.0);
-        let shape = notch::resting(center.0).and_then(|path| path.transform(grown));
-        sheet.path(shape, None, theme().panel, 1.0);
+        let horizon = self.horizon;
+        let shape = notch::resting(center.0, horizon.share);
+        let shape = shape.and_then(|path| path.transform(grown));
+        let [r, g, b, mut solid] = theme().panel;
+        if !horizon.is_plain() {
+            let (width, height) = (COLLAPSED.width * swell, COLLAPSED.height * swell);
+            let around = [center.0 - width / 2.0 - 2.0, 0.0, width + 4.0, height + 2.0];
+            sheet.glaze(around, 0.0, Cut::Drawn);
+            solid = (horizon.ink() * 255.0).round() as u8;
+        }
+        sheet.path(shape, None, [r, g, b, solid], 1.0);
         let (body, shackle) = notch::padlock((center.0, 16.0), self.shackle.value);
         sheet.panel(body, 2.2, INK, 1.0);
         sheet.path(shackle, Some(1.8), INK, 1.0);
@@ -1074,19 +1195,25 @@ impl Front {
 
     fn draw_side(&self, sheet: &mut Sheet, view: &View) {
         let unit = view.unit;
-        let (left, top) = (64.0 * unit, 84.0 * unit);
+        let carded = !theme().glass.is_plain();
+        let (edge, radius) = (SIDE_CARD.0 * unit, SIDE_CARD.1 * unit);
+        let wide = DAY.0 * 7.0 * unit;
+        let top = SIDE.1 * unit;
+        let left = if carded {
+            view.size.0 - view.alert_frame(0.0)[0] - ALERT_SIZE.0 * unit + edge
+        } else {
+            SIDE.0 * unit
+        };
         let before = sheet.opacity;
         let line = |sheet: &mut Sheet, index: usize, draw: &dyn Fn(&mut Sheet)| {
-            let shown = self.lines[index.min(SIDE_LINES - 1)].value;
+            let index = index.min(SIDE_LINES - 1);
+            let shown = self.lines[index].value;
+            let come = self.lines[if carded { 0 } else { index }].value;
             let (x, y) = view.drift(3.0, 2.0);
             sheet.opacity = before * clear(shown * 1.2 - 0.1);
-            shifted(sheet, (x - 70.0 * (1.0 - shown) * unit, y), draw);
+            shifted(sheet, (x - 70.0 * (1.0 - come) * unit, y), draw);
             sheet.opacity = before;
         };
-        let look = ink(15.0 * unit, Weight::SEMIBOLD, Align::Start);
-        line(sheet, 0, &|sheet| {
-            sheet.text(self.time.month_name(), (left, top + 9.0 * unit), look, 1.0);
-        });
         let place = |index: u32| {
             let (column, row) = ((index % 7) as f32, (index / 7) as f32);
             (
@@ -1094,14 +1221,29 @@ impl Front {
                 top + (40.0 + row * DAY.1) * unit,
             )
         };
+        let first = 7 + self.time.first_weekday();
+        let days = self.time.days_in_month();
+        let (_, last) = place(first + days - 1);
+        let foot = if self.charge.is_some() {
+            SIDE_FOOT.1
+        } else {
+            SIDE_FOOT.0
+        };
+        let look = ink(15.0 * unit, Weight::SEMIBOLD, Align::Start);
+        line(sheet, 0, &|sheet| {
+            if carded {
+                let tall = last + foot * unit - top + edge;
+                let frame = [left - edge, top - edge, wide + edge * 2.0, tall];
+                self.glass(sheet, frame, radius, None);
+            }
+            sheet.text(self.time.month_name(), (left, top + 9.0 * unit), look, 1.0);
+        });
         let look = ink(14.0 * unit, Weight::MEDIUM, Align::Center);
         line(sheet, 1, &|sheet| {
             for (index, letter) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
                 sheet.text(letter, place(index as u32), look, 0.5);
             }
         });
-        let first = 7 + self.time.first_weekday();
-        let days = self.time.days_in_month();
         for week in 1..=(first + days - 1) / 7 {
             line(sheet, 1 + week as usize, &|sheet| {
                 for spot in (week * 7).max(first)..(week * 7 + 7).min(first + days) {
@@ -1123,7 +1265,6 @@ impl Front {
         let Some((percent, plugged)) = self.charge else {
             return;
         };
-        let (_, last) = place(first + days - 1);
         let y = last + 42.0 * unit;
         let words = if plugged {
             format!("Laptop {percent}%, charging")
@@ -1133,7 +1274,7 @@ impl Front {
         let look = ink(15.0 * unit, Weight::SEMIBOLD, Align::Start);
         line(sheet, SIDE_LINES - 1, &|sheet| {
             sheet.text(&words, (left, y), look, 1.0);
-            let line = [left, y + 17.0 * unit, 236.0 * unit, 5.0 * unit];
+            let line = [left, y + 17.0 * unit, wide, 5.0 * unit];
             bar(sheet, line, percent as f32 / 100.0 * self.charged.value);
         });
     }
@@ -1183,10 +1324,18 @@ impl Front {
         if let Some(plate) = plate {
             sheet.picture(plate, frame, radius, 1.0 - self.haze());
         }
-        sheet.panel(frame, radius, GLASS, TINT);
+        let glass = theme().glass;
+        let tint = if glass.is_plain() {
+            TINT
+        } else {
+            sheet.glaze(frame, radius, Cut::Faded);
+            glass.ink()
+        };
+        sheet.panel(frame, radius, GLASS, tint);
+        let edge = EDGE * (1.0 - glass.share * glass.liquid);
         let [x, y, width, height] = frame;
         let inside = [x + 0.5, y + 0.5, width - 1.0, height - 1.0];
-        sheet.path(outline(inside, radius), Some(1.0), INK, EDGE);
+        sheet.path(outline(inside, radius), Some(1.0), INK, edge);
     }
 
     fn draw_player(&self, sheet: &mut Sheet, view: &View) {
@@ -1197,7 +1346,7 @@ impl Front {
         let arrived = self.music.value;
         let rise = (1.0 - arrived) * 150.0 * view.unit;
         sheet.opacity *= clear(arrived * 1.2 - 0.1);
-        let (x, y) = view.drift(5.0, 3.0);
+        let (x, y) = view.drift(PLAYER_DRIFT.0, PLAYER_DRIFT.1);
         shifted(sheet, (x, y + rise), |sheet| {
             self.draw_chips(sheet, view);
             self.draw_card(sheet, view, track);
@@ -1263,14 +1412,18 @@ impl Front {
                 sheet.text_within(&song.title, (start, top), look, room, shown);
                 let look = ink(15.0 * scale, Weight::MEDIUM, Align::Start);
                 let below = (start, top + 22.0 * scale);
-                sheet.text_within(&song.artist, below, look, room, 0.7 * shown);
+                let short = room - SOURCE * scale;
+                sheet.text_within(&song.artist, below, look, short, 0.7 * shown);
+                let look = ink(13.0 * scale, Weight::MEDIUM, Align::End);
+                let end = (start + room, below.1);
+                let shown = 0.5 * shown * (1.0 - clear(self.chips.value));
+                sheet.text_within(&song.app, end, look, SOURCE * scale - 10.0 * scale, shown);
             }
         });
-        let line = y + between(92.0, 76.0, big) * scale;
-        let line = [x + 22.0 * scale, line, width - 44.0 * scale, 5.0 * scale];
-        let length = track.length.filter(|length| !length.is_zero());
-        if let Some((passed, length)) = track.passed().zip(length) {
-            bar(sheet, line, passed.as_secs_f32() / length.as_secs_f32());
+        if let Some(share) = self.slider.share(track) {
+            let [x, y, width, height] = self.line_frame(view);
+            let more = LINE_WARM * scale * clear(self.warm.value);
+            bar(sheet, [x, y - more / 2.0, width, height + more], share);
         }
         for (index, wish) in WISHES.into_iter().enumerate() {
             let at = self.button_place(view, index);
@@ -1554,6 +1707,7 @@ mod tests {
             playing: true,
             goes_back: true,
             goes_on: true,
+            seeks: false,
             length: None,
             place: None,
         };

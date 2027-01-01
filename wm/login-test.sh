@@ -103,11 +103,11 @@ echo "every case ends at a login screen"
 root=$place/root
 home=$place/home
 export EUPHONY_ROOT=$root SUDO_USER=moon
-mkdir -p "$root"/{run,etc/greetd} "$home/.local/share/euphony/current"
+mkdir -p "$root"/{run,etc/greetd,usr/local/lib/euphony/current} "$home"
 echo mine > "$root/etc/greetd/cosmic-greeter.toml"
 window_manager 'exit 0'
 rm -f "$place/programs/away"
-cp "$place"/programs/euphony-* "$home/.local/share/euphony/current/"
+cp "$place"/programs/euphony-* "$root/usr/local/lib/euphony/current/"
 fake() {
     printf '#!/bin/bash\n%s\n' "$2" > "$place/fake/$1"
     chmod +x "$place/fake/$1"
@@ -129,5 +129,6 @@ check "a trial uses terminal 8" '"$setup" try > /dev/null && grep -qx "vt = \"8\
 check "it can be broken and mended" '"$setup" break missing > /dev/null && ! "$setup" on 2> /dev/null && "$setup" try > /dev/null && "$setup" end > /dev/null && "$setup" install > /dev/null'
 check "the switch goes on and off" '"$setup" on > /dev/null && [ -s "$switch" ] && "$setup" off > /dev/null && [ ! -e "$switch" ]'
 "$setup" on > /dev/null
+rm -r "$root/usr/local/lib/euphony"
 check "removing leaves nothing but COSMIC" '"$setup" remove > /dev/null && [ "$(cd "$root" && find . -type f)" = ./etc/greetd/cosmic-greeter.toml ]'
 echo "the installer keeps to its own files"

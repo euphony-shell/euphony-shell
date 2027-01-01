@@ -12,6 +12,7 @@ use crate::{
     keyring::{Keyring, Part},
     modes::{self, Mode},
     person::{self, Person},
+    places::with_horizon,
     profile::Profile,
     radios::{self, Band, Radios},
     remote::News,
@@ -21,7 +22,7 @@ use crate::{
     sheet::{Frame, Sheet},
     specs::{self, Specs},
     spring::Spring,
-    text::{Text, capitalized},
+    text::{Align, Text, capitalized},
     theme::theme,
     updates::{self, INSTALL, Report},
     vitals,
@@ -81,6 +82,14 @@ const POWER_CARDS: [Card; 2] = [
         ],
     },
 ];
+const CREED: [(Tone, &str); 2] = [
+    (Tone::Title, "Freedom and stability, in one chord."),
+    (
+        Tone::Label,
+        "Everything here is yours to change, and every change has a way back.",
+    ),
+];
+const CREED_LINE: f32 = 26.0;
 const SPARING: &str = "Saver is slower and cooler, and keeps applications off the NVIDIA card. \
                        Maximum saves no power and is always ready.";
 
@@ -111,6 +120,7 @@ pub enum Id {
     Row(Row),
     Screen(u32),
     Main,
+    Horizon(usize),
     Undo,
     Check,
     Keys(Part),
@@ -303,7 +313,7 @@ impl Symmetry {
             Id::Reset(other) => other == page && resets[other],
             Id::Row(row) => rows.contains(&row),
             Id::Screen(_) => page == SCREENS,
-            Id::Main => page == SCREENS && many,
+            Id::Main | Id::Horizon(_) => page == SCREENS && many,
             Id::Undo => page == SCREENS && undo,
             Id::Check => page == ABOUT && !checking,
             Id::Keys(part) => page == KEYS && keys.is_open(part),
@@ -337,6 +347,7 @@ impl Symmetry {
             let names: Vec<&str> = layout.iter().map(|(name, _)| &**name).collect();
             choices.forget_screens(&names);
             choices.main_screen = None;
+            choices.without_horizon.clear();
         }
         choices
     }
@@ -383,6 +394,35 @@ impl Symmetry {
     fn show_main(&mut self) {
         let main = self.main();
         self.book.form.set(Spot::Own(Id::Main), main);
+        for (seat, on) in self.horizons().into_iter().enumerate() {
+            let spot = Spot::Own(Id::Horizon(seat));
+            self.book.form.set(spot, f32::from(on));
+        }
+    }
+
+    fn horizons(&self) -> Vec<bool> {
+        let main = self.choices.main_screen.as_deref();
+        with_horizon(&self.choices.without_horizon, main, &self.stage.names())
+    }
+
+    fn place_horizon(&mut self, seat: usize, on: bool) {
+        let mut chosen = self.horizons();
+        let Some(place) = chosen.get_mut(seat) else {
+            return;
+        };
+        *place = on;
+        if chosen.contains(&true) {
+            let mut choices = self.choices.clone();
+            let names = self.stage.names();
+            let without = &mut choices.without_horizon;
+            without.retain(|name| !names.contains(&&**name));
+            let off = names.iter().zip(&chosen).filter(|(_, on)| !**on);
+            without.extend(off.map(|(name, _)| (*name).to_owned()));
+            self.apply(choices);
+        } else {
+            self.book.tell("Horizon needs at least one screen.".into());
+        }
+        self.show_main();
     }
 
     fn adopt(&mut self, mut choices: Choices) {
@@ -467,6 +507,7 @@ impl Symmetry {
                 choices.main_screen = self.stage.name(value as usize);
                 self.apply(choices);
             }
+            Some((Spot::Own(Id::Horizon(seat)), value)) => self.place_horizon(seat, value > 0.5),
             Some((Spot::Own(Id::Undo), _)) => {
                 let layout = self.stage.undo();
                 self.place_screens(layout);
@@ -578,12 +619,43 @@ impl Symmetry {
                         While it is unplugged, the laptop takes over.";
             sketch.setting(Id::Main, seats, "Main screen", hint);
         });
+        sketch.heading("Horizon");
+        sketch.card(|sketch| {
+            for (seat, title) in self.stage.titles().into_iter().enumerate() {
+                if seat > 0 {
+                    sketch.rule();
+                }
+                let hint = if seat == 0 {
+                    "Without it, minimized windows fly to the nearest screen that has it."
+                } else {
+                    ""
+                };
+                sketch.setting(Id::Horizon(seat), Kind::Switch, title, hint);
+            }
+        });
     }
 
     fn sketch_about(&mut self, sketch: &mut Sketch<Id>) {
         let height = widgets::MARK.1 * MARK;
         self.mark = Some((sketch.left + sketch.width / 2.0, sketch.y + height / 2.0));
         sketch.y += height + PAD * 2.0;
+        let middle = sketch.left + sketch.width / 2.0;
+        for (tone, words) in CREED {
+            let look = tone.style(Align::Center);
+            for words in sketch.text.wrap(words, look, sketch.inside(), 3) {
+                let at = (middle, sketch.y + CREED_LINE / 2.0);
+                sketch.line(
+                    words,
+                    at,
+                    (tone, Align::Center),
+                    f32::INFINITY,
+                    Layer::Always,
+                );
+                sketch.y += CREED_LINE;
+            }
+            sketch.y += PAD / 2.0;
+        }
+        sketch.y += PAD;
         let facts = &self.facts;
         sketch.heading("Versions");
         sketch.card(|sketch| {
@@ -767,9 +839,12 @@ impl App for Symmetry {
             Some((Spot::Own(Id::Radio(radios::Id::Switch(band))), on))
         });
         let main = [(Spot::Own(Id::Main), self.main())];
+        let horizons = self.horizons().into_iter().enumerate();
+        let horizons = horizons.map(|(seat, on)| (Spot::Own(Id::Horizon(seat)), f32::from(on)));
         let new: Vec<_> = spots
             .chain(switches)
             .chain(main)
+            .chain(horizons)
             .filter(|(spot, _)| self.book.form.frame(*spot).is_none())
             .collect();
         self.book.lay(drafts);
@@ -1269,6 +1344,26 @@ mod tests {
         click(&mut desk, Id::Reset(SCREENS));
         assert_eq!(desk.app.choices.main_screen, None);
         assert_eq!(shown(&desk), 1.0);
+    }
+
+    #[test]
+    fn horizon_leaves_a_screen_but_never_the_last_one() {
+        let mut desk = desk();
+        let shown = |desk: &Desk<Symmetry>| {
+            [0, 1].map(|seat| desk.app.book.form.shown(Spot::Own(Id::Horizon(seat))))
+        };
+        assert_eq!(shown(&desk), [1.0, 1.0]);
+        click(&mut desk, Id::Horizon(1));
+        assert_eq!(desk.app.choices.without_horizon, ["eDP-1"]);
+        assert_eq!(shown(&desk), [1.0, 0.0]);
+        click(&mut desk, Id::Horizon(0));
+        assert_eq!(desk.app.choices.without_horizon, ["eDP-1"]);
+        assert_eq!(shown(&desk), [1.0, 0.0]);
+        click(&mut desk, Id::Horizon(1));
+        assert!(desk.app.choices.without_horizon.is_empty());
+        click(&mut desk, Id::Horizon(0));
+        click(&mut desk, Id::Reset(SCREENS));
+        assert_eq!(shown(&desk), [1.0, 1.0]);
     }
 
     #[test]

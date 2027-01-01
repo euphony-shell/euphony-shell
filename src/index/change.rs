@@ -203,7 +203,7 @@ fn quoted(path: &Path) -> String {
     format!("“{}”", name_of(path))
 }
 
-fn called(paths: &[PathBuf]) -> String {
+pub(super) fn called(paths: &[PathBuf]) -> String {
     match paths {
         [path] => quoted(path),
         _ => format!("{} items", paths.len()),
@@ -211,7 +211,7 @@ fn called(paths: &[PathBuf]) -> String {
 }
 
 impl Index {
-    fn picked_paths(&self) -> Vec<PathBuf> {
+    pub(super) fn picked_paths(&self) -> Vec<PathBuf> {
         let leaf = self.leaf.iter();
         let picked = leaf.flat_map(|leaf| leaf.picked().into_iter().map(move |item| (leaf, item)));
         picked
@@ -604,7 +604,7 @@ impl Index {
         leaf.choose(Some(chosen), true);
         let entry = &leaf.items[chosen].entry;
         let path = leaf.folder.join(&entry.name);
-        let words = entry.words().into_owned();
+        let words = entry.name.to_string_lossy().into_owned();
         let until = stem(words.as_ref(), entry.shape == Shape::Folder);
         let field = Field::new(words, until);
         self.form.leave();

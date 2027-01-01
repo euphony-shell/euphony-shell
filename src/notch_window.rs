@@ -15,17 +15,19 @@ use euphony_ui::{
     clock::{LocalTime, elapsed_label, until_next_minute},
     config::{
         BEAT_PACE, CARET_TURN, COLLAPSED, DESKS_VISIBLE, DIMMEST, DOTS_VISIBLE, EXPANDED,
-        HOVER_DELAY, HOVER_GRACE, LEAVE_DELAY, LEVEL_SECONDS, NOTE_LINGER, NOTE_SECONDS,
-        NOTED_LETTERS, NOTES_KEPT, PASSWORD_TRIES, POD_RADIUS, PROMPT_DOTS, SAVED_NOTE,
-        SURE_SECONDS, SURFACE_HEIGHT, SWELL_PUSH,
+        HOVER_DELAY, HOVER_GRACE, LEAVE_DELAY, LEVEL_SECONDS, NOTCH, NOTCH_IN_FILMS, NOTE_LINGER,
+        NOTE_SECONDS, NOTED_LETTERS, NOTES_KEPT, PASSWORD_TRIES, POD_RADIUS, PROMPT_DOTS,
+        SAVED_NOTE, SURE_SECONDS, SURFACE_HEIGHT, SWELL_PUSH,
     },
     controls::{self, BUTTONS, Button},
     gate::gate_at,
     knobs::{self, Dial, KNOBS, Knob, NAME_ROOM},
     level::Level,
-    live::{Act, Reach, on_wing},
+    live::{Act, Reach, Touch, on_wing},
     notch::{self, Card, Film, Look},
     notes::{self, Note, Reason, Reply},
+    paths::shown,
+    places::with_horizon,
     portal,
     power::{self, Power},
     prompt::Prompt,
@@ -38,6 +40,7 @@ use euphony_ui::{
     vitals::{self, Order, Vitals},
 };
 use smithay_client_toolkit::{
+    background_effect::{BackgroundEffectHandler, BackgroundEffectState},
     compositor::{CompositorState, FrameCallbackData, Region},
     output::OutputState,
     reexports::{
@@ -77,12 +80,27 @@ use smithay_client_toolkit::{
     shm::Shm,
 };
 
-use euphony_ui::{frames::Frames, wayland_handlers};
+use euphony_ui::{
+    frames::Frames,
+    glass::{self, Panes},
+    material::Place,
+    wayland_handlers,
+};
 
 use live::{Acts, Motion, Wheel};
 
+struct Twin {
+    panes: Panes,
+    layer: LayerSurface,
+    frames: Option<Frames>,
+    width: u32,
+    ready: bool,
+}
+
 struct Bar {
     output: WlOutput,
+    twin: Option<Twin>,
+    panes: Panes,
     layer: LayerSurface,
     frames: Option<Frames>,
     width: u32,
@@ -91,6 +109,8 @@ struct Bar {
     wide: Spring,
     side: Spring,
     away: Spring,
+    hidden: Spring,
+    over: bool,
     hover: [Spring; 3],
     swell: Spring,
     stars: Spring,
@@ -113,6 +133,7 @@ struct Bar {
     stopping: Spring,
     live: Motion,
     is_open: bool,
+    going: bool,
     heat: [Spring; 4],
     leaving: Option<RegistrationToken>,
     frame_pending: bool,
@@ -127,6 +148,7 @@ struct App {
     shm: Shm,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    effects: BackgroundEffectState,
     cursor: Option<CursorShapeManager>,
     pointer: Option<wl_pointer::WlPointer>,
     events: LoopHandle<'static, App>,
@@ -194,12 +216,13 @@ struct Shown {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let first_theme = theme::load();
-    settings::follow_clock();
-    let style = style::wear();
     let connection = Connection::connect_to_env()?;
     let (globals, events) = registry_queue_init(&connection)?;
     let queue: QueueHandle<App> = events.handle();
+    let effects = glass::look_for(&globals, &queue, Place::Horizon);
+    let first_theme = theme::load();
+    settings::follow_clock();
+    let style = style::wear();
     let mut event_loop: EventLoop<App> = EventLoop::try_new()?;
     WaylandSource::new(connection, events).insert(event_loop.handle())?;
 
@@ -219,6 +242,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         shm: Shm::bind(&globals, &queue)?,
         compositor: CompositorState::bind(&globals, &queue)?,
         layer_shell: LayerShell::bind(&globals, &queue)?,
+        effects,
         cursor: CursorShapeManager::bind(&globals, &queue).ok(),
         pointer: None,
         events: event_loop.handle(),
@@ -299,12 +323,17 @@ impl Bar {
         self.layer.wl_surface() == surface
     }
 
+    fn is_gone(&self) -> bool {
+        self.going && self.away.rests_at(true)
+    }
+
     fn settled(&self) -> bool {
         [
             &self.open,
             &self.wide,
             &self.side,
             &self.away,
+            &self.hidden,
             &self.swell,
             &self.stars,
             &self.choosing,
@@ -342,6 +371,7 @@ impl Bar {
             &mut self.wide,
             &mut self.side,
             &mut self.away,
+            &mut self.hidden,
             &mut self.swell,
             &mut self.stars,
             &mut self.choosing,
@@ -368,18 +398,27 @@ impl Bar {
         }
     }
 
+    fn may_tell(&self) -> bool {
+        self.twin.as_ref().is_none_or(|twin| twin.ready)
+    }
+
+    fn hide(&mut self) {
+        let covered = self.status.mode == Mode::Covered && !self.asked && !self.measured;
+        self.hidden.set_target(f32::from(self.going || covered));
+        self.away
+            .set_target(f32::from(self.going || (covered && !self.over)));
+    }
+
     fn follow(&mut self) {
         let mode = self.status.mode;
-        if mode == Mode::Covered {
+        if mode == Mode::Covered || self.going {
             self.is_open = false;
             self.live.tile = None;
         }
         self.live.follow();
         self.open.set_target(f32::from(self.is_open));
         self.wide.set_target(f32::from(mode == Mode::Filled));
-        self.away.set_target(f32::from(
-            mode == Mode::Covered && !self.asked && !self.measured,
-        ));
+        self.hide();
         self.asking.set_target(f32::from(self.asked));
         self.measuring.set_target(f32::from(self.measured));
         self.choosing.set_target(f32::from(mode == Mode::Choosing));
@@ -451,6 +490,7 @@ impl App {
                         News::Power => app.follow_power(),
                         News::Settings => {
                             settings::follow_clock();
+                            app.seat_bars();
                             app.redraw_all();
                         }
                         News::Shortcuts | News::Learned(_) | News::Turn(_) => {}
@@ -504,9 +544,12 @@ impl App {
     }
 
     fn redraw_film(&mut self) {
-        let shows = |bar: &Bar| !bar.filmed.rests_at(false) && bar.status.mode != Mode::Covered;
-        if let Some(index) = self.bars.iter().position(shows) {
-            self.redraw(index);
+        let seen = |bar: &Bar| bar.over || bar.status.mode != Mode::Covered;
+        let shows = |bar: &Bar| !bar.filmed.rests_at(false) && seen(bar);
+        for index in 0..self.bars.len() {
+            if shows(&self.bars[index]) {
+                self.redraw(index);
+            }
         }
     }
 
@@ -519,11 +562,56 @@ impl App {
     }
 
     fn film_on(&self, bar: &Bar) -> bool {
-        self.film.as_ref().is_some_and(|film| {
-            film.screens
-                .split(',')
-                .any(|name| name == bar.status.screen)
-        })
+        let bars: Vec<&Status> = self.bars.iter().map(|bar| &bar.status).collect();
+        let film = self.film.as_ref();
+        film.is_some_and(|film| tells_film(&film.screens, &bars, &bar.status))
+    }
+
+    fn film_covers_all(&self, bar: &Bar) -> bool {
+        let covered = |bar: &Bar| bar.status.mode == Mode::Covered;
+        self.film.is_some() && covered(bar) && self.bars.iter().all(covered)
+    }
+
+    fn seat_twin(&mut self, index: usize) {
+        let bar = &self.bars[index];
+        let film = self.film.as_ref();
+        let wanted = film.is_some_and(|film| films(&film.screens, &bar.status.screen));
+        if wanted == bar.twin.is_some() {
+            return;
+        }
+        self.bars[index].twin = wanted.then(|| self.raise_twin(&self.bars[index].output));
+    }
+
+    fn raise_twin(&self, output: &WlOutput) -> Twin {
+        let layer = self.lay(NOTCH_IN_FILMS, output);
+        layer.set_exclusive_zone(-1);
+        let panes = Panes::new(&self.effects, layer.wl_surface(), &self.queue);
+        match Region::new(&self.compositor) {
+            Ok(nowhere) => layer.set_input_region(Some(nowhere.wl_region())),
+            Err(error) => eprintln!("a notch for films may be in the way: {error}"),
+        }
+        layer.commit();
+        Twin {
+            panes,
+            layer,
+            frames: None,
+            width: 0,
+            ready: false,
+        }
+    }
+
+    fn lay(&self, name: &'static str, output: &WlOutput) -> LayerSurface {
+        let layer = self.layer_shell.create_layer_surface(
+            &self.queue,
+            self.compositor.create_surface(&self.queue),
+            Layer::Top,
+            Some(name),
+            Some(output),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_size(0, SURFACE_HEIGHT);
+        layer
     }
 
     fn clock_center(&self, bar: &Bar) -> f32 {
@@ -588,6 +676,7 @@ impl App {
     }
 
     fn apply_statuses(&mut self) {
+        let mut changed = false;
         for index in 0..self.bars.len() {
             let name = self
                 .outputs
@@ -607,43 +696,80 @@ impl App {
                 self.mark_acts(index);
                 self.update_input_region(index);
                 self.redraw(index);
+                changed = true;
             }
+        }
+        if changed && self.film.is_some() {
+            self.show_film();
         }
     }
 
     fn outputs_changed(&mut self) {
         let outputs: Vec<WlOutput> = self.outputs.outputs().collect();
         self.bars.retain(|bar| outputs.contains(&bar.output));
-        for output in outputs {
-            if self.bars.iter().all(|bar| bar.output != output) {
-                let bar = self.raise(output);
-                self.bars.push(bar);
+        self.seat_bars();
+    }
+
+    fn seat_bars(&mut self) {
+        let named = |output: WlOutput| {
+            let name = self.outputs.info(&output)?.name?;
+            Some((output, name))
+        };
+        let (outputs, names): (Vec<WlOutput>, Vec<String>) =
+            self.outputs.outputs().filter_map(named).unzip();
+        let choices = settings::load();
+        let main = choices.main_screen.as_deref();
+        let wanted = with_horizon(&choices.without_horizon, main, &names);
+        for (output, wanted) in outputs.into_iter().zip(wanted) {
+            let known = self.bars.iter().position(|bar| bar.output == output);
+            match known {
+                Some(index) if self.bars[index].going == wanted => {
+                    self.bars[index].going = !wanted;
+                    self.bars[index].layer.set_exclusive_zone(self.zone(wanted));
+                    self.bars[index].layer.commit();
+                    self.bars[index].follow();
+                    self.update_input_region(index);
+                    self.redraw(index);
+                }
+                None if wanted => {
+                    let mut bar = self.raise(output);
+                    for spring in [&mut bar.away, &mut bar.hidden] {
+                        spring.jump(1.0);
+                        spring.set_target(0.0);
+                    }
+                    self.bars.push(bar);
+                }
+                _ => {}
             }
         }
+        self.bars.retain(|bar| !bar.is_gone());
+        self.resettle();
+    }
+
+    fn resettle(&mut self) {
         self.apply_statuses();
         self.move_ask();
         self.show_next_note();
+        self.show_film();
     }
 
-    fn raise(&self, output: WlOutput) -> Bar {
-        let layer = self.layer_shell.create_layer_surface(
-            &self.queue,
-            self.compositor.create_surface(&self.queue),
-            Layer::Top,
-            Some("euphony-notch"),
-            Some(&output),
-        );
-        layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_exclusive_zone(if self.guided {
+    fn zone(&self, stays: bool) -> i32 {
+        if self.guided && stays {
             COLLAPSED.height as i32
         } else {
             -1
-        });
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.set_size(0, SURFACE_HEIGHT);
+        }
+    }
+
+    fn raise(&self, output: WlOutput) -> Bar {
+        let layer = self.lay(NOTCH, &output);
+        layer.set_exclusive_zone(self.zone(true));
+        let panes = Panes::new(&self.effects, layer.wl_surface(), &self.queue);
         layer.commit();
         Bar {
             output,
+            twin: None,
+            panes,
             layer,
             frames: None,
             width: 0,
@@ -656,6 +782,8 @@ impl App {
                 side
             },
             away: Spring::default(),
+            hidden: Spring::default(),
+            over: false,
             hover: Default::default(),
             swell: Spring::default(),
             stars: Spring::default(),
@@ -682,6 +810,7 @@ impl App {
                 dye
             },
             is_open: false,
+            going: false,
             heat: Default::default(),
             leaving: None,
             frame_pending: false,
@@ -703,6 +832,12 @@ impl App {
             let left = bar.center(across) - across / 2.0;
             region.add(left as i32, 0, across as i32, down as i32);
         };
+        if bar.going {
+            bar.layer
+                .wl_surface()
+                .set_input_region(Some(region.wl_region()));
+            return;
+        }
         if bar.status.mode != Mode::Covered {
             let shape = notch::shape_at(f32::from(bar.is_open));
             let sign = if bar.is_open {
@@ -765,12 +900,12 @@ impl App {
             return;
         };
         let surface = bar.layer.wl_surface();
-        let look = Look {
+        let look = |plain: bool| Look {
             width: bar.width as f32,
             open: bar.open.value,
             wide: bar.wide.value,
             side: bar.side.value,
-            away: bar.away.value,
+            away: if plain { &bar.hidden } else { &bar.away }.value,
             hover: [0, 1, 2].map(|button: usize| bar.hover[button].value),
             swell: bar.swell.value,
             stars: bar.stars.value,
@@ -797,13 +932,19 @@ impl App {
             measuring: bar.measuring.value,
             share: bar.share.value,
             film: Film {
-                shown: bar.filmed.value,
+                shown: if plain { 0.0 } else { bar.filmed.value },
                 time: &self.film_time,
                 hover: bar.stopping.value,
             },
-            live: self
-                .acts
-                .look(&bar.live, (&self.film_time, bar.filmed.value, screens)),
+            live: self.acts.look(
+                &bar.live,
+                (
+                    &self.film_time,
+                    if plain { 0.0 } else { bar.filmed.value },
+                    screens,
+                ),
+                plain,
+            ),
             lock: [&bar.live.pad, &bar.live.greet, &bar.live.shackle].map(|spring| spring.value),
             vitals: (&self.summary, bar.known.value),
             dials: dials(&self.vitals, &bar.dials),
@@ -811,12 +952,26 @@ impl App {
         };
         let (from, to) = self.themes;
         theme::set(theme::blend(from, to, bar.dye.value));
+        let mut panes = Vec::new();
+        let mut met = false;
+        if let Some(twin) = &mut bar.twin
+            && let Some(frames) = &mut twin.frames
+            && frames.present(twin.layer.wl_surface(), |canvas| {
+                panes = notch::draw(canvas, &mut self.text, &self.now, &look(true));
+            })
+        {
+            twin.panes
+                .show(&self.compositor, std::mem::take(&mut panes));
+            twin.layer.commit();
+            met = !std::mem::replace(&mut twin.ready, true);
+        }
         let drawn = frames.present(surface, |canvas| {
-            notch::draw(canvas, &mut self.text, &self.now, &look);
+            panes = notch::draw(canvas, &mut self.text, &self.now, &look(false));
         });
         if !drawn {
             return;
         }
+        bar.panes.show(&self.compositor, panes);
         if bar.settled() && !bar.beats() {
             bar.clock.reset();
         } else {
@@ -824,6 +979,11 @@ impl App {
             bar.frame_pending = true;
         }
         bar.layer.commit();
+        if met {
+            self.mark_acts(index);
+            self.update_input_region(index);
+            self.redraw(index);
+        }
     }
 
     fn tend_caret(&mut self, index: usize) {
@@ -869,6 +1029,11 @@ impl App {
         bar.frame_pending = false;
         let elapsed = bar.clock.elapsed(time);
         bar.step(elapsed);
+        if bar.is_gone() {
+            self.bars.remove(index);
+            self.resettle();
+            return;
+        }
         if bar.noted.rests_at(false) {
             self.forget_note(index);
         }
@@ -1050,8 +1215,10 @@ impl App {
             let (across, down) = act.size();
             let away = (spot.0 - bar.center(across)).abs();
             if away <= across / 2.0 && spot.1 < down {
-                if let Some(touch) = self.touch_at(index, position) {
-                    self.use_touch(index, touch);
+                match self.touch_at(index, position) {
+                    Some(Touch::Line) => self.hold_line(index, position.0),
+                    Some(touch) => self.use_touch(index, touch),
+                    None => {}
                 }
                 return;
             }
@@ -1206,6 +1373,7 @@ impl App {
         }
         let ready = |bar: &&Bar| {
             bar.status.active
+                && !bar.going
                 && !bar.asked
                 && !bar.is_open
                 && bar.live.tile.is_none()
@@ -1360,7 +1528,7 @@ impl App {
     }
 
     fn active_bar(&self) -> Option<usize> {
-        let known = |bar: &Bar| !bar.status.screen.is_empty();
+        let known = |bar: &Bar| !bar.status.screen.is_empty() && !bar.going;
         self.bars
             .iter()
             .position(|bar| known(bar) && bar.status.active)
@@ -1688,11 +1856,23 @@ impl App {
     }
 }
 
+fn films(screens: &str, screen: &str) -> bool {
+    screens.split(',').any(|name| name == screen)
+}
+
+fn tells_film(screens: &str, bars: &[&Status], own: &Status) -> bool {
+    let filmed = |bar: &Status| films(screens, &bar.screen);
+    let mut known = bars.iter().filter(|bar| filmed(bar)).peekable();
+    let nowhere = known.peek().is_none();
+    let hidden = known.all(|bar| bar.mode == Mode::Covered);
+    filmed(own) || nowhere || (hidden && own.mode != Mode::Covered)
+}
+
 fn place_label(path: &Path) -> String {
     let folder = path.parent().unwrap_or(path);
     let home = env::home_dir().unwrap_or_default();
     let folder = folder.strip_prefix(home).unwrap_or(folder);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = shown(path.file_name().unwrap_or_default());
     format!("{name}\nIn {}", folder.display())
 }
 
@@ -1732,9 +1912,20 @@ fn dials<'a>(vitals: &'a Vitals, springs: &[Spring; 4]) -> [Dial<'a>; 4] {
     })
 }
 
+impl BackgroundEffectHandler for App {
+    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
+        &mut self.effects
+    }
+
+    fn update_capabilities(&mut self) {}
+}
+
 impl LayerShellHandler for App {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         self.bars.retain(|bar| !bar.owns(layer.wl_surface()));
+        for bar in &mut self.bars {
+            bar.twin.take_if(|twin| twin.layer == *layer);
+        }
     }
 
     fn configure(
@@ -1745,10 +1936,25 @@ impl LayerShellHandler for App {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
+        let width = configure.new_size.0;
+        let twin = |bar: &Bar| bar.twin.as_ref().is_some_and(|twin| twin.layer == *layer);
+        if let Some(index) = self.bars.iter().position(twin) {
+            if let Some(twin) = &mut self.bars[index].twin
+                && twin.width != width
+            {
+                twin.width = width;
+                twin.frames = Frames::new(&self.shm, width, SURFACE_HEIGHT)
+                    .inspect_err(|error| eprintln!("the sign will be in the film: {error}"))
+                    .ok();
+                twin.ready = twin.frames.is_none();
+                self.mark_acts(index);
+                self.redraw(index);
+            }
+            return;
+        }
         let Some(index) = self.bar_of(layer.wl_surface()) else {
             return;
         };
-        let width = configure.new_size.0;
         if self.bars[index].width != width {
             self.bars[index].width = width;
             self.bars[index].frames = Frames::new(&self.shm, width, SURFACE_HEIGHT)
@@ -1786,6 +1992,9 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Motion { .. } => match self.dragging {
                     Some((held, knob)) => self.turn(held, knob, event.position.0 as f32),
+                    None if self.bars[index].live.slider.is_held() => {
+                        self.hold_line(index, event.position.0);
+                    }
                     None => {
                         self.drift(index, event.position);
                         self.point(index, Some(event.position));
@@ -1800,8 +2009,15 @@ impl PointerHandler for App {
                 } => self.roll(index, event.position, [vertical, horizontal], time),
                 PointerEventKind::Release {
                     button: BTN_LEFT, ..
-                } => self.dragging = None,
+                } => {
+                    self.dragging = None;
+                    if self.bars[index].live.slider.is_held() {
+                        self.release_line();
+                        self.point(index, Some(event.position));
+                    }
+                }
                 PointerEventKind::Leave { .. } => {
+                    self.release_line();
                     self.point(index, None);
                     self.stop_aiming();
                     self.satisfied = false;
@@ -1958,3 +2174,28 @@ impl SeatHandler for App {
 }
 
 wayland_handlers!(App, [OutputState, SeatState]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_is_told_where_it_can_be_seen() {
+        let bar = |screen: &str, mode| Status {
+            screen: screen.into(),
+            mode,
+            ..Status::default()
+        };
+        let (left, right) = (bar("left", Mode::Filled), bar("right", Mode::Filled));
+        assert!(tells_film("left", &[&left, &right], &left));
+        assert!(!tells_film("left", &[&left, &right], &right));
+        let left = bar("left", Mode::Covered);
+        assert!(tells_film("left", &[&left, &right], &left));
+        assert!(tells_film("left", &[&left, &right], &right));
+        assert!(tells_film("elsewhere", &[&left, &right], &right));
+        let right = bar("right", Mode::Covered);
+        assert!(tells_film("left", &[&left, &right], &left));
+        assert!(!tells_film("left", &[&left, &right], &right));
+        assert!(tells_film("elsewhere", &[&left, &right], &right));
+    }
+}

@@ -12,28 +12,36 @@ use smithay::{
             utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
         },
         gles::GlesTexProgram,
-        utils::CommitCounter,
+        utils::{CommitCounter, with_renderer_surface_state},
     },
-    desktop::{PopupManager, Space, Window, layer_map_for_output},
+    desktop::{LayerSurface, PopupManager, Space, Window, layer_map_for_output},
     input::pointer::{CursorImageAttributes, CursorImageStatus},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
-    wayland::{compositor::with_states, shell::wlr_layer::Layer},
+    wayland::{
+        compositor::{TraversalAction, with_states, with_surface_tree_downward},
+        shell::wlr_layer::Layer,
+    },
     xwayland::X11Surface,
 };
 
 use euphony_ui::{
+    config::{NOTCH, NOTCH_IN_FILMS},
     controls::BUTTONS_WIDTH,
+    glass::Cut,
     theme::{light, theme},
 };
 
 use crate::{
+    carry::Carries,
     clients::surface_of,
-    config::{LABEL_WIDTH, LINE_ACTIVE, LINE_IDLE, LINE_WIDTH, TITLE_HEIGHT},
+    config::{GLASS_SHAPES, LABEL_WIDTH, LINE_ACTIVE, LINE_IDLE, LINE_WIDTH, TITLE_HEIGHT},
     corners::{Corners, Round, Rounded},
     desks::{Desks, Parked},
     doors::{Doors, Ghost, grown},
+    glass::{self, Mark, Mask, Pane, Shaded, Tools, Wish},
+    inlay,
     lock::Lock,
     login::Login,
     looks::Looks,
@@ -62,6 +70,7 @@ smithay::backend::renderer::element::render_elements! {
     Arrow=MemoryRenderBufferRenderElement<R>,
     Tint=SolidColorRenderElement,
     Effect=TextureRenderElement<R::TextureId>,
+    Glass=Pane,
 }
 
 pub fn backdrop() -> [f32; 4] {
@@ -69,11 +78,17 @@ pub fn backdrop() -> [f32; 4] {
     [r, g, b, 1.0]
 }
 
+fn has_picture(panel: &LayerSurface) -> bool {
+    with_renderer_surface_state(panel.wl_surface(), |state| state.buffer().is_some())
+        .unwrap_or_default()
+}
+
 pub struct Scene<'a> {
     pub space: &'a Space<Window>,
     pub pointer: Point<f64, Logical>,
     pub cursor: &'a CursorImageStatus,
     pub arrow: &'a MemoryRenderBuffer,
+    pub carries: &'a Carries,
     pub motions: &'a Motions,
     pub desks: &'a Desks,
     pub preview: Option<&'a Preview>,
@@ -91,6 +106,7 @@ pub struct Scene<'a> {
     pub lock: &'a Lock,
     pub night: &'a Night,
     pub login: Option<&'a Login>,
+    pub filmed: bool,
 }
 
 impl Scene<'_> {
@@ -118,11 +134,17 @@ impl Scene<'_> {
                 &mut elements,
             );
         }
+        let covering = self.lock.is_on() || self.lock.moving();
+        if !covering {
+            self.push_carries(renderer, area, scale, &mut elements);
+        }
         let hidden = self.lock.hides_everything();
         if !hidden {
             self.gallery.hang(renderer);
         }
         let corners = renderer.corners();
+        let glazed = theme().glass.lens > 0.0;
+        let tools = glazed.then(|| renderer.tools()).flatten();
         let mut view = View {
             area,
             scale,
@@ -131,8 +153,9 @@ impl Scene<'_> {
             effects: 0,
             gallery: self.gallery,
             corners,
+            tools,
+            filmed: self.filmed,
         };
-        let covering = self.lock.is_on() || self.lock.moving();
         if covering && !hidden {
             self.push_stars(&mut view, output, true);
         }
@@ -141,15 +164,7 @@ impl Scene<'_> {
             view.push_panels(output, ABOVE);
         }
         if let Some(surface) = self.lock.surface_on(output) {
-            let surfaces = render_elements_from_surface_tree::<R, Element<R>>(
-                view.renderer,
-                surface,
-                Point::default(),
-                scale,
-                self.lock.alpha(),
-                Kind::Unspecified,
-            );
-            view.elements.extend(surfaces);
+            view.push_lock(surface, self.lock.alpha());
         }
         let drift = self.sway.drift(area, sway::LOCK);
         let alpha = self.lock.alpha();
@@ -332,8 +347,8 @@ impl Scene<'_> {
             .stars
             .flights
             .iter()
-            .filter(|flight| flight.is_on(output) && flight.is_locking() == locking);
-        for flight in flights.clone() {
+            .filter(|flight| flight.is_locking() == locking);
+        for flight in flights.clone().filter(|flight| flight.passes(output)) {
             if let Some(star) = flight.star() {
                 view.push_spot(Picture::Star, &star);
             }
@@ -353,7 +368,7 @@ impl Scene<'_> {
                 view.push_spot(Picture::Bubble, &ring);
             }
         }
-        for flight in flights.clone() {
+        for flight in flights.filter(|flight| flight.is_on(output)) {
             if let Some((rect, alpha)) = flight.body() {
                 let title = self.titles.of(&flight.window);
                 view.push_framed(title, &flight.window, flight.place, Some(rect), alpha);
@@ -407,8 +422,46 @@ impl Scene<'_> {
             self.push_cursor(renderer, at, scale, &mut elements);
         }
         let start = corner - shown.loc.to_physical_precise_round(scale);
+        elements.extend(inlay_elements::<R, Element<R>>(
+            renderer, window, start, scale,
+        ));
         elements.extend(window.render_elements(renderer, start, scale, 1.0));
         elements
+    }
+
+    fn push_carries<R>(
+        &self,
+        renderer: &mut R,
+        area: Rectangle<i32, Logical>,
+        scale: Scale<f64>,
+        elements: &mut Vec<Element<R>>,
+    ) where
+        R: Corners + ImportAll + ImportMem,
+        R::TextureId: Texture + Clone + Send + 'static,
+    {
+        for carry in self.carries.iter() {
+            let (at, alpha) = (carry.place() - area.loc.to_f64(), carry.alpha());
+            let before = elements.len();
+            if carry.icon.alive() {
+                elements.extend(render_elements_from_surface_tree::<R, Element<R>>(
+                    renderer,
+                    &carry.icon,
+                    at.to_physical(scale).to_i32_round(),
+                    scale,
+                    alpha,
+                    Kind::Unspecified,
+                ));
+            }
+            if elements.len() > before {
+                carry.remember(&*renderer);
+                continue;
+            }
+            for look in carry.looks().iter() {
+                let whole = Scale::from(1.0);
+                let pieces = look.elements(&*renderer, at, whole, scale, alpha);
+                elements.extend(pieces.into_iter().map(Element::Effect));
+            }
+        }
     }
 
     fn push_cursor<R>(
@@ -467,6 +520,8 @@ struct View<'a, R: Corners + ImportAll + ImportMem> {
     effects: usize,
     gallery: &'a Gallery,
     corners: Option<GlesTexProgram>,
+    tools: Option<Tools>,
+    filmed: bool,
 }
 
 impl<R> View<'_, R>
@@ -525,9 +580,17 @@ where
 
     fn push_panels(&mut self, output: &Output, layers: [Layer; 2]) {
         let map = layer_map_for_output(output);
+        let stands_in =
+            |panel: &LayerSurface| panel.namespace() == NOTCH_IN_FILMS && has_picture(panel);
+        let unwanted = if self.filmed && map.layers().any(stands_in) {
+            NOTCH
+        } else {
+            NOTCH_IN_FILMS
+        };
         for panel in layers
             .into_iter()
             .flat_map(|layer| map.layers_on(layer).rev())
+            .filter(|panel| panel.namespace() != unwanted)
         {
             if let Some(place) = map.layer_geometry(panel) {
                 let corner = place.loc.to_physical_precise_round(self.scale);
@@ -537,8 +600,126 @@ where
                     self.scale,
                     1.0,
                 ));
+                self.push_panes(panel.wl_surface(), place.loc);
             }
         }
+    }
+
+    fn push_panes(&mut self, surface: &WlSurface, corner: Point<i32, Logical>) {
+        if self.tools.is_none() {
+            return;
+        }
+        let scale = self.scale;
+        let shapes: Vec<_> = glass::wanted(surface)
+            .into_iter()
+            .take(GLASS_SHAPES)
+            .map(|mut wish| {
+                wish.area.loc += corner;
+                bent(&wish, scale)
+            })
+            .collect();
+        glass::with_marks(surface, |marks| {
+            self.push_pane(&marks[0], shapes, None, 1.0);
+        });
+    }
+
+    fn push_lock(&mut self, surface: &WlSurface, alpha: f32) {
+        let mut elements = render_elements_from_surface_tree::<R, Element<R>>(
+            self.renderer,
+            surface,
+            Point::default(),
+            self.scale,
+            alpha,
+            Kind::Unspecified,
+        );
+        if let Some(tools) = self.tools {
+            for surface in tree_of(surface) {
+                let id = Id::from_wayland_resource(&surface);
+                if let Some(place) = elements.iter().position(|element| *element.id() == id) {
+                    let seat = elements[place].geometry(self.scale);
+                    let panes = self.panes_behind(&surface, tools, seat, alpha);
+                    let below = place + 1;
+                    elements.splice(below..below, panes.into_iter().map(Element::Glass));
+                }
+            }
+        }
+        self.elements.extend(elements);
+    }
+
+    fn panes_behind(
+        &mut self,
+        surface: &WlSurface,
+        tools: Tools,
+        seat: Rectangle<i32, Physical>,
+        alpha: f32,
+    ) -> Vec<Pane> {
+        let wishes = glass::wanted(surface);
+        if wishes.is_empty() {
+            return Vec::new();
+        }
+        let context = self.renderer.context_id();
+        let shown = with_renderer_surface_state(surface, |state| {
+            Some((state.texture(context)?.clone(), state.current_commit()))
+        });
+        let Some((texture, commit)) = shown.flatten() else {
+            return Vec::new();
+        };
+        let Some(drawn) = self.renderer.plain(&texture) else {
+            return Vec::new();
+        };
+        let screen = self.area.size.to_physical_precise_round(self.scale);
+        let look = (screen, self.scale.x, alpha);
+        glass::with_marks(surface, |marks| {
+            let panes = marks.iter().zip(&wishes).filter_map(|(mark, wish)| {
+                let mask = (wish.cut != Cut::Whole).then(|| Mask {
+                    drawn: drawn.clone(),
+                    seat,
+                    commit,
+                    cut: wish.cut,
+                });
+                let (mut shape, bend) = bent(wish, self.scale);
+                shape.loc += seat.loc.to_f64();
+                Pane::new(mark, tools, vec![(shape, bend)], None, mask, look)
+            });
+            panes.collect()
+        })
+    }
+
+    fn push_pane(
+        &mut self,
+        mark: &Mark,
+        shapes: Vec<glass::Bent<Physical>>,
+        part: Option<Rectangle<i32, Physical>>,
+        alpha: f32,
+    ) {
+        let screen = self.area.size.to_physical_precise_round(self.scale);
+        let look = (screen, self.scale.x, alpha);
+        let pane = self
+            .tools
+            .and_then(|tools| Pane::new(mark, tools, shapes, part, None, look));
+        self.elements.extend(pane.map(Element::Glass));
+    }
+
+    fn push_window_glass(
+        &mut self,
+        title: Option<&Title>,
+        (place, content): (Rectangle<i32, Logical>, Rectangle<f64, Logical>),
+        (whole, alpha): (bool, f32),
+        round: Option<&Round>,
+    ) {
+        let (Some(title), Some(round)) = (title, round) else {
+            return;
+        };
+        if theme().glass.is_plain() {
+            return;
+        }
+        let part = (!whole).then(|| {
+            let bar = Shape::new(title, place, content).bar;
+            let corner = self.physical(bar.loc);
+            let far = self.physical(bar.loc + bar.size.to_point());
+            Rectangle::new(corner, (far - corner).to_size())
+        });
+        self.push_pane(&title.glass, vec![(round.clip, round.radius)], part, alpha);
     }
 
     fn physical(&self, at: Point<f64, Logical>) -> Point<i32, Physical> {
@@ -584,9 +765,15 @@ where
         }
         if let Some(surface) = &surface {
             let corner = Point::default() - window.geometry().loc;
+            for (inlay, offset) in inlay::surfaces(window) {
+                self.push_tree(&inlay, corner + offset, place, shown, alpha, round.as_ref());
+            }
             self.push_tree(surface, corner, place, shown, alpha, round.as_ref());
         }
-        self.push_line(title, alpha, round);
+        let whole = self.tools.is_some()
+            && surface.is_some_and(|surface| !glass::wanted(&surface).is_empty());
+        self.push_line(title, alpha, round.clone());
+        self.push_window_glass(title, (place, content), (whole, alpha), round.as_ref());
     }
 
     fn push_ghost(&mut self, ghost: &Ghost) {
@@ -612,7 +799,8 @@ where
                 });
             }
         }
-        self.push_line(title, alpha, round);
+        self.push_line(title, alpha, round.clone());
+        self.push_window_glass(title, (ghost.place, content), (true, alpha), round.as_ref());
     }
 
     fn push_line(&mut self, title: Option<&Title>, alpha: f32, round: Option<Round>) {
@@ -628,7 +816,9 @@ where
         round.radius += round.line;
         round.clip.loc -= Point::from((round.line, round.line));
         round.clip.size += Size::from((round.line * 2.0, round.line * 2.0));
-        let alpha = alpha * title.alpha() * strength;
+        let glass = theme().glass;
+        let strength = strength * (1.0 - glass.share * glass.liquid);
+        let alpha = alpha * title.roundness() as f32 * strength;
         self.push_plain(Picture::Line, title.line.clone(), alpha, &round, round.clip);
     }
 
@@ -667,6 +857,7 @@ where
         if label > 0.0 {
             self.push_strip(&title.label, (0.0, label), bar.loc.x, look);
         }
+        let alpha = alpha * theme().glass.veil;
         let corner = self.physical(bar.loc);
         let far = self.physical(bar.loc + bar.size.to_point());
         let rect = Rectangle::new(corner, (far - corner).to_size());
@@ -769,6 +960,48 @@ where
     }
 }
 
+fn bent(wish: &Wish<Logical>, scale: Scale<f64>) -> glass::Bent<Physical> {
+    let bend = f64::from(wish.bend) * scale.x;
+    (wish.area.to_f64().to_physical(scale), bend)
+}
+
+fn tree_of(surface: &WlSurface) -> Vec<WlSurface> {
+    let mut surfaces = Vec::new();
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, ()| TraversalAction::DoChildren(()),
+        |surface, _, ()| surfaces.push(surface.clone()),
+        |_, _, ()| true,
+    );
+    surfaces
+}
+
+pub fn inlay_elements<R, E>(
+    renderer: &mut R,
+    window: &Window,
+    start: Point<i32, Physical>,
+    scale: Scale<f64>,
+) -> Vec<E>
+where
+    R: ImportAll + ImportMem,
+    R::TextureId: Texture + Clone + 'static,
+    E: From<WaylandSurfaceRenderElement<R>>,
+{
+    let mut elements = Vec::new();
+    for (surface, offset) in inlay::surfaces(window) {
+        elements.extend(render_elements_from_surface_tree::<R, E>(
+            renderer,
+            &surface,
+            start + offset.to_physical_precise_round(scale),
+            scale,
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+    elements
+}
+
 type StripLook<'a> = (Rectangle<f64, Logical>, f64, f32, Option<&'a Round>);
 
 struct Shape {
@@ -792,7 +1025,7 @@ impl Shape {
             frame: Rectangle::new(corner, (content.size.w, content.size.h + height).into()),
             across: stretch.x,
             radius: f64::from(theme().corners)
-                * f64::from(title.alpha())
+                * title.roundness()
                 * stretch.x.min(stretch.y).min(1.0),
         }
     }

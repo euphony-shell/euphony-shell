@@ -528,7 +528,10 @@ pub fn load() -> (Shortcuts, usize) {
 
 impl Shortcuts {
     pub fn save(&self) -> io::Result<()> {
-        lists::write(SHORTCUTS_FILE, &self.lines())
+        let file = lists::locate(SHORTCUTS_FILE);
+        let file = file.ok_or_else(|| io::Error::other("no config directory"))?;
+        let strange = |line: &str| Self::default().apply(line).is_none();
+        lists::renew(&file, &self.lines(), strange)
     }
 
     fn parse(lines: &[String]) -> (Self, Vec<&str>) {

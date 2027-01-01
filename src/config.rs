@@ -1,6 +1,8 @@
 use std::{ops::RangeInclusive, time::Duration};
 
 pub const SURFACE_HEIGHT: u32 = 370;
+pub const NOTCH: &str = "euphony-notch";
+pub const NOTCH_IN_FILMS: &str = "euphony-notch-in-films";
 
 pub struct Shape {
     pub width: f32,
@@ -138,6 +140,7 @@ pub const WALLPAPER_LARGEST: (u32, u32) = (3840, 2160);
 pub const LOOKS_FOLDER: &str = "euphony/themes";
 pub const OPACITIES: RangeInclusive<u8> = 30..=100;
 pub const CORNERS: RangeInclusive<u8> = 0..=24;
+pub const SHARES: RangeInclusive<u8> = 0..=100;
 pub const LEAST_CONTRAST: f32 = 2.0;
 pub const OWN_BUTTONS_FILE: &str = "euphony/own-buttons";
 pub const SETTINGS_FILE: &str = "euphony/settings";
@@ -222,6 +225,8 @@ pub const OWN_ICONS: &str = "euphony-";
 pub const ICON_CONTRAST: f32 = 3.0;
 pub const NO_ICON: &str = "application-default-icon";
 pub const ICON_PIXELS: u32 = 96;
+pub const ICON_FILE_BYTES: u64 = 8 << 20;
+pub const ICON_SOURCE_SIDE: u32 = 4096;
 pub const ICON_SHARE: f32 = 0.96;
 pub const ICON_FADE: f32 = 0.25;
 pub const IDLE_STRENGTH: f32 = 0.82;
@@ -273,6 +278,12 @@ pub const NOTE_SHORTEST: Duration = Duration::from_secs(3);
 pub const NOTE_LONGEST: Duration = Duration::from_secs(12);
 pub const NOTE_LINGER: Duration = Duration::from_secs(2);
 pub const NOTES_KEPT: usize = 5;
+pub const NOTE_LETTERS: usize = 1000;
+pub const NOTE_RAW_LETTERS: usize = 8192;
+pub const SONG_LETTERS: usize = 300;
+pub const NOTE_PICTURE_SIDE: usize = 2048;
+pub const NOTE_FLOOD: usize = 20;
+pub const NOTE_FLOOD_WINDOW: Duration = Duration::from_secs(1);
 
 pub const WRONG: Rgba = [232, 92, 92, 255];
 
@@ -354,6 +365,7 @@ pub const PEEK_BYTES: u64 = 16 << 10;
 pub const PEEK_LINES: usize = 40;
 pub const ART_PIXELS: u32 = 144;
 pub const PLAYER_PATIENCE: Duration = Duration::from_secs(2);
+pub const SEEK_PATIENCE: Duration = Duration::from_secs(1);
 pub const TILE_SIZE: (f32, f32) = (360.0, 146.0);
 pub const MUSIC_SIZE: (f32, f32) = (384.0, 180.0);
 pub const BEAT_PACE: Duration = Duration::from_millis(20);
@@ -387,6 +399,16 @@ pub const CAMERA_COLOR: Rgba = [104, 196, 128, 255];
 pub const DEVICE_NOTE: u32 = u32::MAX - 2;
 pub const PHOTO_ROOM: (u32, u32) = (1920, 1200);
 pub const PHOTO_WORKERS: usize = 3;
+pub const BOX_ROOTS: [&str; 5] = ["/bin", "/sbin", "/lib", "/lib32", "/lib64"];
+pub const BOX_READS: [&str; 5] = [
+    "/etc/alternatives",
+    "/etc/fonts",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf.d",
+    "/var/cache/fontconfig",
+];
+pub const BOX_PLUGINS: &str = ".cache/gstreamer-1.0";
+pub const BOX_ROOM: &str = "268435456";
 pub const PHOTO_KEPT: usize = 5;
 pub const PHOTO_DETAIL: (u32, u32) = (5000, 5000);
 pub const PHOTO_LARGEST: u32 = 8192;

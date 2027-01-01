@@ -1,25 +1,26 @@
 use std::{
     error::Error,
     sync::mpsc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use euphony_ui::{
     clock::elapsed_label,
     config::{
-        COLLAPSED, DEVICE_NOTE, FILM_SPREAD, GREETING_LASTS, NOTE_SHORTEST, PAGE_PAUSE, PAGE_REACH,
-        PAGE_SLIDE, PAUSED_SECONDS, PLAYERS_VISIBLE, PROGRESS_SILENCE, SCROLL_STEP, SENSE_PATIENCE,
-        TIMER_LONGEST, TIMER_MINUTES, TIMER_NOTE, TIMER_USUAL, WING_REACH,
+        COLLAPSED, DEVICE_NOTE, FILM_SPREAD, GREETING_LASTS, MUSIC_SIZE, NOTE_SHORTEST, PAGE_PAUSE,
+        PAGE_REACH, PAGE_SLIDE, PAUSED_SECONDS, PLAYERS_VISIBLE, PROGRESS_SILENCE, SCROLL_STEP,
+        SENSE_PATIENCE, TIMER_LONGEST, TIMER_MINUTES, TIMER_NOTE, TIMER_USUAL, WING_REACH,
     },
     level::Level,
     live::{
         ACTS, Act, Live, Page, TOUCHES, Touch, Tune, app_names, copy_name, on_pod, on_wing, pages,
-        pod_center, touch_at,
+        pod_center, share_at, touch_at,
     },
     music::{self, Track, Wish},
     notes::Note,
     remote::Mode,
     senses::{self, Used},
+    slider::{Slider, share_of},
     spring::Spring,
     timer::{self, Countdown},
     vitals::{self, Order},
@@ -34,10 +35,16 @@ use smithay_client_toolkit::{
 
 use super::{App, Bar};
 
-pub struct Motion {
+#[derive(Default)]
+struct Wings {
     spread: Spring,
     signs: [Spring; ACTS],
     pods: [Spring; ACTS],
+}
+
+pub struct Motion {
+    wings: Wings,
+    plain: Wings,
     tiles: [Spring; ACTS],
     awake: [Spring; ACTS],
     going: Spring,
@@ -47,6 +54,8 @@ pub struct Motion {
     picked: Spring,
     keys: [Spring; 3],
     line: Spring,
+    renamed: Spring,
+    pub slider: Slider,
     beat: Spring,
     tempo: f32,
     pub pad: Spring,
@@ -82,10 +91,11 @@ pub struct Acts {
     noticing: Option<RegistrationToken>,
     charge: Option<(u32, bool)>,
     tunes: [Option<Tune>; 2],
-    apps: Vec<(u32, String)>,
+    apps: [Vec<(u32, String)>; 2],
     way: f32,
     greeting: Option<RegistrationToken>,
     playing: bool,
+    has_player: bool,
     shown: bool,
     resting: Option<RegistrationToken>,
     ticking: Option<RegistrationToken>,
@@ -95,9 +105,8 @@ pub struct Acts {
 impl Default for Motion {
     fn default() -> Self {
         Self {
-            spread: Spring::default(),
-            signs: Default::default(),
-            pods: Default::default(),
+            wings: Wings::default(),
+            plain: Wings::default(),
             tiles: Default::default(),
             awake: Default::default(),
             going: Spring::default(),
@@ -107,6 +116,8 @@ impl Default for Motion {
             picked: Spring::tuned(0.4, 0.82),
             keys: [0.42, 0.47, 0.52].map(|response| Spring::tuned(response, 0.76)),
             line: Spring::tuned(0.46, 0.86),
+            renamed: Spring::tuned(0.4, 1.0),
+            slider: Slider::default(),
             beat: Spring::tuned(0.5, 1.0),
             tempo: 0.0,
             pad: Spring::tuned(0.4, 0.8),
@@ -122,78 +133,7 @@ impl Default for Motion {
     }
 }
 
-impl Motion {
-    pub fn beats(&self) -> bool {
-        let music = Act::Music as usize;
-        let seen = self.signs[music].target() > 0.0 || self.tiles[music].target() > 0.0;
-        let locked = self.pad.target() > 0.0 && self.greet.target() <= 0.0;
-        seen && !locked && self.beat.target() > 0.0
-    }
-
-    pub fn play(&mut self, elapsed: f32) {
-        self.tempo += elapsed * self.beat.value.max(0.0);
-    }
-
-    pub fn springs(&self) -> impl Iterator<Item = &Spring> {
-        [
-            &self.spread,
-            &self.going,
-            &self.turned,
-            &self.copied,
-            &self.crowd,
-            &self.picked,
-            &self.line,
-            &self.beat,
-            &self.pad,
-            &self.greet,
-            &self.shackle,
-            &self.page,
-        ]
-        .into_iter()
-        .chain(&self.keys)
-        .chain(&self.signs)
-        .chain(&self.pods)
-        .chain(&self.tiles)
-        .chain(&self.awake)
-        .chain(&self.spies)
-        .chain(&self.warm)
-    }
-
-    pub fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
-        [
-            &mut self.spread,
-            &mut self.going,
-            &mut self.turned,
-            &mut self.copied,
-            &mut self.crowd,
-            &mut self.picked,
-            &mut self.line,
-            &mut self.beat,
-            &mut self.pad,
-            &mut self.greet,
-            &mut self.shackle,
-            &mut self.page,
-        ]
-        .into_iter()
-        .chain(&mut self.keys)
-        .chain(&mut self.signs)
-        .chain(&mut self.pods)
-        .chain(&mut self.tiles)
-        .chain(&mut self.awake)
-        .chain(&mut self.spies)
-        .chain(&mut self.warm)
-    }
-
-    pub fn spread(&self) -> f32 {
-        self.spread.target() * WING_REACH
-    }
-
-    fn on(&self, springs: &[Spring; ACTS]) -> Option<Act> {
-        Act::ALL
-            .into_iter()
-            .find(|act| springs[*act as usize].target() > 0.0)
-    }
-
+impl Wings {
     fn head_to(&mut self, acts: &[Act], filmed: bool) {
         let mut acts = acts.iter().copied();
         let sign = if filmed { None } else { acts.next() };
@@ -209,6 +149,102 @@ impl Motion {
             self.signs[index].set_target(f32::from(sign == Some(act)));
             self.pods[index].set_target(f32::from(pod == Some(act)));
         }
+    }
+
+    fn springs(&self) -> impl Iterator<Item = &Spring> {
+        [&self.spread]
+            .into_iter()
+            .chain(&self.signs)
+            .chain(&self.pods)
+    }
+
+    fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
+        [&mut self.spread]
+            .into_iter()
+            .chain(&mut self.signs)
+            .chain(&mut self.pods)
+    }
+}
+
+impl Motion {
+    pub fn beats(&self) -> bool {
+        let music = Act::Music as usize;
+        let seen = [&self.wings.signs, &self.plain.signs, &self.tiles]
+            .into_iter()
+            .any(|springs| springs[music].target() > 0.0);
+        let locked = self.pad.target() > 0.0 && self.greet.target() <= 0.0;
+        seen && !locked && self.beat.target() > 0.0
+    }
+
+    pub fn play(&mut self, elapsed: f32) {
+        self.tempo += elapsed * self.beat.value.max(0.0);
+    }
+
+    pub fn springs(&self) -> impl Iterator<Item = &Spring> {
+        [
+            &self.going,
+            &self.turned,
+            &self.copied,
+            &self.crowd,
+            &self.picked,
+            &self.line,
+            &self.renamed,
+            &self.slider.slip,
+            &self.beat,
+            &self.pad,
+            &self.greet,
+            &self.shackle,
+            &self.page,
+        ]
+        .into_iter()
+        .chain(&self.keys)
+        .chain(self.wings.springs())
+        .chain(self.plain.springs())
+        .chain(&self.tiles)
+        .chain(&self.awake)
+        .chain(&self.spies)
+        .chain(&self.warm)
+    }
+
+    pub fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
+        [
+            &mut self.going,
+            &mut self.turned,
+            &mut self.copied,
+            &mut self.crowd,
+            &mut self.picked,
+            &mut self.line,
+            &mut self.renamed,
+            &mut self.slider.slip,
+            &mut self.beat,
+            &mut self.pad,
+            &mut self.greet,
+            &mut self.shackle,
+            &mut self.page,
+        ]
+        .into_iter()
+        .chain(&mut self.keys)
+        .chain(self.wings.springs_mut())
+        .chain(self.plain.springs_mut())
+        .chain(&mut self.tiles)
+        .chain(&mut self.awake)
+        .chain(&mut self.spies)
+        .chain(&mut self.warm)
+    }
+
+    pub fn spread(&self) -> f32 {
+        self.wings.spread.target() * WING_REACH
+    }
+
+    fn on(&self, springs: &[Spring; ACTS]) -> Option<Act> {
+        Act::ALL
+            .into_iter()
+            .find(|act| springs[*act as usize].target() > 0.0)
+    }
+
+    fn head_to(&mut self, acts: &[Act], filmed: bool) {
+        self.wings.head_to(acts, filmed);
+        self.plain.head_to(acts, false);
     }
 
     fn show_page(&mut self, pages: Vec<Page>, act: Option<Act>, seen: bool) {
@@ -245,6 +281,9 @@ impl Motion {
         for spring in self.keys.iter_mut().chain([&mut self.line]) {
             spring.set_target(music);
         }
+        if music == 0.0 {
+            self.slider.forget();
+        }
     }
 
     pub fn point(&mut self, touch: Option<Touch>) {
@@ -268,10 +307,11 @@ impl Acts {
             noticing: None,
             charge: vitals::charge(),
             tunes: [None, None],
-            apps: Vec::new(),
+            apps: Default::default(),
             way: 1.0,
             greeting: None,
             playing: false,
+            has_player: false,
             shown: false,
             resting: None,
             ticking: None,
@@ -290,14 +330,25 @@ impl Acts {
         self.tunes[1].as_ref().map(|tune| &tune.track)
     }
 
-    pub fn look<'a>(&'a self, motion: &'a Motion, film: (&'a str, f32, usize)) -> Live<'a> {
+    pub fn look<'a>(
+        &'a self,
+        motion: &'a Motion,
+        film: (&'a str, f32, usize),
+        plain: bool,
+    ) -> Live<'a> {
+        let wings = if plain { &motion.plain } else { &motion.wings };
         let values = |springs: &[Spring; ACTS]| std::array::from_fn(|act| springs[act].value);
         let now = SystemTime::now();
+        let track = self.track();
+        let mut tiles = values(&motion.tiles);
+        if plain {
+            tiles[Act::Film as usize] = 0.0;
+        }
         Live {
-            spread: motion.spread.value * WING_REACH,
-            signs: values(&motion.signs),
-            pods: values(&motion.pods),
-            tiles: values(&motion.tiles),
+            spread: wings.spread.value * WING_REACH,
+            signs: values(&wings.signs),
+            pods: values(&wings.pods),
+            tiles,
             slides: Act::ALL.map(|act| motion.slide(act)),
             pages: &motion.pages,
             page: motion.page.value,
@@ -313,9 +364,13 @@ impl Acts {
             turned: motion.turned.value,
             copy: (motion.copied.value, &self.copy_words.0, &self.copy_words.1),
             spies: [motion.spies[0].value, motion.spies[1].value],
-            passed: self.track().and_then(Track::passed),
+            passed: track.and_then(|track| motion.slider.passed(track)),
+            run: track
+                .and_then(|track| motion.slider.share(track))
+                .unwrap_or(0.0),
             warm: std::array::from_fn(|index| motion.warm[index].value),
-            apps: &self.apps,
+            apps: [&self.apps[0], &self.apps[1]],
+            renamed: motion.renamed.value,
             crowd: motion.crowd.value,
             picked: motion.picked.value,
             way: self.way,
@@ -350,6 +405,7 @@ impl App {
         let playing = track.as_ref().is_some_and(|track| track.playing);
         let paused = self.acts.playing && !playing;
         self.acts.playing = playing;
+        self.acts.has_player = track.is_some();
         if playing || track.is_none() {
             self.acts.shown = playing;
             if let Some(timer) = self.acts.resting.take() {
@@ -384,12 +440,18 @@ impl App {
     fn meet_players(&mut self, players: &[(u32, String)]) {
         let crowded = players.len() > 1;
         let apps = app_names(&mut self.text, players);
-        let new = crowded && apps != self.acts.apps;
+        let new = crowded && apps != self.acts.apps[1];
+        let keys = |apps: &[(u32, String)]| apps.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        let renamed = new && keys(&apps) == keys(&self.acts.apps[1]);
         if new {
-            self.acts.apps = apps;
+            self.acts.apps[0] = std::mem::replace(&mut self.acts.apps[1], apps);
         }
         for bar in &mut self.bars {
-            if new {
+            if renamed {
+                bar.live.renamed.jump(0.0);
+                bar.live.renamed.set_target(1.0);
+            } else if new {
+                bar.live.renamed.jump(1.0);
                 bar.live.crowd.jump(0.0);
             }
             bar.live.crowd.set_target(f32::from(crowded));
@@ -451,9 +513,17 @@ impl App {
     fn change_tune(&mut self, track: Track) {
         self.meet_players(&track.players);
         self.pick(&track);
+        if let Some(before) = self.acts.tunes[1].as_ref() {
+            for bar in &mut self.bars {
+                if bar.live.tile == Some(Act::Music) {
+                    bar.live.slider.follow(&before.track, &track);
+                }
+            }
+        }
         if let Some(tune) = &mut self.acts.tunes[1]
             && tune.track.song == track.song
             && tune.track.key == track.key
+            && tune.track.app() == track.app()
         {
             if tune.track.art.is_some() != track.art.is_some()
                 || tune.track.players.len() != track.players.len()
@@ -503,11 +573,15 @@ impl App {
     }
 
     pub fn mark_acts(&mut self, index: usize) {
-        let filmed = self.film_on(&self.bars[index]);
+        self.seat_twin(index);
+        let over = self.film_covers_all(&self.bars[index]);
+        let filmed = self.film_on(&self.bars[index]) && self.bars[index].may_tell();
         let acts = self.acts.list();
         let running = self.acts.countdown.is_none_or(|it| it.is_running());
         self.mark_pages(index);
         let bar = &mut self.bars[index];
+        bar.over = over && filmed;
+        bar.hide();
         bar.filmed.set_target(f32::from(filmed));
         if !filmed {
             bar.stopping.set_target(0.0);
@@ -534,7 +608,7 @@ impl App {
         let filming = self.film_on(&self.bars[index]);
         let mut busy = if filming { vec![Act::Film] } else { Vec::new() };
         busy.extend(self.acts.list());
-        let music = self.acts.track().map(|_| Act::Music);
+        let music = self.acts.has_player.then_some(Act::Music);
         let ready: Vec<Act> = music.into_iter().chain([Act::Timer, Act::Film]).collect();
         let bar = &mut self.bars[index];
         let seen = bar.open.value > 0.0 || !bar.live.is_closed();
@@ -565,6 +639,7 @@ impl App {
         let calls = open || self.on_clock(index, at) || self.act_at(index, at).is_some();
         let free = !matches!(bar.status.mode, Mode::Covered | Mode::Choosing)
             && self.dragging.is_none()
+            && !bar.live.slider.is_held()
             && self.note_on(bar).is_none()
             && self.ask_on(bar).is_none();
         if !calls || !free {
@@ -713,7 +788,7 @@ impl App {
     }
 
     pub fn wing_act(&self, bar: &Bar) -> Option<Act> {
-        bar.live.on(&bar.live.signs)
+        bar.live.on(&bar.live.wings.signs)
     }
 
     pub fn act_at(&self, index: usize, (x, y): (f64, f64)) -> Option<Act> {
@@ -726,12 +801,12 @@ impl App {
         if on_wing(spot, self.clock_center(bar), spread) {
             return self.wing_act(bar);
         }
-        let pod = bar.live.on(&bar.live.pods)?;
+        let pod = bar.live.on(&bar.live.wings.pods)?;
         on_pod(spot, self.pod_place(bar)).then_some(pod)
     }
 
     pub fn has_pod(&self, bar: &Bar) -> bool {
-        bar.live.on(&bar.live.pods).is_some()
+        bar.live.on(&bar.live.wings.pods).is_some()
     }
 
     pub fn pod_place(&self, bar: &Bar) -> f32 {
@@ -887,14 +962,40 @@ impl App {
         let usable = match touch {
             Touch::Previous => track.is_some_and(|track| track.goes_back),
             Touch::Next => track.is_some_and(|track| track.goes_on),
+            Touch::Line => track.is_some_and(|track| track.seeks && share_of(track).is_some()),
             _ => true,
         };
         usable.then_some(touch)
     }
 
+    pub fn hold_line(&mut self, index: usize, x: f64) {
+        let bar = &mut self.bars[index];
+        let share = share_at(x as f32, bar.center(MUSIC_SIZE.0));
+        if let Some(tune) = &self.acts.tunes[1] {
+            bar.live.slider.hold(&tune.track, share);
+        }
+        self.redraw(index);
+    }
+
+    pub fn release_line(&mut self) {
+        let Some(tune) = &mut self.acts.tunes[1] else {
+            return;
+        };
+        let mut sliders = self.bars.iter_mut().map(|bar| &mut bar.live.slider);
+        let Some(place) = sliders.find_map(|slider| slider.release(&tune.track)) else {
+            return;
+        };
+        tune.track.place = Some((place, Instant::now()));
+        let key = tune.track.key;
+        self.wish(Wish::Seek(key, place));
+        self.tick();
+        self.redraw_acts();
+    }
+
     pub fn use_touch(&mut self, index: usize, touch: Touch) {
         let now = SystemTime::now();
         match touch {
+            Touch::Line => {}
             Touch::Cut => self.ask("cut"),
             Touch::Film(reach, _) => {
                 self.filming = Some(reach);
@@ -905,7 +1006,7 @@ impl App {
             Touch::Toggle => self.wish(Wish::Toggle),
             Touch::Next => self.wish(Wish::Next),
             Touch::Player(index, _) => {
-                if let Some((key, _)) = self.acts.apps.get(usize::from(index)) {
+                if let Some((key, _)) = self.acts.apps[1].get(usize::from(index)) {
                     self.wish(Wish::Pick(*key));
                 }
             }
@@ -977,11 +1078,17 @@ mod tests {
         let mut motion = Motion::default();
         let both = [Act::Timer, Act::Music];
         motion.head_to(&both, false);
-        let shown = |motion: &Motion| (motion.on(&motion.signs), motion.on(&motion.pods));
+        let shown = |motion: &Motion| {
+            let Wings { signs, pods, .. } = &motion.wings;
+            (motion.on(signs), motion.on(pods))
+        };
         assert_eq!(shown(&motion), (Some(Act::Timer), Some(Act::Music)));
         motion.head_to(&both, true);
         assert_eq!(shown(&motion), (None, Some(Act::Timer)));
         assert_eq!(motion.spread(), FILM_SPREAD);
+        let plain = &motion.plain;
+        let untold = (motion.on(&plain.signs), motion.on(&plain.pods));
+        assert_eq!(untold, (Some(Act::Timer), Some(Act::Music)));
         motion.head_to(&[Act::Copy, Act::Music], false);
         assert_eq!(shown(&motion), (Some(Act::Copy), Some(Act::Music)));
         motion.head_to(&[Act::Music], false);

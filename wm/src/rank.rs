@@ -1,12 +1,42 @@
-use std::{os::unix::process::CommandExt, process::Command};
+use std::{os::unix::process::CommandExt, process::Command, sync::OnceLock};
 
-use smithay::reexports::rustix::process::{getpriority_process, setpriority_process};
+use smithay::reexports::rustix::process::{
+    Resource, Rlimit, getpriority_process, getrlimit, setpriority_process, setrlimit,
+};
 
 use crate::config::APPLICATION_RANK;
+
+static USUAL_FILES: OnceLock<Rlimit> = OnceLock::new();
+
+pub fn make_room() {
+    let usual = getrlimit(Resource::Nofile);
+    if usual.current == usual.maximum || USUAL_FILES.set(usual).is_err() {
+        return;
+    }
+    let room = Rlimit {
+        current: usual.maximum,
+        ..usual
+    };
+    if let Err(error) = setrlimit(Resource::Nofile, room) {
+        eprintln!("cannot make room for more open files: {error}");
+    }
+}
 
 pub fn step_down(command: &mut Command) {
     if getpriority_process(None).is_ok_and(|own| own < APPLICATION_RANK) {
         start_at(command, APPLICATION_RANK);
+    }
+    if let Some(&usual) = USUAL_FILES.get() {
+        open_usual_files(command, usual);
+    }
+}
+
+fn open_usual_files(command: &mut Command, usual: Rlimit) {
+    unsafe {
+        command.pre_exec(move || {
+            let _ = setrlimit(Resource::Nofile, usual);
+            Ok(())
+        });
     }
 }
 
@@ -35,6 +65,20 @@ mod tests {
         let mut command = Command::new("cat");
         start_at(&mut command, 19);
         assert_eq!(rank_of(&mut command), 19);
+    }
+
+    #[test]
+    fn a_program_opens_as_many_files_as_usual() {
+        let maximum = getrlimit(Resource::Nofile).maximum;
+        let mut command = Command::new("sh");
+        command.args(["-c", "ulimit -Sn"]);
+        let usual = Rlimit {
+            current: Some(512),
+            maximum,
+        };
+        open_usual_files(&mut command, usual);
+        let output = command.output().unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "512");
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::{
     folder::natural,
     form::{Form, Kind, Place},
     image::Picture,
+    paths::shown,
     pictures::is_picture,
     question::Question,
     sheet::{Frame, Sheet},
@@ -235,7 +236,7 @@ impl Photo {
             return;
         };
         let name = path.file_name().unwrap_or_default();
-        self.title = Some(name.to_string_lossy().into_owned());
+        self.title = Some(shown(name).into_owned());
         self.pending = true;
         self.room.want(path, self.limit);
         let way = if self.way < 0.0 { -1 } else { 1 };
@@ -593,7 +594,7 @@ impl Photo {
                 return;
             }
         };
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = shown(path.file_name().unwrap_or_default());
         self.whisper.tell(format!("Saved as {name}"));
         self.forget();
         (self.paths, self.at) = gather(&path);
@@ -993,7 +994,7 @@ impl App for Photo {
     }
 
     fn draw(&self, sheet: &mut Sheet) {
-        sheet.panel(self.whole(), 0.0, ground(self.awake.value), 1.0);
+        sheet.ground(self.whole(), 0.0, ground(self.awake.value));
         let turned = self.turned.value.clamp(0.0, 1.0);
         if let Some(old) = self.old.as_ref().filter(|_| turned < 1.0) {
             if self.sharpening {

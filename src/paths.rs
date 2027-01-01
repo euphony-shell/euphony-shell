@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     ffi::{CString, OsStr, OsString, c_char, c_int, c_uint},
     fmt::Write,
     io,
@@ -53,6 +54,20 @@ pub fn from_address(address: &str) -> Option<PathBuf> {
     let place = address.trim().strip_prefix("file://")?;
     let path = decode(&place[place.find('/')?..]);
     path.file_name().is_some().then_some(path)
+}
+
+pub fn shown(name: &OsStr) -> Cow<'_, str> {
+    let words = name.to_string_lossy();
+    if words.contains(char::is_control) {
+        words
+            .replace(
+                char::is_control,
+                char::REPLACEMENT_CHARACTER.encode_utf8(&mut [0; 4]),
+            )
+            .into()
+    } else {
+        words
+    }
 }
 
 pub fn exists(path: &Path) -> bool {
@@ -121,6 +136,15 @@ mod tests {
             address(Path::new("/a/b~c!d*e'f(g)h&i=j:k@l+m$n,o;p?q[r]s%t")),
             "file:///a/b~c!d*e'f(g)h&i=j:k@l+m$n,o%3Bp%3Fq%5Br%5Ds%25t"
         );
+    }
+
+    #[test]
+    fn a_shown_name_stays_on_one_line() {
+        assert_eq!(
+            shown("cat.png\n\n.sh".as_ref()),
+            "cat.png\u{fffd}\u{fffd}.sh"
+        );
+        assert_eq!(shown("to é.txt".as_ref()), "to é.txt");
     }
 
     #[test]

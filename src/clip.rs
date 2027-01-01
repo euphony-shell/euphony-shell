@@ -6,6 +6,8 @@ const MARKED: &str = "x-special/gnome-copied-files";
 const ADDRESSES: &str = "text/uri-list";
 const WORDS: &str = "text/plain;charset=utf-8";
 
+pub const CARRIED: &str = "application/x-euphony-index";
+pub const DROPPED: &[&str] = &[ADDRESSES];
 pub const FILES: &[&str] = &[MARKED, ADDRESSES];
 pub const TEXT: &[&str] = &[WORDS, "UTF8_STRING", "text/plain"];
 
@@ -29,16 +31,23 @@ pub struct Load {
 impl Load {
     pub fn offer(&self) -> Errand {
         let addresses: Vec<String> = self.paths.iter().map(|path| address(path)).collect();
-        let places = self.paths.iter().map(|path| path.to_string_lossy());
         let word = if self.cut { "cut" } else { "copy" };
-        Errand::Offer(vec![
-            (MARKED, format!("{word}\n{}", addresses.join("\n"))),
-            (
-                ADDRESSES,
-                addresses.iter().map(|line| format!("{line}\r\n")).collect(),
-            ),
+        let marked = (MARKED, format!("{word}\n{}", addresses.join("\n")));
+        Errand::Offer([marked].into_iter().chain(self.plain()).collect())
+    }
+
+    pub fn carried(&self) -> Vec<Piece> {
+        let mark = (CARRIED, String::new());
+        self.plain().into_iter().chain([mark]).collect()
+    }
+
+    fn plain(&self) -> [Piece; 2] {
+        let lines = self.paths.iter().map(|path| address(path) + "\r\n");
+        let places = self.paths.iter().map(|path| path.to_string_lossy());
+        [
+            (ADDRESSES, lines.collect()),
             (WORDS, places.collect::<Vec<_>>().join("\n")),
-        ])
+        ]
     }
 
     pub fn read((_, words): &Piece) -> Option<Self> {
@@ -62,9 +71,12 @@ mod tests {
             };
             assert_eq!(Load::read(&pieces[0]), Some(load.clone()));
             let copied = Load { cut: false, ..load };
-            assert_eq!(Load::read(&pieces[1]), Some(copied));
+            assert_eq!(Load::read(&pieces[1]), Some(copied.clone()));
             assert_eq!(Load::read(&pieces[2]), None);
             assert_eq!(pieces[2].1, "/a/one é.txt\n/b/100% #2");
+            let carried = Load { cut, ..copied }.carried();
+            assert_eq!(carried[..2], pieces[1..]);
+            assert_eq!(carried[2], (CARRIED, String::new()));
         }
     }
 }

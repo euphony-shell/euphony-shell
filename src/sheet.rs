@@ -9,8 +9,10 @@ use tiny_skia::{Path, Transform};
 use crate::{
     canvas::{Area, Canvas, is_empty, overlap, path_area, turned_bounds},
     config::Rgba,
+    glass::{Cut, Pane, pane},
     image::Picture,
     text::{Line, Style, Text},
+    theme::theme,
 };
 
 pub type Frame = [f32; 4];
@@ -37,6 +39,7 @@ pub struct Sheet<'a, 'b> {
     pub hidden: Area,
     pub shift: (f32, f32),
     pub opacity: f32,
+    pub panes: Vec<Pane>,
 }
 
 fn print(look: impl Hash) -> u64 {
@@ -130,6 +133,14 @@ impl<'a, 'b> Sheet<'a, 'b> {
             hidden: [0; 4],
             shift: (0.0, 0.0),
             opacity: 1.0,
+            panes: Vec::new(),
+        }
+    }
+
+    pub fn glaze(&mut self, frame: Frame, radius: f32, cut: Cut) {
+        if self.opacity > 0.0 {
+            let pane = pane(self.moved(frame), radius);
+            self.panes.push(Pane { cut, ..pane });
         }
     }
 
@@ -174,6 +185,24 @@ impl<'a, 'b> Sheet<'a, 'b> {
             let look = (0_u8, numbers.map(f32::to_bits), color);
             self.put(whole(frame), look, |canvas, _| {
                 canvas.panel(frame, radius, color, opacity);
+            });
+        }
+    }
+
+    pub fn ground(&mut self, [x, y, width, height]: Frame, side: f32, color: Rgba) {
+        let glass = theme().glass;
+        let [r, g, b, _] = color;
+        let side = side.round().clamp(0.0, width);
+        let parts = [
+            ([x, y, side, height], glass.veil),
+            ([x + side, y, width - side, height], glass.sheer),
+        ];
+        for (frame, veil) in parts.into_iter().filter(|(frame, _)| frame[2] > 0.0) {
+            let color = [r, g, b, (veil * 255.0).round() as u8];
+            let look = (8_u8, frame.map(f32::to_bits), color);
+            self.put(whole(frame), look, |canvas, _| {
+                canvas.wipe();
+                canvas.panel(frame, 0.0, color, 1.0);
             });
         }
     }

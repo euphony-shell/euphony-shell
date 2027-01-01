@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 pub use cosmic_text::Weight;
 use cosmic_text::{Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, fontdb};
 
@@ -8,6 +10,7 @@ use crate::{
 };
 
 const PLAIN: &str = "x";
+const TURNS: [char; 2] = ['\u{202d}', '\u{202e}'];
 
 #[derive(Clone, Copy)]
 pub enum Align {
@@ -92,6 +95,7 @@ impl Text {
     }
 
     fn shape(&mut self, text: &str, style: Style, width: Option<f32>) -> Buffer {
+        let text = &*in_order(text);
         loop {
             let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(style.size, style.size));
             let attrs = Attrs::new()
@@ -223,6 +227,15 @@ impl Text {
     }
 }
 
+fn in_order(text: &str) -> Cow<'_, str> {
+    if text.contains(TURNS) {
+        text.replace(TURNS, char::REPLACEMENT_CHARACTER.encode_utf8(&mut [0; 4]))
+            .into()
+    } else {
+        text.into()
+    }
+}
+
 pub fn holds((_, ranges): &SpareFont, letter: char) -> bool {
     let mut ranges = ranges.iter();
     ranges.any(|(first, last)| (*first..=*last).contains(&letter))
@@ -271,6 +284,14 @@ mod tests {
                 assert_eq!(missing(&mut text, words), 0, "{words}");
                 assert!(text.width(words, LOOK) > 5.0);
             }
+        }
+    }
+
+    #[test]
+    fn words_cannot_turn_the_letters_around() {
+        assert_eq!(in_order("report\u{202e}fdp.sh"), "report\u{fffd}fdp.sh");
+        for words in ["שלום 12", "a\u{2068}b\u{2069}", "👩\u{200d}🚀"] {
+            assert_eq!(in_order(words), words);
         }
     }
 

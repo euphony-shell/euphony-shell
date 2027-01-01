@@ -22,7 +22,7 @@ use smithay::{
     utils::DeviceFd,
 };
 
-use crate::config::{SHARED_WIDTH_STEP, STUCK_AFTER, UNSEEN_AT_ONCE};
+use crate::config::{DRIVER_RECORD, SHARED_WIDTH_STEP, STUCK_AFTER, UNSEEN_AT_ONCE};
 
 pub type Gpus = GpuManager<Cards>;
 pub type Painter<'a> = MultiRenderer<'a, 'a, Cards, Cards>;
@@ -74,6 +74,10 @@ pub fn mark(card: &mut GlesRenderer) -> Result<SyncPoint, GlesError> {
             SyncPoint::signaled()
         }
     })
+}
+
+pub fn stop_driver_record() {
+    unsafe { std::env::set_var(DRIVER_RECORD, "0") };
 }
 
 pub fn open() -> Result<Gpus, Box<dyn std::error::Error>> {

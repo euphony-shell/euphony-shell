@@ -2,18 +2,26 @@ use smithay::{
     backend::renderer::{
         Renderer,
         element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
-        gles::{GlesFrame, GlesRenderer, GlesTexProgram, Uniform, UniformName, UniformType},
+        gles::{
+            GlesFrame, GlesRenderer, GlesTexProgram, GlesTexture, Uniform, UniformName, UniformType,
+        },
+        multigpu::MultiTexture,
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
     utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
 };
 
-use crate::gpus::Painter;
+use crate::gpus::{Cards, Painter};
 
 const SHADER: &str = include_str!("corners.frag");
 
 pub trait Corners: Renderer {
     fn card(&mut self) -> &mut GlesRenderer;
+    fn on_card<T>(
+        frame: &mut Self::Frame<'_, '_>,
+        work: impl FnOnce(&mut GlesFrame<'_, '_>) -> T,
+    ) -> T;
+    fn plain(&mut self, texture: &Self::TextureId) -> Option<GlesTexture>;
     fn start_rounding(frame: &mut Self::Frame<'_, '_>, round: &Round);
     fn stop_rounding(frame: &mut Self::Frame<'_, '_>);
 
@@ -76,6 +84,17 @@ impl Corners for GlesRenderer {
         self
     }
 
+    fn on_card<T>(
+        frame: &mut GlesFrame<'_, '_>,
+        work: impl FnOnce(&mut GlesFrame<'_, '_>) -> T,
+    ) -> T {
+        work(frame)
+    }
+
+    fn plain(&mut self, texture: &GlesTexture) -> Option<GlesTexture> {
+        Some(texture.clone())
+    }
+
     fn start_rounding(frame: &mut GlesFrame<'_, '_>, round: &Round) {
         start(frame, round);
     }
@@ -88,6 +107,17 @@ impl Corners for GlesRenderer {
 impl Corners for Painter<'_> {
     fn card(&mut self) -> &mut GlesRenderer {
         self.as_mut()
+    }
+
+    fn on_card<T>(
+        frame: &mut Self::Frame<'_, '_>,
+        work: impl FnOnce(&mut GlesFrame<'_, '_>) -> T,
+    ) -> T {
+        work(frame.as_mut())
+    }
+
+    fn plain(&mut self, texture: &MultiTexture) -> Option<GlesTexture> {
+        texture.get::<Cards>(&self.card().context_id())
     }
 
     fn start_rounding(frame: &mut Self::Frame<'_, '_>, round: &Round) {

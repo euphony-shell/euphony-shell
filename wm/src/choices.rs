@@ -154,6 +154,7 @@ impl Euphony {
             hardware.tune_inputs(&self.choices);
         }
         self.watchers.tell("settings\n");
+        self.change_theme();
     }
 
     fn change_shortcuts(&mut self) {

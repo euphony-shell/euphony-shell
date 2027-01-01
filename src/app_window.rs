@@ -1,12 +1,24 @@
-use std::{error::Error, num::NonZeroU32, sync::Arc};
+use std::{
+    error::Error,
+    ffi::{c_int, c_void},
+    num::NonZeroU32,
+    os::{fd::IntoRawFd, unix::net::UnixStream},
+    sync::{
+        Arc,
+        atomic::{AtomicI32, Ordering},
+    },
+};
 
 use crate::{
     app::{App, Button, Hand, Held, Key, Mods, Phase, Point, Screen, Stroke, Turn, Waker},
     canvas::is_empty,
+    carrying::{Carrying, Guest},
     clipboard::Clipboard,
     config::{TWICE_REACH, TWICE_WITHIN},
     finder,
     frames::Frames,
+    glass::{self, Panes},
+    material::Place,
     places::Area,
     remote::{News, Remote},
     settings,
@@ -18,6 +30,7 @@ use crate::{
     wayland_handlers,
 };
 use smithay_client_toolkit::{
+    background_effect::{BackgroundEffectHandler, BackgroundEffectState},
     compositor::{CompositorState, FrameCallbackData, Region},
     output::OutputState,
     reexports::{
@@ -53,6 +66,19 @@ use smithay_client_toolkit::{
     shm::Shm,
 };
 
+const TERMINATE: c_int = 15;
+
+static LEAVING: AtomicI32 = AtomicI32::new(-1);
+
+unsafe extern "C" {
+    fn signal(number: c_int, answer: extern "C" fn(c_int)) -> usize;
+    fn write(file: c_int, bytes: *const c_void, count: usize) -> isize;
+}
+
+extern "C" fn told_to_leave(_: c_int) {
+    unsafe { write(LEAVING.load(Ordering::Relaxed), [0u8].as_ptr().cast(), 1) };
+}
+
 pub struct Shape {
     pub title: &'static str,
     pub id: &'static str,
@@ -66,26 +92,33 @@ pub struct AppWindow {
     registry: RegistryState,
     seats: SeatState,
     outputs: OutputState,
-    shm: Shm,
-    compositor: CompositorState,
+    pub shm: Shm,
+    pub compositor: CompositorState,
     cursor: Option<CursorShapeManager>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pub clipboard: Clipboard,
     pub events: LoopHandle<'static, AppWindow>,
     pub queue: QueueHandle<AppWindow>,
-    window: Window,
+    pub window: Window,
+    effects: BackgroundEffectState,
+    panes: Panes,
+    solid: Option<(u32, u32)>,
     size: (u32, u32),
     frames: Option<Frames>,
     shown: Vec<Mark>,
-    text: Text,
-    lines: Lines,
+    pub text: Text,
+    pub lines: Lines,
     pub app: Box<dyn App>,
     themes: (Theme, Theme),
     dye: Spring,
     clock: FrameClock,
     modifiers: Modifiers,
-    pressed: Option<(u32, Point)>,
+    pub pressed: Option<(u32, Point)>,
+    pub held_since: u32,
+    pub carrying: Option<Carrying>,
+    pub guest: Option<Guest>,
+    pub visits: u32,
     entered: u32,
     hand: Hand,
     ready: bool,
@@ -96,16 +129,18 @@ pub struct AppWindow {
 }
 
 fn already_open(connection: &Connection, shape: &Shape) -> Result<bool, Box<dyn Error>> {
-    let Ok(mut remote) = Remote::connect() else {
+    let Ok(remote) = Remote::connect() else {
         return Ok(false);
     };
     let Some(window) = finder::find(connection, shape.id)? else {
         return Ok(false);
     };
-    remote.ask(&format!("focus {window}"))?;
-    if let Some(page) = shape.page {
-        remote.ask(&format!("turn {page}"))?;
-    }
+    let focus = format!("focus {window}");
+    let turn = shape.page.map(|page| format!("turn {page}"));
+    let requests: Vec<&str> = std::iter::once(focus.as_str())
+        .chain(turn.as_deref())
+        .collect();
+    remote.tell(&requests)?;
     Ok(true)
 }
 
@@ -117,12 +152,13 @@ pub fn run<A: App + 'static>(
     if shape.alone && already_open(&connection, shape)? {
         return Ok(());
     }
+    let (globals, events) = registry_queue_init(&connection)?;
+    let queue: QueueHandle<AppWindow> = events.handle();
+    let effects = glass::look_for(&globals, &queue, Place::Windows);
     let theme = theme::load();
     theme::set(theme);
     settings::follow_clock();
     let style = style::wear();
-    let (globals, events) = registry_queue_init(&connection)?;
-    let queue: QueueHandle<AppWindow> = events.handle();
     let mut event_loop: EventLoop<AppWindow> = EventLoop::try_new()?;
     WaylandSource::new(connection.clone(), events).insert(event_loop.handle())?;
 
@@ -133,6 +169,7 @@ pub fn run<A: App + 'static>(
     window.set_title(shape.title);
     window.set_app_id(shape.id);
     window.set_min_size(Some(shape.least));
+    let panes = Panes::new(&effects, window.wl_surface(), &queue);
     window.commit();
 
     let (wake, wakes) = make_ping()?;
@@ -159,6 +196,9 @@ pub fn run<A: App + 'static>(
         events: event_loop.handle(),
         queue,
         window,
+        effects,
+        panes,
+        solid: None,
         size: shape.size,
         frames: None,
         shown: Vec::new(),
@@ -170,6 +210,10 @@ pub fn run<A: App + 'static>(
         clock: FrameClock::default(),
         modifiers: Modifiers::default(),
         pressed: None,
+        held_since: 0,
+        carrying: None,
+        guest: None,
+        visits: 0,
         entered: 0,
         hand: Hand::Arrow,
         ready: false,
@@ -179,23 +223,44 @@ pub fn run<A: App + 'static>(
         exit: false,
     };
     window.follow_the_shell()?;
+    if window.app.keeps_drafts() {
+        window.hear_the_end()?;
+    }
     while !window.exit {
-        event_loop.dispatch(None, &mut window)?;
+        event_loop
+            .dispatch(None, &mut window)
+            .inspect_err(|_| window.app.set_aside())?;
         window.refresh();
     }
     let AppWindow {
         app,
         window,
+        panes,
         clipboard,
+        carrying,
         ..
     } = window;
-    drop((window, clipboard));
+    drop((carrying, panes, window, clipboard));
     connection.flush()?;
     drop(app);
     Ok(())
 }
 
 impl AppWindow {
+    fn hear_the_end(&self) -> Result<(), Box<dyn Error>> {
+        let (told, tell) = UnixStream::pair()?;
+        let source = Generic::new(told, Interest::READ, Trigger::Level);
+        self.events
+            .insert_source(source, |_, _, window: &mut AppWindow| {
+                window.app.set_aside();
+                window.exit = true;
+                Ok(PostAction::Remove)
+            })?;
+        LEAVING.store(tell.into_raw_fd(), Ordering::Relaxed);
+        unsafe { signal(TERMINATE, told_to_leave) };
+        Ok(())
+    }
+
     fn follow_the_shell(&mut self) -> Result<(), Box<dyn Error>> {
         let Ok(remote) = Remote::connect() else {
             return Ok(());
@@ -203,7 +268,14 @@ impl AppWindow {
         self.events.insert_source(
             Generic::new(remote.watch()?, Interest::READ, Trigger::Level),
             |_, remote, window: &mut AppWindow| {
-                for news in unsafe { remote.get_mut() }.news()? {
+                let heard = match unsafe { remote.get_mut() }.news() {
+                    Ok(heard) => heard,
+                    Err(error) => {
+                        eprintln!("the shell stopped sending news: {error}");
+                        return Ok(PostAction::Remove);
+                    }
+                };
+                for news in heard {
                     match news {
                         News::Theme => window.change_theme(),
                         News::Style => window.change_style(),
@@ -279,6 +351,10 @@ impl AppWindow {
         } else if self.dirty && self.ready && !self.frame_pending {
             self.draw();
         }
+        if let Some(grab) = self.app.grab() {
+            self.start_drag(grab);
+        }
+        self.negotiate();
     }
 
     fn show_hand(&mut self, again: bool) {
@@ -342,10 +418,27 @@ impl AppWindow {
                 self.exit = true;
             }
         }
+    }
+
+    fn show_glass(&mut self) {
+        let glass = theme::theme().glass;
+        let (width, height) = self.size;
+        let whole = glass::pane([0.0, 0.0, width as f32, height as f32], 0.0);
+        let clear = glass.veil < 1.0 || glass.sheer < 1.0;
+        let panes = clear.then_some(whole);
+        self.panes
+            .show(&self.compositor, panes.into_iter().collect());
+        let solid = (!clear).then_some(self.size);
+        if solid == self.solid {
+            return;
+        }
         if let Ok(region) = Region::new(&self.compositor) {
-            region.add(0, 0, width as i32, height as i32);
+            if solid.is_some() {
+                region.add(0, 0, width as i32, height as i32);
+            }
             let surface = self.window.wl_surface();
             surface.set_opaque_region(Some(region.wl_region()));
+            self.solid = solid;
         }
     }
 
@@ -354,6 +447,7 @@ impl AppWindow {
         self.fit_frames();
         let (from, to) = self.themes;
         theme::set(theme::blend(from, to, self.dye.value));
+        self.show_glass();
         self.app.arrange(&mut self.text);
         let mut marks = Vec::with_capacity(self.shown.len());
         let target = Target::Marks(&mut marks);
@@ -391,7 +485,10 @@ impl AppWindow {
         self.window.commit();
     }
 
-    fn on_frame(&mut self, _: &wl_surface::WlSurface, time: u32) {
+    fn on_frame(&mut self, surface: &wl_surface::WlSurface, time: u32) {
+        if self.step_token(surface, time) || surface != self.window.wl_surface() {
+            return;
+        }
         self.frame_pending = false;
         let elapsed = self.clock.elapsed(time);
         self.dye.step(elapsed);
@@ -502,6 +599,14 @@ fn known_button(button: u32) -> Option<Button> {
     }
 }
 
+impl BackgroundEffectHandler for AppWindow {
+    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
+        &mut self.effects
+    }
+
+    fn update_capabilities(&mut self) {}
+}
+
 impl WindowHandler for AppWindow {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
         self.exit = self.app.may_close();
@@ -555,6 +660,8 @@ impl PointerHandler for AppWindow {
                     serial,
                 } => {
                     self.clipboard.serial = *serial;
+                    self.held_since = *serial;
+                    self.forget_guest();
                     let known = known_button(*button);
                     let mods = self.mods();
                     if !known.is_some_and(|known| self.app.button(known, true, point, mods)) {

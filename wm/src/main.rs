@@ -2,14 +2,18 @@ use std::{error::Error, process::ExitCode};
 
 use euphony_shell::{
     config::{HEALTHY_AFTER, SHARE_SESSION, TERMINAL},
+    gpus,
     guard::Ward,
     hardware,
     lock::tell_session,
     login::{Login, Purpose},
+    rank,
     state::Euphony,
 };
 
 fn main() -> ExitCode {
+    gpus::stop_driver_record();
+    rank::make_room();
     let command = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let purpose = if command == "login" {
         Purpose::Login

@@ -3,7 +3,8 @@ use std::sync::Arc;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 
 use crate::{
-    clip::{Errand, Piece},
+    clip::{Errand, Load, Piece},
+    drag::{Grab, Visit, Way, Wish},
     places::Area,
     remote::News,
     sheet::Sheet,
@@ -135,12 +136,28 @@ pub trait App {
     fn may_close(&mut self) -> bool {
         true
     }
+    fn keeps_drafts(&self) -> bool {
+        false
+    }
+    fn set_aside(&mut self) {}
     fn press_twice(&mut self, _: Point) {}
     fn press_other(&mut self, _: Point) {}
     fn errand(&mut self) -> Option<Errand> {
         None
     }
     fn paste(&mut self, _: Option<Piece>) {}
+    fn grab(&mut self) -> Option<Grab> {
+        None
+    }
+    fn welcomes(&self) -> bool {
+        false
+    }
+    fn visited(&mut self, _: Option<Visit>) {}
+    fn unpacked(&mut self, _: Option<Load>) {}
+    fn wish(&self) -> Option<Wish> {
+        None
+    }
+    fn receive(&mut self, _: Way) {}
     fn key_released(&mut self) {}
     fn screens_changed(&mut self, _: &[Screen]) {}
     fn settings_changed(&mut self) {}

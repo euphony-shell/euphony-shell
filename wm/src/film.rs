@@ -29,17 +29,13 @@ use smithay::{
     },
     desktop::Window,
     output::Output,
-    reexports::{
-        calloop::{Interest, Mode, PostAction, generic::Generic},
-        rustix::net::sockopt::socket_peercred,
-    },
+    reexports::calloop::{Interest, Mode, PostAction, generic::Generic},
     utils::{Logical, Physical, Point, Rectangle, Size, Transform},
 };
 
 use crate::{
     corners::Corners,
     frame::{Scene, backdrop},
-    previews::is_ours,
     state::Euphony,
 };
 
@@ -676,9 +672,6 @@ impl Euphony {
         if self.film.is_some() {
             return Err("something is already being recorded".into());
         }
-        if !is_ours(socket_peercred(stream)?.pid.as_raw_pid()) {
-            return Err("this program may not see the screen".into());
-        }
         let Subject {
             views,
             window,
@@ -808,7 +801,11 @@ impl Euphony {
         };
         let rolled = match film.taken {
             Some(_) => film.develop(renderer.card()).map(|()| None),
-            None => film.shoot(renderer, &self.scene()),
+            None => {
+                let mut scene = self.scene();
+                scene.filmed = true;
+                film.shoot(renderer, &scene)
+            }
         };
         self.film = Some(film);
         match rolled {

@@ -8,11 +8,12 @@ use smithay::{
     },
     input::{
         Seat, SeatHandler, SeatState,
-        dnd::{DnDGrab, DndGrabHandler, GrabType, Source},
+        dnd::{DnDGrab, DndGrabHandler, DndTarget, GrabType, Source},
         pointer::{CursorImageStatus, Focus},
     },
     output::Output,
     reexports::{
+        calloop::Interest,
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
             shell::server::xdg_toplevel::{ResizeEdge, State},
@@ -20,23 +21,27 @@ use smithay::{
         wayland_server::{
             Client, Resource,
             protocol::{
-                wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
+                wl_buffer::WlBuffer, wl_data_device_manager::DndAction, wl_output::WlOutput,
+                wl_seat::WlSeat, wl_surface::WlSurface,
             },
         },
     },
-    utils::Serial,
+    utils::{Logical, Point, Serial},
     wayland::{
+        background_effect::ExtBackgroundEffectHandler,
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, get_parent,
-            is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface,
+            with_states,
         },
-        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf},
         output::OutputHandler,
         selection::{
             SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
-                DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
+                DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, default_action_chooser,
+                set_data_device_focus,
             },
             primary_selection::{
                 PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
@@ -68,8 +73,15 @@ impl CompositorHandler for Euphony {
         surfaces_of(client)
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Self, _>(surface, |state, _, surface| {
+            wait_until_drawn(state, surface);
+        });
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.carries.committed(surface);
         self.popups.commit(surface);
         greet_popup(self, surface);
         if is_sync_subsurface(surface) {
@@ -119,8 +131,39 @@ impl Euphony {
         };
         if ready {
             self.arriving.retain(|other| other != &window);
-            self.place(window);
+            self.arrive(window);
         }
+    }
+}
+
+fn wait_until_drawn(state: &Euphony, surface: &WlSurface) {
+    let picture = with_states(surface, |states| {
+        match &states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .pending()
+            .buffer
+        {
+            Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).cloned().ok(),
+            _ => None,
+        }
+    });
+    let Some((unfinished, drawn)) =
+        picture.and_then(|picture| picture.generate_blocker(Interest::READ).ok())
+    else {
+        return;
+    };
+    let Some(client) = surface.client() else {
+        return;
+    };
+    let planned = state.handle.insert_source(drawn, move |(), _, state| {
+        let display = state.display.clone();
+        surfaces_of(&client).blocker_cleared(state, &display);
+        Ok(())
+    });
+    match planned {
+        Ok(_) => add_blocker(surface, unfinished),
+        Err(error) => eprintln!("cannot wait for a picture: {error}"),
     }
 }
 
@@ -399,11 +442,7 @@ impl SeatHandler for Euphony {
 
 impl DmabufHandler for Euphony {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
-        &mut self
-            .hardware
-            .as_mut()
-            .expect("the dmabuf global only exists with hardware")
-            .dmabuf_state
+        &mut self.dmabuf_state
     }
 
     fn dmabuf_imported(
@@ -415,7 +454,7 @@ impl DmabufHandler for Euphony {
         let usable = self
             .hardware
             .as_mut()
-            .is_some_and(|hardware| hardware.accepts(&buffer));
+            .is_none_or(|hardware| hardware.accepts(&buffer));
         if !usable {
             notifier.failed();
         } else if let Err(error) = notifier.successful::<Self>() {
@@ -427,6 +466,18 @@ impl DmabufHandler for Euphony {
 impl DataDeviceHandler for Euphony {
     fn data_device_state(&mut self) -> &mut DataDeviceState {
         &mut self.data_device_state
+    }
+
+    fn action_choice(&mut self, available: DndAction, preferred: DndAction) -> DndAction {
+        let keyboard = self.seat.get_keyboard();
+        let held = keyboard.map(|keyboard| keyboard.modifier_state());
+        let wished = match held {
+            Some(held) if held.ctrl => DndAction::Copy,
+            Some(held) if held.shift => DndAction::Move,
+            _ => preferred,
+        };
+        let known = available.contains(wished);
+        default_action_chooser(available, if known { wished } else { preferred })
     }
 }
 
@@ -440,7 +491,7 @@ impl WaylandDndGrabHandler for Euphony {
     fn dnd_requested<S: Source>(
         &mut self,
         source: S,
-        _icon: Option<WlSurface>,
+        icon: Option<WlSurface>,
         seat: Seat<Self>,
         serial: Serial,
         kind: GrabType,
@@ -453,8 +504,10 @@ impl WaylandDndGrabHandler for Euphony {
             source.cancel();
             return;
         };
+        let from = start.location;
         let grab = DnDGrab::new_pointer(&self.display, start, source, seat);
         pointer.set_grab(self, grab, serial, Focus::Keep);
+        self.begin_carrying(icon, from);
     }
 }
 
@@ -504,7 +557,23 @@ impl BufferHandler for Euphony {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
 }
 
-impl DndGrabHandler for Euphony {}
+impl DndGrabHandler for Euphony {
+    fn dropped(
+        &mut self,
+        _: Option<DndTarget<'_, Self>>,
+        validated: bool,
+        _: Seat<Self>,
+        _: Point<f64, Logical>,
+    ) {
+        self.end_carrying(validated);
+    }
+
+    fn cancelled(&mut self, _: Seat<Self>, _: Point<f64, Logical>) {
+        self.end_carrying(false);
+    }
+}
+
 impl OutputHandler for Euphony {}
+impl ExtBackgroundEffectHandler for Euphony {}
 
 smithay::delegate_dispatch2!(Euphony);

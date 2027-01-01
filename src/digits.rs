@@ -17,6 +17,7 @@ const DIGITS: [&str; 10] = [
 pub const LEFT: f32 = 36.0;
 pub const WIDE: f32 = 154.0;
 pub const COLON: f32 = 60.0;
+pub const FAINTEST: f32 = 0.62;
 pub const FOOT: f32 = 255.0;
 
 pub fn room(digit: u8) -> f32 {
@@ -26,7 +27,7 @@ pub fn room(digit: u8) -> f32 {
 fn sketch(shape: &str, thick: u32, wide: f32, height: f32) -> Option<Image> {
     let left = -LEFT;
     let drawing = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{wide}" height="{TALL}" viewBox="{left} -18 {wide} {TALL}" fill="none" stroke="url(#lit)" stroke-width="{thick}" stroke-miterlimit="8"><defs><linearGradient id="lit" gradientUnits="userSpaceOnUse" x1="0" y1="-18" x2="0" y2="238"><stop stop-color="#fff" stop-opacity=".62"/><stop offset="1" stop-color="#fff" stop-opacity=".88"/></linearGradient></defs>{shape}</svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{wide}" height="{TALL}" viewBox="{left} -18 {wide} {TALL}" fill="none" stroke="url(#lit)" stroke-width="{thick}" stroke-miterlimit="8"><defs><linearGradient id="lit" gradientUnits="userSpaceOnUse" x1="0" y1="-18" x2="0" y2="238"><stop stop-color="#fff" stop-opacity="{FAINTEST}"/><stop offset="1" stop-color="#fff" stop-opacity=".88"/></linearGradient></defs>{shape}</svg>"##
     );
     icons::sketch(drawing.as_bytes(), height / TALL)
 }

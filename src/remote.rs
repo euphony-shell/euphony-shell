@@ -1,6 +1,7 @@
 use std::{
     env,
     io::{self, BufRead, BufReader, Read, Write},
+    net::Shutdown,
     os::{
         fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
@@ -159,6 +160,17 @@ impl Remote {
         self.stream.write_all(format!("{request}\n").as_bytes())
     }
 
+    pub fn tell(mut self, requests: &[&str]) -> io::Result<()> {
+        for request in requests {
+            self.ask(request)?;
+        }
+        self.stream.shutdown(Shutdown::Write)?;
+        self.stream.set_read_timeout(Some(PATIENCE))?;
+        let mut rest = [0; CHUNK];
+        while matches!(self.stream.read(&mut rest), Ok(1..)) {}
+        Ok(())
+    }
+
     pub fn answers(&self) -> io::Result<impl Iterator<Item = String> + use<>> {
         let lines = BufReader::new(self.stream.try_clone()?).lines();
         Ok(lines.map_while(Result::ok))
@@ -200,6 +212,22 @@ impl AsFd for Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_message_waits_until_the_shell_has_read_it() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let shell = std::thread::spawn(move || {
+            let mut heard = String::new();
+            BufReader::new(&theirs).read_to_string(&mut heard).unwrap();
+            heard
+        });
+        let remote = Remote {
+            stream: ours,
+            unread: Vec::new(),
+        };
+        remote.tell(&["focus a", "turn b"]).unwrap();
+        assert_eq!(shell.join().unwrap(), "focus a\nturn b\n");
+    }
 
     #[test]
     fn lines_from_the_shell_are_understood() {

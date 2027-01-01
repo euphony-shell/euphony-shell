@@ -37,6 +37,8 @@ pub struct Picks {
     sum: Sum,
     many: Spring,
     band: Option<Band>,
+    grabbed: bool,
+    lean: f32,
     frame: Frame,
     shown: Spring,
 }
@@ -52,7 +54,7 @@ impl Picks {
     }
 
     pub fn pulls(&self) -> bool {
-        self.band.as_ref().is_some_and(|band| band.pull != 0.0)
+        self.lean != 0.0 || self.band.as_ref().is_some_and(|band| band.pull != 0.0)
     }
 
     pub fn settled(&self) -> bool {
@@ -279,18 +281,32 @@ impl Leaf {
         self.picks.shown.set_target(0.0);
     }
 
+    pub fn take_grab(&mut self) -> bool {
+        std::mem::take(&mut self.picks.grabbed)
+    }
+
+    pub fn lean(&mut self, speed: f32) {
+        self.picks.lean = speed;
+    }
+
     pub fn has_band(&self) -> bool {
         self.picks.band.as_ref().is_some_and(|band| band.begun)
     }
 
     pub(super) fn pull(&mut self, elapsed: f32) {
-        let Some(band) = self.picks.band.as_mut().filter(|band| band.pull != 0.0) else {
+        let Picks { band, lean, .. } = &mut self.picks;
+        let speed = *lean + band.as_ref().map_or(0.0, |band| band.pull);
+        if speed == 0.0 {
             return;
-        };
+        }
         let before = self.scroll.offset();
-        self.scroll.leap(before + band.pull * elapsed);
-        if !band.begun || self.scroll.offset() == before {
+        self.scroll.leap(before + speed * elapsed);
+        let stuck = self.scroll.offset() == before;
+        if let Some(band) = band.as_mut().filter(|band| !band.begun || stuck) {
             band.pull = 0.0;
+        }
+        if stuck {
+            *lean = 0.0;
         }
     }
 
@@ -305,6 +321,7 @@ impl Leaf {
             }
             if self.grabs(from, text) {
                 self.picks.band = None;
+                self.picks.grabbed = true;
                 return;
             }
         }

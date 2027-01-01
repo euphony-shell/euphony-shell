@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{lists, widgets::Icon};
+use crate::{lists, paths::shown, widgets::Icon};
 
 const MOUNTS: &str = "/proc/self/mountinfo";
 const DRIVES: [&str; 3] = ["/media", "/run/media", "/mnt"];
@@ -51,8 +51,7 @@ pub fn rooms() -> Vec<Room> {
         rooms.push(Room::new(trash, Icon::Trash));
     }
     rooms.push(Room::new("/".into(), Icon::Disk));
-    let mounts = fs::read_to_string(MOUNTS).unwrap_or_default();
-    let drives = drives(&mounts).into_iter();
+    let drives = drives(mounts()).into_iter();
     rooms.extend(drives.map(|path| Room::new(path, Icon::Disk)));
     rooms
 }
@@ -71,7 +70,7 @@ pub fn name_of(folder: &Path) -> String {
     if folder.ends_with("Trash/files") {
         return "Trash".into();
     }
-    let name = folder.file_name().map(|name| name.to_string_lossy());
+    let name = folder.file_name().map(shown);
     name.map_or_else(|| "System".into(), Into::into)
 }
 
@@ -91,10 +90,25 @@ fn standard_in(text: &str, home: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
-fn drives(mounts: &str) -> Vec<PathBuf> {
+pub fn mounts() -> Vec<PathBuf> {
+    mounted(&fs::read_to_string(MOUNTS).unwrap_or_default())
+}
+
+fn mounted(mounts: &str) -> Vec<PathBuf> {
     let places = mounts.lines().filter_map(|line| line.split(' ').nth(4));
     let places = places.map(|place| PathBuf::from(unescaped(place)));
-    let mut drives: Vec<PathBuf> = places
+    places.collect()
+}
+
+pub fn drive_of<'a>(mounts: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
+    let around = mounts.iter().filter(|mount| path.starts_with(mount));
+    let nearest = around.max_by_key(|mount| mount.components().count());
+    nearest.map(PathBuf::as_path)
+}
+
+fn drives(mounts: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut drives: Vec<PathBuf> = mounts
+        .into_iter()
         .filter(|place| DRIVES.iter().any(|folder| place.starts_with(folder)))
         .collect();
     drives.sort();
@@ -147,8 +161,19 @@ mod tests {
 93 22 8:19 / /mediator rw shared:52 - ext4 /dev/sdb3 rw
 ";
         let expected = ["/media/someone/USB One\\", "/mnt"].map(PathBuf::from);
-        assert_eq!(drives(mounts), expected);
-        assert!(drives("").is_empty());
+        assert_eq!(drives(mounted(mounts)), expected);
+        assert!(drives(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn every_path_knows_its_drive() {
+        let mounts = ["/", "/media/me/Stick", "/media/me/Stick/in"].map(PathBuf::from);
+        let of = |path: &str| drive_of(&mounts, Path::new(path)).unwrap().to_owned();
+        assert_eq!(of("/home/me"), mounts[0]);
+        assert_eq!(of("/media/me/Sticky"), mounts[0]);
+        assert_eq!(of("/media/me/Stick/a"), mounts[1]);
+        assert_eq!(of("/media/me/Stick/in/a"), mounts[2]);
+        assert_eq!(drive_of(&[], Path::new("/home")), None);
     }
 
     #[test]

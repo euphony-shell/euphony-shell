@@ -659,7 +659,7 @@ impl Index {
         self.draw_header_tool(sheet, Spot::Grow, places.grow, Icon::Grow);
         self.draw_header_tool(sheet, Spot::Shut, places.shut, Icon::Halt);
         let radius = theme.corners.min(8.0);
-        sheet.panel(places.preview, radius, theme.card, 1.0);
+        sheet.panel(places.preview, radius, theme.card, theme.glass.plate());
         sheet.within(places.preview, |sheet| {
             for place in (0..FACES).rev() {
                 for shot in details.shots.iter().filter(|shot| shot.place == place) {
@@ -680,7 +680,7 @@ impl Index {
             width - PAD * 2.0,
             details.tall.value.max(0.0),
         ];
-        sheet.panel(card, radius, theme.card, 1.0);
+        sheet.panel(card, radius, theme.card, theme.glass.plate());
         sheet.within(card, |sheet| {
             for line in &details.lines {
                 line.draw(sheet, card);

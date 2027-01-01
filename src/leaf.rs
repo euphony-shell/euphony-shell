@@ -834,6 +834,11 @@ impl Leaf {
             && !self.unready
     }
 
+    pub fn frame_of(&self, index: usize) -> Option<Frame> {
+        let [x, y, width, height] = self.plan.frame(self.plan.place(self.items[index].slot?));
+        Some([x, y - self.scroll.offset(), width, height])
+    }
+
     pub fn icon_of(&self, index: usize) -> Option<Frame> {
         let place = self.plan.place(self.items[index].slot?);
         let [x, y, width, height] = icon_at(place, self.plan.grid, f32::from(self.plan.list));
@@ -998,7 +1003,7 @@ fn draw_row(sheet: &mut Sheet, item: &Item, (x, y): Point, columns: Columns, sho
     sheet.text_within(entry.kind.words, at, look, room, shown * kind.shown);
 }
 
-fn radius(view: f32) -> f32 {
+pub fn radius(view: f32) -> f32 {
     let corners = theme().corners;
     between(corners.min(TILE_RADIUS), corners.min(ROW_RADIUS), view)
 }

@@ -1628,7 +1628,9 @@ impl Act for Term {
                             let value = hex(value.as_bytes());
                             self.answer(&format!("\x1bP1+r{asked}={value}\x1b\\"));
                         }
-                        None if asked.len() <= 64 && asked.is_ascii() => {
+                        None if asked.len() <= 64
+                            && asked.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                        {
                             self.answer(&format!("\x1bP0+r{asked}\x1b\\"));
                         }
                         None => {}
@@ -1941,6 +1943,7 @@ mod tests {
                 "\x1bP+q544e;5a5a\x1b\\",
                 "\x1bP1+r544e=787465726d2d323536636f6c6f72\x1b\\\x1bP0+r5a5a\x1b\\",
             ),
+            ("\x1bP+qecho hello;5a5a\x1b\\", "\x1bP0+r5a5a\x1b\\"),
             ("\x1b[4 q\x1bP$q q\x1b\\", "\x1bP1$r4 q\x1b\\"),
             ("\x1b[18t", "\x1b[8;24;80t"),
             ("\x1b[?996n", "\x1b[?997;1n"),

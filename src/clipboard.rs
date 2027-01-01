@@ -10,7 +10,7 @@ use smithay_client_toolkit::{
         DataDeviceManagerState, ReadPipe, WritePipe,
         data_device::{DataDevice, DataDeviceHandler},
         data_offer::{DataOfferHandler, DragOffer},
-        data_source::{CopyPasteSource, DataSourceHandler},
+        data_source::{CopyPasteSource, DataSourceHandler, DragSource},
     },
     primary_selection::{
         PrimarySelectionManagerState,
@@ -76,6 +76,24 @@ impl Clipboard {
         }
     }
 
+    pub fn drag(
+        &self,
+        queue: &QueueHandle<AppWindow>,
+        kinds: impl Iterator<Item = &'static str>,
+        (origin, icon): (&WlSurface, &WlSurface),
+        serial: u32,
+    ) -> Option<DragSource> {
+        let (manager, device) = (self.manager.as_ref()?, self.device.as_ref()?);
+        let actions = DndAction::Copy | DndAction::Move;
+        let source = manager.create_drag_and_drop_source(queue, kinds, actions);
+        source.start_drag(device, origin, Some(icon), serial);
+        Some(source)
+    }
+
+    pub fn drag_offer(&self) -> Option<DragOffer> {
+        self.device.as_ref()?.data().drag_offer()
+    }
+
     fn offer(&mut self, queue: &QueueHandle<AppWindow>, pieces: Vec<Piece>) {
         if let Some((manager, device)) = self.manager.as_ref().zip(self.device.as_ref()) {
             let kinds = pieces.iter().map(|(kind, _)| *kind);
@@ -119,17 +137,26 @@ impl AppWindow {
         let offer = self.clipboard.chosen.as_ref()?.data().selection_offer()?;
         let kind = offer.with_mime_types(|known| best(TEXT, known))?;
         let pipe = offer.receive(kind.into()).ok()?;
-        self.read_piece(kind, pipe)
+        self.paste_piece(kind, pipe)
     }
 
     fn fetch(&mut self, kinds: &[&'static str]) -> Option<()> {
         let offer = self.clipboard.device.as_ref()?.data().selection_offer()?;
         let kind = offer.with_mime_types(|known| best(kinds, known))?;
         let pipe = offer.receive(kind.into()).ok()?;
-        self.read_piece(kind, pipe)
+        self.paste_piece(kind, pipe)
     }
 
-    fn read_piece(&mut self, kind: &'static str, pipe: ReadPipe) -> Option<()> {
+    fn paste_piece(&mut self, kind: &'static str, pipe: ReadPipe) -> Option<()> {
+        self.read_piece(kind, pipe, |window, piece| window.app.paste(piece))
+    }
+
+    pub fn read_piece(
+        &mut self,
+        kind: &'static str,
+        pipe: ReadPipe,
+        done: impl Fn(&mut Self, Option<Piece>) + 'static,
+    ) -> Option<()> {
         let mut words = Vec::new();
         let read = self
             .events
@@ -143,9 +170,9 @@ impl AppWindow {
                     }
                     Ok(0) => {
                         let words = String::from_utf8_lossy(&words).into_owned();
-                        window.app.paste(Some((kind, words)));
+                        done(window, Some((kind, words)));
                     }
-                    _ => window.app.paste(None),
+                    _ => done(window, None),
                 }
                 window.dirty = true;
                 PostAction::Remove
@@ -154,7 +181,7 @@ impl AppWindow {
     }
 }
 
-fn best(kinds: &[&'static str], known: &[String]) -> Option<&'static str> {
+pub fn best(kinds: &[&'static str], known: &[String]) -> Option<&'static str> {
     let known = |kind: &&&str| known.iter().any(|known| known == **kind);
     kinds.iter().find(known).copied()
 }
@@ -223,7 +250,12 @@ impl DataSourceHandler for AppWindow {
         let own = self.clipboard.offered.as_ref();
         let own = own.filter(|(own, _)| own.inner() == source);
         let piece = own.and_then(|(_, pieces)| pieces.iter().find(|(known, _)| *known == kind));
-        if let Some(words) = piece.map(|(_, words)| words.clone()) {
+        let words = piece.map(|(_, words)| words.clone());
+        let carried = self
+            .carrying
+            .as_ref()
+            .filter(|carrying| carrying.is(source));
+        if let Some(words) = words.or_else(|| carried?.words(&kind)) {
             hand_over(words, pipe);
         }
     }
@@ -232,13 +264,24 @@ impl DataSourceHandler for AppWindow {
         self.clipboard
             .offered
             .take_if(|(own, _)| own.inner() == source);
+        self.carrying.take_if(|carrying| carrying.is(source));
     }
 
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
 
-    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        self.carrying.take_if(|carrying| carrying.is(source));
+    }
 
-    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+    fn action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &WlDataSource,
+        action: DndAction,
+    ) {
+        self.token_heads_to(source, action);
+    }
 }
 
 impl DataDeviceHandler for AppWindow {
@@ -247,19 +290,26 @@ impl DataDeviceHandler for AppWindow {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &WlDataDevice,
-        _: f64,
-        _: f64,
+        x: f64,
+        y: f64,
         _: &WlSurface,
     ) {
+        self.guest_enters((x as f32, y as f32));
     }
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.guest_leaves();
+    }
 
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
+        self.guest_moves((x as f32, y as f32));
+    }
 
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.guest_drops();
+    }
 }
 
 impl DataOfferHandler for AppWindow {
@@ -277,7 +327,10 @@ impl DataOfferHandler for AppWindow {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &mut DragOffer,
-        _: DndAction,
+        action: DndAction,
     ) {
+        if let Some(guest) = &mut self.guest {
+            guest.answered(action);
+        }
     }
 }

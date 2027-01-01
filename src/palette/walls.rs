@@ -8,6 +8,7 @@ use crate::{
     config::Rgba,
     form::{Kind, Place},
     image::Picture,
+    paths::shown,
     pictures::{self, Heard, Pictures},
     sheet::{Frame, Sheet},
     spring::Spring,
@@ -53,7 +54,7 @@ impl Wall {
     fn new(path: PathBuf) -> Self {
         let name = path.file_stem().unwrap_or_default();
         Self {
-            name: name.to_string_lossy().into_owned(),
+            name: shown(name).into_owned(),
             path,
             picture: None,
             seen: Spring::default(),

@@ -11,7 +11,7 @@ use crate::{
 const TRAVEL: f32 = 1.16;
 const EDGES: usize = 5;
 const EDGE: f32 = 0.014;
-const RISE: f32 = 120.0;
+pub(super) const RISE: f32 = 120.0;
 const HALVES: [&str; 2] = ["AM", "PM"];
 const HALF_SIZE: f32 = 62.0;
 const HALF_GAP: f32 = 18.0;
@@ -109,6 +109,12 @@ impl Dial {
         let widths = self.halves.iter().flatten();
         let widest = widths.map(|name| name.image.width).max().unwrap_or(0);
         HALF_GAP + widest as f32 / self.scale()
+    }
+
+    pub fn width(&self) -> f32 {
+        let rooms: f32 = self.slots.iter().map(|slot| slot.room.value).sum();
+        let half = self.half_room() * clear(self.halved.value);
+        (rooms + digits::COLON + digits::LEFT * 2.0 + half) * self.scale()
     }
 
     pub fn step(&mut self, elapsed: f32) {

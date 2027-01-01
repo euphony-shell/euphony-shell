@@ -11,6 +11,7 @@ use crate::{
     },
     controls::{self, Lights},
     gate,
+    glass::{Pane, pane},
     image::Image,
     knobs::{self, Dial},
     level::Level,
@@ -28,6 +29,7 @@ const CELL_HEIGHT: f32 = 23.0;
 const CALENDAR_RIGHT: f32 = 26.0;
 const CONTENT_LEFT: f32 = 32.0;
 const HIDING: f32 = 12.0;
+const CURVE: f32 = 0.85;
 const NOTE_TOP: f32 = 25.0;
 const NOTE_LINE: f32 = 18.0;
 const NOTE_EDGE: f32 = 24.0;
@@ -130,11 +132,13 @@ pub fn padlock((x, y): (f32, f32), shackle: f32) -> ([f32; 4], Option<Path>) {
     ([x - 6.0, y - 1.0, 12.0, 8.5], ring)
 }
 
-pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) {
+pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) -> Vec<Pane> {
     let top = -look.away * (COLLAPSED.height + HIDING);
     let lean = look.side * (1.0 - look.wide.clamp(0.0, 1.0));
     let at = |across: f32| seat(lean, look.width, across);
     let mut panel = shape_at(look.open);
+    let glass = theme().glass.share;
+    panel.ear *= 1.0 - glass;
     let narrowed = (1.0 - look.open).max(0.0) * (1.0 - look.choosing).max(0.0);
     panel.width += look.live.spread * 2.0 * narrowed;
     panel.width += SWELL.0 * look.swell + (CHOOSING_WIDTH - COLLAPSED.width) * look.choosing;
@@ -174,7 +178,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         width: narrow + (look.width - narrow) * look.wide,
         height: COLLAPSED.height + SWELL.1 * look.swell * (1.0 - look.wide),
         radius: COLLAPSED.radius * (1.0 - look.wide).max(0.0),
-        ear: COLLAPSED.ear * (1.0 - look.wide).max(0.0),
+        ear: COLLAPSED.ear * (1.0 - look.wide).max(0.0) * (1.0 - glass),
     };
     let center = at(panel.width);
     let closed = |shown: f32| (1.0 - shown).clamp(0.0, 1.0);
@@ -182,6 +186,16 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         narrowed.min(1.0) * closed(noted) * closed(tiled) * closed(measuring) * closed(look.asking);
     let ground = (center, panel.width, top);
     look.live.draw_ground(canvas, ground, lean, room);
+    let mut panes = Vec::new();
+    if glass > 0.0 {
+        for (shape, middle) in [(&panel, center), (&bar, at(bar.width))] {
+            let radius = shape.radius * CURVE;
+            let left = middle - shape.width / 2.0;
+            let frame = [left, top - radius, shape.width, shape.height + radius];
+            panes.push(pane(frame, radius));
+        }
+        panes.extend(look.live.panes(ground, lean, room));
+    }
     if let Some(path) = outline(&bar, &panel, (at(bar.width), center), top) {
         canvas.fill(&path, theme().panel, 1.0);
     }
@@ -293,6 +307,7 @@ pub fn draw(canvas: &mut Canvas, text: &mut Text, now: &LocalTime, look: &Look) 
         let calendar = center + half - CALENDAR_RIGHT - CELL_WIDTH * 7.0;
         draw_calendar(canvas, text, now, calendar, expanded);
     }
+    panes
 }
 
 fn draw_bar(canvas: &mut Canvas, text: &mut Text, look: &Look, limit: f32, top: f32, opacity: f32) {
@@ -439,8 +454,12 @@ fn style(size: f32, weight: Weight, color: Rgba, align: Align) -> Style {
     }
 }
 
-pub fn resting(center: f32) -> Option<Path> {
-    outline(&COLLAPSED, &COLLAPSED, (center, center), 0.0)
+pub fn resting(center: f32, glass: f32) -> Option<Path> {
+    let shape = Shape {
+        ear: COLLAPSED.ear * (1.0 - glass),
+        ..COLLAPSED
+    };
+    outline(&shape, &shape, (center, center), 0.0)
 }
 
 fn outline(bar: &Shape, panel: &Shape, centers: (f32, f32), top: f32) -> Option<Path> {

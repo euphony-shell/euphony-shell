@@ -13,10 +13,7 @@ use smithay::{
     desktop::Window,
     input::pointer::CursorImageStatus,
     output::{Output, WeakOutput},
-    reexports::wayland_server::{
-        Client, DisplayHandle,
-        protocol::{wl_buffer::WlBuffer, wl_shm},
-    },
+    reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm},
     utils::{Buffer, Physical, Point, Rectangle, Size, Transform},
     wayland::{
         compositor::with_states,
@@ -38,9 +35,8 @@ use smithay::{
 };
 
 use crate::{
-    config::TRUSTED_PROGRAMS,
     corners::Corners,
-    frame::{Scene, backdrop},
+    frame::{Scene, backdrop, inlay_elements},
     state::Euphony,
 };
 
@@ -59,18 +55,6 @@ pub struct Photo {
 
 fn listed(window: &Window) -> Option<&ForeignToplevelHandle> {
     window.user_data().get_or_insert(Listed::default).0.get()
-}
-
-pub fn is_ours(program: i32) -> bool {
-    let path = std::fs::read_link(format!("/proc/{program}/exe")).unwrap_or_default();
-    let name = path.file_name().and_then(|name| name.to_str());
-    name.is_some_and(|name| TRUSTED_PROGRAMS.contains(&name))
-}
-
-pub fn trusted(display: &DisplayHandle, client: &Client) -> bool {
-    client
-        .get_credentials(display)
-        .is_ok_and(|owner| is_ours(owner.pid))
 }
 
 fn names(window: &Window) -> (String, String) {
@@ -187,12 +171,10 @@ impl Photo {
         let shot = match &self.subject {
             Subject::Window(window) => {
                 let corner = window.geometry().loc;
-                let elements: Vec<WaylandSurfaceRenderElement<R>> = window.render_elements(
-                    renderer,
-                    Point::from((-corner.x, -corner.y)),
-                    1.0.into(),
-                    1.0,
-                );
+                let start = Point::from((-corner.x, -corner.y));
+                let mut elements: Vec<WaylandSurfaceRenderElement<R>> =
+                    inlay_elements(renderer, window, start, 1.0.into());
+                elements.extend(window.render_elements(renderer, start, 1.0.into(), 1.0));
                 self.shoot(renderer, &elements, [0.0; 4], &buffer)
             }
             Subject::Screen(output) => {

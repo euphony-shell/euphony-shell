@@ -1,11 +1,19 @@
-use std::{collections::HashMap, sync::mpsc, thread, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 use zbus::{OwnedVariant, connection::Builder, interface};
 
 use crate::{
-    config::{NOTE_ICON, NOTE_LONGEST, NOTE_SECONDS, NOTE_SHORTEST},
+    config::{
+        NOTE_FLOOD, NOTE_FLOOD_WINDOW, NOTE_ICON, NOTE_LETTERS, NOTE_LONGEST, NOTE_PICTURE_SIDE,
+        NOTE_RAW_LETTERS, NOTE_SECONDS, NOTE_SHORTEST,
+    },
     guide, icons,
-    image::{Image, Layout},
+    image::{Image, Layout, Shrinker},
     pngs,
 };
 
@@ -15,6 +23,16 @@ const DEFAULT_ACTION: &str = "default";
 const CRITICAL: u8 = 2;
 
 type Hints = HashMap<String, OwnedVariant>;
+type Wording<'a> = (
+    &'a str,
+    u32,
+    &'a str,
+    &'a str,
+    String,
+    Vec<&'a str>,
+    HashMap<&'a str, OwnedVariant>,
+    i32,
+);
 type RawImage = (i32, i32, i32, bool, i32, i32, Vec<u8>);
 
 pub struct Note {
@@ -47,13 +65,18 @@ pub enum Reply {
 
 struct Server<Report> {
     last: u32,
+    recent: VecDeque<Instant>,
     report: Report,
 }
 
 pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Reply> {
     let (replies, inbox) = mpsc::channel();
     thread::spawn(move || {
-        let server = Server { last: 0, report };
+        let server = Server {
+            last: 0,
+            recent: VecDeque::new(),
+            report,
+        };
         let connected =
             zbus::block_on(Builder::session().name(NAME).serve_at(PATH, server).build());
         let connection = match connected {
@@ -95,10 +118,7 @@ pub fn serve(report: impl Fn(Event) + Send + Sync + 'static) -> mpsc::Sender<Rep
 pub fn send(app: &'static str, icon: &'static str, title: String, body: String) {
     thread::spawn(move || {
         let told = zbus::block_on(async {
-            let hints: HashMap<&str, OwnedVariant> = HashMap::new();
-            let actions: [&str; 0] = [];
-            let body = plain_to_marked(&body);
-            let words = (app, 0_u32, icon, title, body, actions, hints, -1_i32);
+            let words = wording(app, icon, &title, &body);
             let connection = zbus::Connection::session().await?;
             connection
                 .call_method(Some(NAME), PATH, Some(NAME), "Notify", &words)
@@ -108,6 +128,11 @@ pub fn send(app: &'static str, icon: &'static str, title: String, body: String) 
             eprintln!("cannot send a notification: {error}");
         }
     });
+}
+
+fn wording<'a>(app: &'a str, icon: &'a str, title: &'a str, body: &str) -> Wording<'a> {
+    let body = plain_to_marked(body);
+    (app, 0, icon, title, body, Vec::new(), HashMap::new(), -1)
 }
 
 fn plain_to_marked(words: &str) -> String {
@@ -137,19 +162,19 @@ impl<Report: Fn(Event) + Send + Sync + 'static> Server<Report> {
             self.last = self.last.wrapping_add(1).max(1);
             self.last
         };
+        if crowded(&mut self.recent, Instant::now()) {
+            return id;
+        }
         let urgency = hints
             .get("urgency")
             .and_then(|urgency| u8::try_from(urgency).ok());
-        let title = plain(&summary);
+        let app = shortened(&app_name, NOTE_LETTERS).to_owned();
+        let title = readable(&summary);
         (self.report)(Event::Show(Note {
             id,
-            title: if title.is_empty() {
-                app_name.clone()
-            } else {
-                title
-            },
-            app: app_name,
-            body: plain(&body),
+            title: if title.is_empty() { app.clone() } else { title },
+            app,
+            body: readable(&body),
             icon: picture(&app_icon, &mut hints),
             lasts: lasts(timeout, urgency == Some(CRITICAL)),
             opens: actions.iter().step_by(2).any(|key| key == DEFAULT_ACTION),
@@ -168,6 +193,31 @@ impl<Report: Fn(Event) + Send + Sync + 'static> Server<Report> {
     fn get_server_information(&self) -> (&'static str, &'static str, &'static str, &'static str) {
         ("Horizon", "Euphony", env!("CARGO_PKG_VERSION"), "1.2")
     }
+}
+
+fn crowded(recent: &mut VecDeque<Instant>, now: Instant) -> bool {
+    while recent
+        .front()
+        .is_some_and(|when| now.duration_since(*when) >= NOTE_FLOOD_WINDOW)
+    {
+        recent.pop_front();
+    }
+    if recent.len() >= NOTE_FLOOD {
+        return true;
+    }
+    recent.push_back(now);
+    false
+}
+
+pub fn shortened(text: &str, letters: usize) -> &str {
+    text.char_indices()
+        .nth(letters)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+fn readable(text: &str) -> String {
+    let clean = plain(shortened(text, NOTE_RAW_LETTERS));
+    shortened(&clean, NOTE_LETTERS).to_owned()
 }
 
 fn lasts(timeout: i32, critical: bool) -> Option<Duration> {
@@ -205,28 +255,37 @@ fn picture(app_icon: &str, hints: &mut Hints) -> Option<Image> {
 }
 
 fn unpack((width, height, stride, _, bits, channels, data): RawImage) -> Option<Image> {
-    let (width, height) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
+    let side = |length: i32| {
+        usize::try_from(length)
+            .ok()
+            .filter(|length| (1..=NOTE_PICTURE_SIDE).contains(length))
+    };
+    let (width, height) = (side(width)?, side(height)?);
     let (stride, channels) = (
         usize::try_from(stride).ok()?,
         usize::try_from(channels).ok()?,
     );
     let row = width.checked_mul(channels)?;
-    if bits != 8 || !(3..=4).contains(&channels) || stride < row || width * height == 0 {
+    let needed = stride.checked_mul(height - 1)?.checked_add(row)?;
+    if bits != 8 || !(3..=4).contains(&channels) || stride < row || data.len() < needed {
         return None;
-    }
-    let mut pixels = Vec::with_capacity(row / channels * 4 * height);
-    for line in data.chunks(stride).take(height) {
-        for pixel in line.get(..row)?.chunks_exact(channels) {
-            let alpha = pixel.get(3).copied().unwrap_or(255);
-            pixels.extend(pngs::premultiply(&[pixel[0], pixel[1], pixel[2], alpha]));
-        }
     }
     let layout = Layout {
         swapped: true,
         opaque: false,
     };
     let limit = (NOTE_ICON * 2.0, NOTE_ICON * 2.0);
-    Image::shrink(&pixels, (width as u32, height as u32), &layout, limit)
+    let mut shrinker = Shrinker::new((width as u32, height as u32), layout, limit)?;
+    let mut line = Vec::with_capacity(width);
+    for start in (0..height).map(|y| y * stride) {
+        line.clear();
+        for pixel in data.get(start..start + row)?.chunks_exact(channels) {
+            let alpha = pixel.get(3).copied().unwrap_or(255);
+            line.push(pngs::premultiply(&[pixel[0], pixel[1], pixel[2], alpha]));
+        }
+        shrinker.add(&line);
+    }
+    shrinker.done()
 }
 
 fn plain(text: &str) -> String {
@@ -276,6 +335,14 @@ mod tests {
     }
 
     #[test]
+    fn own_words_have_the_shape_everybody_expects() {
+        use zbus::zvariant::DynamicType;
+        let words = wording("Momento", "", "Saved", "a < b");
+        assert_eq!(words.signature().to_string(), "(susssasa{sv}i)");
+        assert_eq!(words.4, "a &lt; b");
+    }
+
+    #[test]
     fn urgent_notes_wait_and_others_leave() {
         assert_eq!(lasts(1000, true), None);
         assert_eq!(lasts(-1, false), Some(NOTE_SECONDS));
@@ -292,5 +359,36 @@ mod tests {
         assert!(unpack((-1, 1, 8, true, 8, 4, vec![255; 8])).is_none());
         assert!(unpack((2, 1, 2, true, 8, 4, vec![255; 8])).is_none());
         assert!(unpack((0, 0, 0, true, 8, 4, vec![])).is_none());
+        let unpadded = (2, 2, 12, true, 8, 4, vec![255; 20]);
+        assert!(unpack(unpadded).is_some());
+    }
+
+    #[test]
+    fn pictures_are_checked_before_any_room_is_taken() {
+        let wide = NOTE_PICTURE_SIDE as i32 + 1;
+        assert!(unpack((wide, 1, wide * 4, true, 8, 4, vec![255; 64])).is_none());
+        assert!(unpack((i32::MAX, i32::MAX, i32::MAX, true, 8, 4, vec![255; 64])).is_none());
+        assert!(unpack((4, 4, 16, true, 8, 4, vec![255; 16])).is_none());
+        assert!(unpack((2, 2, i32::MAX, true, 8, 4, vec![255; 64])).is_none());
+    }
+
+    #[test]
+    fn long_words_are_cut_short() {
+        let long = "é".repeat(NOTE_RAW_LETTERS * 2);
+        assert_eq!(readable(&long).chars().count(), NOTE_LETTERS);
+        assert_eq!(readable("<b>short</b>"), "short");
+        assert_eq!(shortened("abc", 2), "ab");
+        assert_eq!(shortened("ab", 5), "ab");
+    }
+
+    #[test]
+    fn a_flood_of_notes_is_held_back() {
+        let mut recent = VecDeque::new();
+        let start = Instant::now();
+        for _ in 0..NOTE_FLOOD {
+            assert!(!crowded(&mut recent, start));
+        }
+        assert!(crowded(&mut recent, start));
+        assert!(!crowded(&mut recent, start + NOTE_FLOOD_WINDOW));
     }
 }

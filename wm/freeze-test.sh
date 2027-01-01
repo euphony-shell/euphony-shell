@@ -1,14 +1,18 @@
 #!/bin/bash
-store=$(realpath -m "${XDG_DATA_HOME:-$HOME/.local/share}/euphony")
+programs=${EUPHONY_ROOT:-}/usr/local/lib/euphony
 freeze_after=${1:-60}
 rescue_after=${2:-220}
-source=$(realpath "$store/current")
+source=$programs/versions/${3:-$(basename "$(readlink "$programs/current")")}
 [ -x "$source/euphony-shell" ] && [ ! -e "$source/real" ] || {
     echo "The current version cannot be used for this." >&2
     exit 1
 }
+[ -w "$programs/versions" ] || {
+    echo "This needs sudo." >&2
+    exit 1
+}
 id=$(date +%F_%H-%M-%S)-freezes
-place=$store/versions/$id
+place=$programs/versions/$id
 mkdir -p "$place/real" &&
     cp "$source/euphony-shell" "$place/real/" &&
     cp "$source/euphony-ui" "$place/" || exit 1

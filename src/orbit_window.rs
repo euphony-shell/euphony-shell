@@ -312,7 +312,7 @@ impl Window {
             }
             Some(Action::Focus(window)) => {
                 let asked =
-                    Remote::connect().and_then(|mut remote| remote.ask(&format!("focus {window}")));
+                    Remote::connect().and_then(|remote| remote.tell(&[&format!("focus {window}")]));
                 if let Err(error) = asked {
                     eprintln!("failed to switch to window {window}: {error}");
                 }

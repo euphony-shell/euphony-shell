@@ -1,6 +1,7 @@
 mod bars;
 mod change;
 mod details;
+mod guest;
 mod pick;
 
 use std::{
@@ -17,12 +18,14 @@ use cosmic_text::Weight;
 use bars::{Bar, Crumb};
 use change::{Act, Changes};
 use details::{Details, Places};
+use guest::Guests;
 use pick::Pick;
 
 use crate::{
     app::{App, Held, Key, Point, Screen, Turn, Waker},
-    clip::{Errand, Piece},
+    clip::{Errand, Load, Piece},
     config::{INDEX_FILE, Rgba, WALLPAPER_FILE},
+    drag::{Grab, Visit, Way, Wish},
     folder::{Order, Shape, Sorting, size_words},
     form::{Form, Kind, Place},
     hands::Hands,
@@ -142,6 +145,7 @@ pub struct Index {
     notice: Notice,
     peek: Option<Peek>,
     changes: Changes,
+    guests: Guests,
     pictures: Pictures,
     wall: Option<PathBuf>,
     pick: Option<Pick>,
@@ -205,7 +209,7 @@ impl Look {
             Order::Changed => "changed",
             Order::Kind => "kind",
         };
-        lists::write_to(
+        lists::renew(
             file,
             &[
                 format!("view = {}", if self.list { "list" } else { "icons" }),
@@ -214,6 +218,7 @@ impl Look {
                 format!("hidden = {}", word(self.hidden)),
                 format!("details = {}", word(self.details)),
             ],
+            |_| true,
         )
     }
 }
@@ -253,6 +258,7 @@ impl Index {
             kinds: kinds.clone(),
             symbols: Symbols::default(),
             changes: Changes::new(Hands::new(trash, wake.clone())),
+            guests: Guests::default(),
             pictures: Pictures::new(wake.clone()),
             wall: None,
             pick: None,
@@ -1016,6 +1022,8 @@ impl App for Index {
         if let Some(leaf) = &mut self.leaving {
             leaf.prepare(text, &mut self.symbols);
         }
+        self.lift_files(text);
+        self.aim_guest();
         self.update_peek();
         self.arrange_changes(text);
         self.arrange_details(text);
@@ -1026,7 +1034,8 @@ impl App for Index {
 
     fn draw(&self, sheet: &mut Sheet) {
         let ground = self.ground();
-        sheet.panel([0.0, 0.0, self.size.0, self.size.1], 0.0, ground, 1.0);
+        let side = Side::across(self.wide.value);
+        sheet.ground([0.0, 0.0, self.size.0, self.size.1], side, ground);
         sheet.hidden = self.peek.as_ref().map_or([0; 4], Peek::covers);
         let rows = self.rooms.iter().enumerate().map(|(index, room)| Row {
             name: &room.name,
@@ -1055,6 +1064,7 @@ impl App for Index {
             }
             (sheet.opacity, sheet.shift) = (1.0, (0.0, 0.0));
         }
+        self.draw_lights(sheet, stage);
         self.draw_edges(sheet, stage);
         self.draw_void(sheet, stage);
         self.draw_scroll(sheet, stage);
@@ -1113,6 +1123,7 @@ impl App for Index {
         self.bar.step(elapsed);
         self.notice.step(elapsed);
         self.changes.step(elapsed);
+        self.guests.step(elapsed);
         if let Some(pick) = &mut self.pick {
             pick.ready.step(elapsed);
         }
@@ -1154,6 +1165,7 @@ impl App for Index {
             && self.peek.as_ref().is_none_or(Peek::settled)
             && self.notice.settled()
             && self.changes.settled()
+            && self.guests.settled()
             && self.pick.as_ref().is_none_or(|pick| pick.ready.settled())
             && self.form.settled()
     }
@@ -1209,6 +1221,7 @@ impl App for Index {
 
     fn hold(&mut self, held: Held) {
         self.held = held;
+        self.aim_guest();
     }
 
     fn press(&mut self, at: Point) {
@@ -1231,8 +1244,14 @@ impl App for Index {
         let Held { control, shift } = self.held;
         if let Some((leaf, at)) = self.leaf.as_mut().zip(at) {
             leaf.press_band(at, control || shift);
+            let many = leaf.sum().count > 1;
+            self.guests.pressed = None;
             match leaf.under(at) {
                 Some(item) if shift => leaf.reach(item, control),
+                Some(item) if leaf.items[item].picked && (control || many) => {
+                    let name = leaf.items[item].entry.name.clone();
+                    self.guests.pressed = Some((name, control));
+                }
                 Some(item) if control => leaf.toggle(item),
                 None if control || shift => {}
                 item => leaf.choose(item, false),
@@ -1275,7 +1294,18 @@ impl App for Index {
 
     fn release(&mut self) {
         self.release_for_changes();
+        let pressed = self.guests.pressed.take();
         if let Some(leaf) = &mut self.leaf {
+            let pressed = pressed.filter(|_| !leaf.has_band());
+            if let Some((name, control)) = pressed
+                && let Some(item) = leaf.find(&name)
+            {
+                if control {
+                    leaf.toggle(item);
+                } else {
+                    leaf.choose(Some(item), false);
+                }
+            }
             leaf.drop_band();
         }
         self.form.release();
@@ -1379,6 +1409,30 @@ impl App for Index {
 
     fn paste(&mut self, piece: Option<Piece>) {
         self.take_paste(piece);
+    }
+
+    fn grab(&mut self) -> Option<Grab> {
+        self.guests.grab.take()
+    }
+
+    fn welcomes(&self) -> bool {
+        self.pick.is_none()
+    }
+
+    fn visited(&mut self, visit: Option<Visit>) {
+        self.guest_at(visit);
+    }
+
+    fn unpacked(&mut self, load: Option<Load>) {
+        self.open_bags(load);
+    }
+
+    fn wish(&self) -> Option<Wish> {
+        self.wish_for_guest()
+    }
+
+    fn receive(&mut self, way: Way) {
+        self.take_in(way);
     }
 }
 
@@ -1558,6 +1612,230 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.home);
         }
+    }
+
+    impl House {
+        fn drag(&mut self, name: &str) -> Option<Load> {
+            let from = self.at(name);
+            self.desk.app.point(Some(from));
+            self.desk.app.press(from);
+            self.desk.show();
+            self.desk.app.point(Some((from.0 + 9.0, from.1 + 9.0)));
+            self.desk.show();
+            let grab = self.desk.app.grab();
+            self.desk.app.release();
+            self.desk.app.point(None);
+            self.desk.rest();
+            Load::read(&grab?.pieces[0])
+        }
+
+        fn hover_with(&mut self, load: &Load, at: Point, own: bool) -> Option<Wish> {
+            let visit = Visit {
+                at,
+                own,
+                moves: true,
+            };
+            self.desk.app.visited(Some(visit));
+            self.desk.app.unpacked(Some(load.clone()));
+            self.desk.rest();
+            self.desk.app.wish()
+        }
+
+        fn drop(&mut self, way: Way) {
+            self.desk.app.receive(way);
+            self.desk.app.visited(None);
+        }
+
+        fn room(&self, room: usize) -> Point {
+            let [x, y, width, height] = self.desk.app.form.frame(Spot::Room(room)).unwrap();
+            (x + width / 2.0, y + height / 2.0)
+        }
+
+        fn soon(&mut self, name: &str, there: bool) {
+            let path = self.home.join(name);
+            self.until(|_| path.exists() == there);
+        }
+    }
+
+    #[test]
+    fn what_is_chosen_is_carried_together() {
+        let mut house = House::new("carry");
+        let (one, two) = (house.at("apple.txt"), house.at("berry.txt"));
+        house.desk.click(one);
+        house.desk.app.hold(Held {
+            control: true,
+            shift: false,
+        });
+        house.desk.click(two);
+        house.desk.app.hold(Held::default());
+        let load = house.drag("apple.txt").unwrap();
+        let names = ["apple.txt", "berry.txt"].map(|name| house.home.join(name));
+        assert_eq!(load.paths, names);
+        assert_eq!(house.leaf().picked().len(), 2);
+        house.desk.click(one);
+        assert_eq!(house.leaf().picked().len(), 1);
+        let load = house.drag("page 2.md").unwrap();
+        assert_eq!(load.paths, [house.home.join("page 2.md")]);
+        assert_eq!(house.chosen().as_deref(), Some("page 2.md"));
+
+        let [left, top, ..] = house.desk.app.stage();
+        let bare = (left + 2.0, top + 2.0);
+        house.desk.app.point(Some(bare));
+        house.desk.app.press(bare);
+        house.desk.app.point(Some((bare.0 + 60.0, bare.1 + 60.0)));
+        house.desk.show();
+        assert!(house.desk.app.grab().is_none());
+        house.desk.app.release();
+    }
+
+    #[test]
+    fn carried_files_land_where_they_are_dropped() {
+        let mut house = House::new("land");
+        let load = house.drag("apple.txt").unwrap();
+        let inside = house.at("inside");
+        assert_eq!(
+            house.hover_with(&load, inside, true),
+            Some(Wish::open(Way::Move))
+        );
+        assert_eq!(
+            house.hover_with(&load, inside, false),
+            Some(Wish::open(Way::Copy))
+        );
+        house.drop(Way::Copy);
+        house.soon("inside/apple.txt", true);
+        assert!(house.has("apple.txt"));
+
+        let room = house.room(1);
+        house.hover_with(&load, room, true);
+        house.drop(Way::Move);
+        house.soon("music/apple.txt", true);
+        assert!(!house.has("apple.txt"));
+        house.keys(&[Key::Control('z')]);
+        house.soon("apple.txt", true);
+        assert!(!house.has("music/apple.txt"));
+
+        assert!(house.hover_with(&load, room, true).is_some());
+        house.desk.app.visited(None);
+        house.desk.rest();
+        assert_eq!(house.desk.app.wish(), None);
+        assert!(house.has("apple.txt"));
+    }
+
+    #[test]
+    fn a_drop_that_makes_no_sense_is_refused() {
+        let mut house = House::new("refuse");
+        let folder = house.drag("inside").unwrap();
+        let inside = house.at("inside");
+        assert_eq!(house.hover_with(&folder, inside, true), None);
+        let [left, top, width, height] = house.desk.app.stage();
+        let bare = (left + width - 8.0, top + height - 8.0);
+        assert_eq!(house.hover_with(&folder, bare, true), None);
+        house.desk.app.hold(Held {
+            control: true,
+            shift: false,
+        });
+        assert_eq!(house.desk.app.wish(), Some(Wish::firm(Way::Copy)));
+        house.desk.app.hold(Held::default());
+        assert_eq!(house.desk.app.wish(), None);
+        assert_eq!(house.hover_with(&folder, (left + 20.0, 8.0), true), None);
+
+        house.desk.app.visited(Some(Visit {
+            at: inside,
+            own: false,
+            moves: true,
+        }));
+        assert_eq!(house.desk.app.wish(), None);
+        house.desk.app.visited(None);
+        house.desk.app.visited(Some(Visit {
+            at: inside,
+            own: false,
+            moves: true,
+        }));
+        assert_eq!(house.desk.app.wish(), Some(Wish::open(Way::Copy)));
+        house.desk.app.unpacked(None);
+        assert_eq!(house.desk.app.wish(), None);
+        house.drop(Way::Copy);
+        house.desk.rest();
+        assert!(house.has("inside/deeper"));
+    }
+
+    #[test]
+    fn another_drive_copies_and_trash_only_takes_what_may_leave() {
+        let mut house = House::new("drives");
+        let trash = house.home.join(".Trash/files");
+        fs::create_dir_all(&trash).unwrap();
+        let far = Path::new("/dev/shm").join(house.home.file_name().unwrap());
+        let load = Load {
+            paths: vec![far.clone()],
+            cut: false,
+        };
+        let inside = house.at("inside");
+        assert_eq!(
+            house.hover_with(&load, inside, true),
+            Some(Wish::open(Way::Copy))
+        );
+        house.desk.app.rooms.push(Room::new(trash, Icon::Trash));
+        house.desk.app.stale = true;
+        house.desk.rest();
+        let bin = house.room(3);
+        let load = house.drag("berry.txt").unwrap();
+        house.desk.app.visited(Some(Visit {
+            at: bin,
+            own: true,
+            moves: false,
+        }));
+        house.desk.app.unpacked(Some(load.clone()));
+        assert_eq!(house.desk.app.wish(), None);
+        assert_eq!(
+            house.hover_with(&load, bin, true),
+            Some(Wish::firm(Way::Move))
+        );
+        house.drop(Way::Move);
+        house.soon(".Trash/files/berry.txt", true);
+        assert!(house.has(".Trash/info/berry.txt.trashinfo"));
+        assert!(!house.has("berry.txt"));
+    }
+
+    #[test]
+    fn carrying_near_an_edge_scrolls_until_the_end() {
+        let mut house = House::new("edge");
+        house.keys(&[Key::Down, Key::Press]);
+        house.reaches("inside");
+        let load = Load {
+            paths: vec![house.home.join("apple.txt")],
+            cut: false,
+        };
+        let [left, top, _, height] = house.desk.app.stage();
+        let low = (left + 40.0, top + height - 4.0);
+        house.desk.app.visited(Some(Visit {
+            at: low,
+            own: true,
+            moves: true,
+        }));
+        house.desk.app.unpacked(Some(load.clone()));
+        assert!(!house.desk.app.settled());
+        for _ in 0..60 {
+            house.desk.frame();
+        }
+        let near = house.leaf().scroll.offset();
+        assert!(near > 100.0);
+        let run = |house: &mut House| {
+            for _ in 0..900 {
+                house.desk.frame();
+            }
+            assert!(house.desk.app.settled());
+            house.leaf().scroll.offset()
+        };
+        let far = run(&mut house);
+        assert!(far > near && house.leaf().scroll.at_end());
+        house.hover_with(&load, low, true);
+        assert_eq!(house.leaf().scroll.offset(), far);
+        house.desk.app.visited(Some(Visit {
+            at: (low.0, top + 4.0),
+            own: true,
+            moves: true,
+        }));
+        assert_eq!(run(&mut house), 0.0);
     }
 
     #[test]
@@ -2286,8 +2564,11 @@ mod tests {
         house.desk.app.point(Some(far));
         house.desk.frame();
         assert!(!house.leaf().has_band());
+        assert!(house.desk.app.grab().is_some());
         house.desk.app.release();
         house.desk.rest();
+        assert_eq!(house.picked(), ["inside", "music", "pictures"]);
+        house.desk.click(near);
         assert_eq!(house.picked(), ["music"]);
     }
 

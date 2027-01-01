@@ -11,6 +11,7 @@ use crate::{
         MUSIC_SPREAD, PLAYERS_VISIBLE, POD_GAP, POD_RADIUS, PROGRESS_SPREAD, Rgba, TILE_SIZE,
         TIMER_MINUTES, TIMER_SPREAD,
     },
+    glass::{Pane, pane},
     image::Image,
     music::Track,
     text::{Align, Style, Text},
@@ -24,7 +25,8 @@ const WORDS: f32 = 90.0;
 const TITLES: (f32, f32) = (35.0, 56.0);
 const LINE: f32 = 99.5;
 const LINE_EDGE: f32 = 60.0;
-const LINE_TALL: f32 = 5.0;
+const LINE_TALL: (f32, f32) = (5.0, 8.0);
+const LINE_REACH: (f32, f32) = (4.0, 18.0);
 const TRACK: f32 = 4.0;
 const KEY: (f32, f32, f32, f32) = (48.0, 40.0, 72.0, 114.0);
 const KEY_RISE: f32 = 20.0;
@@ -79,10 +81,11 @@ pub enum Touch {
     Film(Reach, usize),
     Cut,
     Player(u8, usize),
+    Line,
 }
 
 pub const ACTS: usize = 4;
-pub const TOUCHES: usize = 13 + TIMER_MINUTES.len() + PLAYERS_VISIBLE;
+pub const TOUCHES: usize = 14 + TIMER_MINUTES.len() + PLAYERS_VISIBLE;
 
 pub struct Tune {
     pub track: Track,
@@ -113,8 +116,10 @@ pub struct Live<'a> {
     pub copy: (f32, &'a str, &'a str),
     pub spies: [f32; 2],
     pub passed: Option<Duration>,
+    pub run: f32,
     pub warm: [f32; TOUCHES],
-    pub apps: &'a [(u32, String)],
+    pub apps: [&'a [(u32, String)]; 2],
+    pub renamed: f32,
     pub crowd: f32,
     pub picked: f32,
     pub way: f32,
@@ -201,12 +206,10 @@ impl Tune {
         };
         let wide = names(whole - APP_ROOM - 34.0);
         let narrow = names(whole - app_room(count) * count as f32 - 10.0);
-        let app = track.players.iter().find(|(key, _)| *key == track.key);
-        let app = app.map_or("", |(_, app)| app);
         Self {
             wide,
             narrow,
-            app: fit(app, style(12.0, ink), APP_ROOM),
+            app: fit(track.app(), style(12.0, ink), APP_ROOM),
             inks: inks(track.art.as_ref()),
             track,
         }
@@ -249,7 +252,7 @@ impl Touch {
                 } else {
                     0
                 };
-                [Self::Previous, Self::Toggle, Self::Next]
+                [Self::Previous, Self::Toggle, Self::Next, Self::Line]
                     .into_iter()
                     .chain((0..count as u8).map(|index| Self::Player(index, count)))
                     .collect()
@@ -283,6 +286,7 @@ impl Touch {
             Self::Cut => 12,
             Self::Preset(index) => 13 + usize::from(index),
             Self::Player(index, _) => 13 + TIMER_MINUTES.len() + usize::from(index),
+            Self::Line => TOUCHES - 1,
         }
     }
 
@@ -312,6 +316,15 @@ impl Touch {
                 let first = center + MUSIC_SIZE.0 / 2.0 - EDGE - across * count as f32;
                 [first + f32::from(index) * across, APPS.0, across, APPS.1]
             }
+            Self::Line => {
+                let [x, y, across, _] = line_frame(center, LINE_REACH.1);
+                [
+                    x - LINE_REACH.0,
+                    y,
+                    across + LINE_REACH.0 * 2.0,
+                    LINE_REACH.1,
+                ]
+            }
             Self::Preset(index) => {
                 let (count, gap) = (TIMER_MINUTES.len() as f32, 8.0);
                 let across = (TILE_SIZE.0 - EDGE * 2.0 - gap * (count - 1.0)) / count;
@@ -320,6 +333,17 @@ impl Touch {
             }
         }
     }
+}
+
+fn line_frame(center: f32, tall: f32) -> [f32; 4] {
+    let left = center - MUSIC_SIZE.0 / 2.0 + LINE_EDGE;
+    let across = MUSIC_SIZE.0 - LINE_EDGE * 2.0;
+    [left, LINE - tall / 2.0, across, tall]
+}
+
+pub fn share_at(x: f32, center: f32) -> f32 {
+    let [left, _, across, _] = line_frame(center, 0.0);
+    (x - left) / across
 }
 
 pub fn touch_at(
@@ -436,6 +460,22 @@ impl Live<'_> {
         sizes.fold((0.0, 0.0), |sum, (size, shown)| {
             let share = shown / whole.max(0.001);
             (sum.0 + size.0 * share, sum.1 + size.1 * share)
+        })
+    }
+
+    pub fn panes(
+        &self,
+        (center, width, top): (f32, f32, f32),
+        lean: f32,
+        room: f32,
+    ) -> impl Iterator<Item = Pane> {
+        let y = top + COLLAPSED.height / 2.0;
+        let shown = self.pods.into_iter().map(move |pod| pod * room);
+        shown.filter(|shown| *shown > 0.01).map(move |shown| {
+            let x = pod_center(center, width, lean, shown);
+            let radius = POD_RADIUS * (0.6 + 0.4 * shown);
+            let side = radius * 2.0;
+            pane([x - radius, y - radius, side, side], radius)
         })
     }
 
@@ -571,7 +611,8 @@ impl Live<'_> {
         for (index, page) in self.pages.iter().enumerate() {
             let index = index as f32;
             let near = (1.0 - (self.page - index).abs()).clamp(0.0, 1.0);
-            let color = if page.busy {
+            let told = page.act != Some(Act::Film) || self.filmed > 0.0;
+            let color = if page.busy && told {
                 theme().accent
             } else {
                 theme().text
@@ -757,8 +798,8 @@ impl Live<'_> {
             return;
         };
         let (crowd, near) = (self.crowd.clamp(0.0, 1.0), open.min(1.0));
-        let across = app_room(self.apps.len());
-        let first = center + MUSIC_SIZE.0 / 2.0 - EDGE - across * self.apps.len() as f32;
+        let across = app_room(self.apps[1].len());
+        let first = center + MUSIC_SIZE.0 / 2.0 - EDGE - across * self.apps[1].len() as f32;
         let chip = first + across * self.picked + 15.0;
         let x = mix(
             right - BEAT_SPOT,
@@ -859,16 +900,17 @@ impl Live<'_> {
         let (Some(passed), Some(length), true) = (self.passed, length, opacity > 0.0) else {
             return;
         };
-        let share = passed.as_secs_f32() / length.as_secs_f32().max(1.0);
-        let y = top + LINE + 8.0 * (1.0 - self.line);
+        let away = top + 8.0 * (1.0 - self.line);
+        let y = away + LINE;
         let left = center - MUSIC_SIZE.0 / 2.0;
-        let across = MUSIC_SIZE.0 - LINE_EDGE * 2.0;
-        let frame = [left + LINE_EDGE, y - LINE_TALL / 2.0, across, LINE_TALL];
-        canvas.panel(frame, LINE_TALL / 2.0, theme().text, 0.18 * opacity);
+        let tall = mix(LINE_TALL.0, LINE_TALL.1, self.warmth(Touch::Line));
+        let mut frame = line_frame(center, tall);
+        frame[1] += away;
+        canvas.panel(frame, tall / 2.0, theme().text, 0.18 * opacity);
         let limits = canvas.clip_area();
-        let end = frame[0] + across * share.clamp(0.0, 1.0);
+        let end = frame[0] + frame[2] * self.run.clamp(0.0, 1.0);
         canvas.clip([limits[0], limits[1], end.min(limits[2]), limits[3]]);
-        canvas.panel(frame, LINE_TALL / 2.0, theme().text, opacity);
+        canvas.panel(frame, tall / 2.0, theme().text, opacity);
         canvas.clip(limits);
         let small = style(12.0, theme().muted);
         let end = Style {
@@ -909,7 +951,7 @@ impl Live<'_> {
         if shown <= 0.0 {
             return;
         }
-        let count = self.apps.len();
+        let count = self.apps[1].len();
         let [x, y, across, down] = Touch::Player(0, count).frame(center);
         let y = y + top;
         let whole = [x, y, across * count as f32, down];
@@ -921,7 +963,7 @@ impl Live<'_> {
             down - 4.0,
         ];
         canvas.panel(pill, down / 2.0 - 2.0, theme().text, 0.18 * shown);
-        for (index, (_, app)) in self.apps.iter().enumerate() {
+        for (index, (_, app)) in self.apps[1].iter().enumerate() {
             let near = (1.0 - (index as f32 - self.picked).abs()).clamp(0.0, 1.0);
             let warm = self.warmth(Touch::Player(index as u8, count));
             let place = (
@@ -933,7 +975,15 @@ impl Live<'_> {
                 ..style(12.0, theme().text)
             };
             let strength = mix(0.6 + 0.2 * warm, 1.0, near);
-            text.draw(canvas, app, place, look, strength * shown);
+            let before = self.apps[0].get(index).map_or(app, |(_, before)| before);
+            let shown = strength * shown;
+            if before == app || self.renamed >= 1.0 {
+                text.draw(canvas, app, place, look, shown);
+                continue;
+            }
+            let turned = self.renamed.clamp(0.0, 1.0) * 2.0 - 1.0;
+            text.draw(canvas, before, place, look, shown * (-turned).max(0.0));
+            text.draw(canvas, app, place, look, shown * turned.max(0.0));
         }
     }
 

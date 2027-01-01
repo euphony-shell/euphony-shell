@@ -30,7 +30,7 @@ pub fn send(path: PathBuf, output: OwnedFd) {
         let sent =
             File::open(&path).and_then(|mut file| io::copy(&mut file, &mut File::from(output)));
         if let Err(error) = sent {
-            eprintln!("cannot paste {}: {error}", path.display());
+            eprintln!("cannot paste the picture: {error}");
         }
     });
 }

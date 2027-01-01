@@ -35,7 +35,7 @@ use crate::{
     guard::Ward,
     login::Login,
     motion::Slide,
-    state::Euphony,
+    state::{Euphony, is_locker},
 };
 
 const FRAMES_UNTIL_SEEN: u8 = 2;
@@ -67,7 +67,7 @@ pub struct Lock {
 impl Lock {
     pub fn new(display: &DisplayHandle) -> Self {
         Self {
-            state: SessionLockManagerState::new::<Euphony, _>(display, |_| true),
+            state: SessionLockManagerState::new::<Euphony, _>(display, is_locker),
             on: false,
             owner: None,
             pending: None,
@@ -94,10 +94,6 @@ impl Lock {
 
     pub fn is_awaited(&self) -> bool {
         self.awaited
-    }
-
-    pub fn stop_waiting(&mut self) {
-        self.awaited = false;
     }
 
     pub fn is_confirmed(&self) -> bool {
@@ -177,18 +173,7 @@ impl SessionLockHandler for Euphony {
             return;
         }
         self.lock.pending = Some(confirmation);
-        self.lock.covered.clear();
-        self.lock.on = true;
-        tell_session(true);
-        self.watchers.tell("locked\n");
-        if self.night.is_dark() {
-            self.lock.veil.jump(1.0);
-        } else {
-            self.fly_for_lock(true);
-            self.lock.clearing = self.stars.clears_for_lock();
-        }
-        self.lock.veil.wake(self.clock.now().into());
-        self.let_go_of_everything();
+        self.cover();
         let timer = Timer::from_duration(LOCK_PATIENCE);
         let waiting = self.handle.insert_source(timer, |_, _, state| {
             state.confirm_lock();
@@ -238,7 +223,9 @@ impl SessionLockHandler for Euphony {
 
     fn lock_destroyed(&mut self, lock: &ExtSessionLockV1) {
         if self.lock.owner.as_ref() == Some(lock) {
-            self.unlock();
+            (self.lock.owner, self.lock.pending) = (None, None);
+            self.lock.surfaces.clear();
+            self.end_locker();
         }
     }
 }
@@ -250,11 +237,45 @@ impl Euphony {
         }
         self.cut_film();
         if !self.lock.awaited {
+            self.lock.awaited = true;
             self.guard.calm(Ward::Locker);
+            self.mantle.look();
+            self.cover_if_late();
         }
-        self.lock.awaited = true;
-        self.mantle.look();
         self.start(Ward::Locker);
+    }
+
+    pub fn stay_covered(&mut self) {
+        if self.lock.awaited && !self.lock.on {
+            self.cover();
+            self.redraw_all();
+        }
+    }
+
+    fn cover_if_late(&mut self) {
+        let timer = Timer::from_duration(LOCK_PATIENCE);
+        let waiting = self.handle.insert_source(timer, |_, _, state| {
+            state.stay_covered();
+            TimeoutAction::Drop
+        });
+        if waiting.is_err() {
+            self.stay_covered();
+        }
+    }
+
+    fn cover(&mut self) {
+        self.lock.covered.clear();
+        self.lock.on = true;
+        tell_session(true);
+        self.watchers.tell("locked\n");
+        if self.night.is_dark() {
+            self.lock.veil.jump(1.0);
+        } else {
+            self.fly_for_lock(true);
+            self.lock.clearing = self.stars.clears_for_lock();
+        }
+        self.lock.veil.wake(self.clock.now().into());
+        self.let_go_of_everything();
     }
 
     pub fn force_open(&mut self) {
@@ -266,10 +287,6 @@ impl Euphony {
 
     pub fn cover_for_sleep(&mut self) {
         self.lock_screen();
-        if !self.lock.on && self.guard.process(Ward::Locker).is_none() {
-            self.set_asleep(true);
-            return;
-        }
         self.lock.before_sleep = true;
         self.lock.covered.clear();
         if !self.lock.on {

@@ -49,6 +49,7 @@ impl Euphony {
     }
 
     pub fn room_for(&self, window: &Window, output: &Output) -> Option<Rect> {
+        self.crown(window, output);
         if is_fullscreen(window) {
             self.space.output_geometry(output)
         } else {
@@ -67,7 +68,7 @@ impl Euphony {
     pub fn arranged_place(&self, window: &Window, output: &Output) -> Option<Rect> {
         let room = self.room_for(window, output)?;
         if is_filled(window) {
-            Some(room)
+            Some(below_title(room, window))
         } else {
             snapped(window).map(|side| below_title(side.rect(room), window))
         }
@@ -89,6 +90,7 @@ impl Euphony {
                 self.move_smoothly(&window, place, goal);
             }
         }
+        self.refresh_titles();
     }
 
     pub fn fill(&mut self, window: &Window, state: State, on: bool, output: Option<Output>) {

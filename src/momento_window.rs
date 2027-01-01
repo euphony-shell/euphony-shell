@@ -151,7 +151,7 @@ pub fn run(wanted: String, purpose: Purpose) -> Result<(), Box<dyn Error>> {
         return Err(film.exec().into());
     }
     if let Some(path) = saving.and_then(|saving| saving.join().ok().flatten()) {
-        Remote::connect()?.ask(&format!("picture {}", path.display()))?;
+        Remote::connect()?.tell(&[&format!("picture {}", path.display())])?;
     }
     Ok(())
 }

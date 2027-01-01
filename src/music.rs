@@ -3,20 +3,22 @@ use std::{
     future::poll_fn,
     path::PathBuf,
     pin::Pin,
-    sync::mpsc,
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
 
 use zbus::{
-    Connection, MatchRule, Message, MessageStream, OwnedVariant, connection::Builder,
-    export::futures_core::Stream, message::Type,
+    Connection, MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant,
+    connection::Builder, export::futures_core::Stream, message::Type,
 };
 
 use crate::{
-    config::{ART_PIXELS, PLAYER_FILE, PLAYER_PATIENCE},
+    config::{ART_PIXELS, PLAYER_FILE, PLAYER_PATIENCE, SEEK_PATIENCE, SONG_LETTERS},
     image::Image,
-    lists, paths,
+    lists,
+    notes::shortened,
+    paths, sites,
     text::capitalized,
     wallpaper::{self, QUICK},
 };
@@ -27,6 +29,7 @@ const PATH: &str = "/org/mpris/MediaPlayer2";
 const BUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const NO_SONG: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 const REPEATER: &str = "org.mpris.MediaPlayer2.playerctld";
 
 type Properties = HashMap<String, OwnedVariant>;
@@ -38,6 +41,7 @@ pub enum Wish {
     Next,
     Look,
     Pick(u32),
+    Seek(u32, Duration),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -56,6 +60,7 @@ pub struct Track {
     pub playing: bool,
     pub goes_back: bool,
     pub goes_on: bool,
+    pub seeks: bool,
     pub length: Option<Duration>,
     pub place: Option<(Duration, Instant)>,
 }
@@ -80,7 +85,10 @@ struct Player {
     stopped: bool,
     goes_back: bool,
     goes_on: bool,
+    seeks: bool,
     length: Option<Duration>,
+    id: Option<OwnedObjectPath>,
+    site: Option<String>,
 }
 
 struct Desk {
@@ -88,10 +96,16 @@ struct Desk {
     players: Vec<Player>,
     met: u32,
     current: Option<u32>,
+    sought: Option<(Duration, Instant)>,
     art: (Option<PathBuf>, Option<Image>),
 }
 
 impl Track {
+    pub fn app(&self) -> &str {
+        let player = self.players.iter().find(|(key, _)| *key == self.key);
+        player.map_or("", |(_, app)| app)
+    }
+
     pub fn passed(&self) -> Option<Duration> {
         let (place, since) = self.place?;
         let moved = if self.playing {
@@ -110,7 +124,7 @@ impl Wish {
             Self::Previous => Some("Previous"),
             Self::Toggle => Some("PlayPause"),
             Self::Next => Some("Next"),
-            Self::Look | Self::Pick(_) => None,
+            Self::Look | Self::Pick(_) | Self::Seek(..) => None,
         }
     }
 }
@@ -126,8 +140,16 @@ impl Player {
                 }
                 "CanGoNext" => self.goes_on = bool::try_from(value).unwrap_or(false),
                 "CanGoPrevious" => self.goes_back = bool::try_from(value).unwrap_or(false),
+                "CanSeek" => self.seeks = bool::try_from(value).unwrap_or(false),
                 "Metadata" => {
-                    if let Ok(metadata) = Properties::try_from(value) {
+                    if let Ok(mut metadata) = Properties::try_from(value) {
+                        let id = metadata.remove("mpris:trackid");
+                        let id = id.and_then(|id| OwnedObjectPath::try_from(id).ok());
+                        self.id = id.filter(|id| id.as_str() != NO_SONG);
+                        let address = metadata.remove("xesam:url");
+                        let address = address.and_then(|it| String::try_from(it).ok());
+                        let browser = sites::is_browser(&short_name(&self.name));
+                        self.site = address.and_then(|it| sites::name(&it, browser));
                         (self.song, self.length) = read_song(metadata);
                     }
                 }
@@ -136,9 +158,18 @@ impl Player {
         }
     }
 
+    fn label(&self) -> &str {
+        self.site.as_deref().unwrap_or(&self.app)
+    }
+
     fn is_worth_showing(&self) -> bool {
         !self.stopped && !self.song.title.is_empty()
     }
+}
+
+fn one_line(words: &str, letters: usize) -> String {
+    let words = shortened(words, letters).split_whitespace();
+    words.collect::<Vec<_>>().join(" ")
 }
 
 fn read_song(mut metadata: Properties) -> (Song, Option<Duration>) {
@@ -146,10 +177,10 @@ fn read_song(mut metadata: Properties) -> (Song, Option<Duration>) {
         metadata
             .remove(name)
             .and_then(|value| String::try_from(value).ok())
-            .map(|words| words.split_whitespace().collect::<Vec<_>>().join(" "))
             .unwrap_or_default()
     };
-    let title = words("xesam:title");
+    let line = |words: &str| one_line(words, SONG_LETTERS);
+    let title = line(&words("xesam:title"));
     let art = words("mpris:artUrl");
     let art = art
         .strip_prefix("file://")
@@ -167,7 +198,7 @@ fn read_song(mut metadata: Properties) -> (Song, Option<Duration>) {
     });
     let song = Song {
         title,
-        artist: artists.join(", "),
+        artist: line(&artists.join(", ")),
         art,
     };
     let length = length.filter(|length| *length > 0);
@@ -294,20 +325,34 @@ impl Desk {
             players: Vec::new(),
             met: 0,
             current: None,
+            sought: None,
             art: (None, None),
         })
     }
 
     fn follow(mut self, inbox: &mpsc::Receiver<Heard>, report: impl Fn(Option<Track>)) {
-        while let Ok(first) = inbox.recv() {
-            for heard in [first].into_iter().chain(inbox.try_iter()) {
+        loop {
+            let first = match self.sought {
+                Some((_, since)) => {
+                    let left = SEEK_PATIENCE.saturating_sub(since.elapsed());
+                    inbox.recv_timeout(left)
+                }
+                None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match first {
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => self.sought = None,
+                Ok(_) => {}
+            }
+            for heard in first.into_iter().chain(inbox.try_iter()) {
                 match heard {
                     Heard::Ready => self.meet_everyone(),
                     Heard::Owner(name, owner) => self.meet(name, owner),
                     Heard::Changed(owner, changed) => self.learn(&owner, changed),
                     Heard::Wish(Wish::Pick(key)) => self.pick(key),
+                    Heard::Wish(Wish::Seek(key, place)) => self.seek(key, place),
                     Heard::Wish(wish) => self.carry_out(wish),
-                    Heard::Moved => {}
+                    Heard::Moved => self.sought = None,
                     Heard::Lost => {
                         report(None);
                         return;
@@ -321,7 +366,11 @@ impl Desk {
 
     fn settle(&mut self) {
         let picked = picked();
-        self.current = choose(&self.players, picked.as_deref(), self.current);
+        let chosen = choose(&self.players, picked.as_deref(), self.current);
+        if chosen != self.current {
+            self.sought = None;
+        }
+        self.current = chosen;
     }
 
     fn meet_everyone(&mut self) {
@@ -384,7 +433,11 @@ impl Desk {
             return;
         };
         let was_playing = self.players[index].playing;
+        let song = self.players[index].song.clone();
         self.players[index].learn(changed);
+        if self.players[index].song != song {
+            self.sought = None;
+        }
         if self.players[index].playing && !was_playing {
             let player = self.players.remove(index);
             self.players.push(player);
@@ -401,7 +454,7 @@ impl Desk {
         ));
         let told = answer.and_then(|answer| answer.body().deserialize::<OwnedVariant>());
         let told = told.ok().and_then(|told| String::try_from(told).ok());
-        let told = told.map(|told| told.split_whitespace().collect::<Vec<_>>().join(" "));
+        let told = told.map(|told| one_line(&told, SONG_LETTERS));
         told.filter(|told| !told.is_empty())
             .unwrap_or_else(|| short_name(name))
     }
@@ -439,6 +492,34 @@ impl Desk {
         }
     }
 
+    fn seek(&mut self, key: u32, place: Duration) {
+        let Some(player) = self.chosen().filter(|it| it.key == key && it.seeks) else {
+            return;
+        };
+        let micros = |place: Duration| i64::try_from(place.as_micros()).unwrap_or(i64::MAX);
+        let owner = Some(player.owner.as_str());
+        let asked = if let Some(id) = &player.id {
+            let body = (id, micros(place));
+            let call = self
+                .connection
+                .call_method(owner, PATH, Some(PLAYER), "SetPosition", &body);
+            zbus::block_on(call)
+        } else {
+            let Some(now) = self.position(player) else {
+                return;
+            };
+            let away = micros(place) - micros(now);
+            let call = self
+                .connection
+                .call_method(owner, PATH, Some(PLAYER), "Seek", &away);
+            zbus::block_on(call)
+        };
+        match asked {
+            Ok(_) => self.sought = Some((place, Instant::now())),
+            Err(error) => eprintln!("the music player did not answer: {error}"),
+        }
+    }
+
     fn position(&self, player: &Player) -> Option<Duration> {
         let answer = zbus::block_on(self.connection.call_method(
             Some(player.owner.as_str()),
@@ -454,12 +535,12 @@ impl Desk {
 
     fn track(&mut self) -> Option<Track> {
         let player = self.chosen()?;
-        let place = self.position(player).map(|place| (place, Instant::now()));
+        let place = self
+            .sought
+            .or_else(|| Some((self.position(player)?, Instant::now())));
         let art =
             (player.song.art != self.art.0).then(|| player.song.art.as_deref().and_then(draw_art));
-        let shown = self.players.iter().filter(|it| it.is_worth_showing());
-        let mut players: Vec<(u32, String)> = shown.map(|it| (it.key, it.app.clone())).collect();
-        players.sort_unstable_by_key(|(key, _)| *key);
+        let players = names(&self.players);
         let mut track = Track {
             key: player.key,
             players,
@@ -468,6 +549,7 @@ impl Desk {
             playing: player.playing,
             goes_back: player.goes_back,
             goes_on: player.goes_on,
+            seeks: player.seeks,
             length: player.length,
             place,
         };
@@ -477,6 +559,22 @@ impl Desk {
         track.art = self.art.1.clone();
         Some(track)
     }
+}
+
+fn names(players: &[Player]) -> Vec<(u32, String)> {
+    let shown = || players.iter().filter(|it| it.is_worth_showing());
+    let name = |player: &Player| {
+        let same = shown().filter(|it| it.label() == player.label()).count();
+        let name = if same > 1 {
+            &player.app
+        } else {
+            player.label()
+        };
+        (player.key, name.to_owned())
+    };
+    let mut names: Vec<_> = shown().map(name).collect();
+    names.sort_unstable_by_key(|(key, _)| *key);
+    names
 }
 
 fn picked() -> Option<String> {
@@ -547,6 +645,17 @@ mod tests {
     }
 
     #[test]
+    fn an_endless_title_is_cut() {
+        let endless = "é".repeat(SONG_LETTERS * 3);
+        let (song, _) = read_song(properties(vec![
+            ("xesam:title", endless.clone().into()),
+            ("xesam:artist", vec![endless; 3].into()),
+        ]));
+        assert_eq!(song.title.chars().count(), SONG_LETTERS);
+        assert_eq!(song.artist.chars().count(), SONG_LETTERS);
+    }
+
+    #[test]
     fn only_real_players_count() {
         assert!(is_player("org.mpris.MediaPlayer2.vlc"));
         assert!(!is_player("org.mpris.MediaPlayer2"));
@@ -562,6 +671,36 @@ mod tests {
         assert!(player.is_worth_showing());
         player.learn(properties(vec![("PlaybackStatus", "Stopped".into())]));
         assert!(!player.playing && !player.is_worth_showing());
+    }
+
+    #[test]
+    fn a_browser_is_told_by_the_site_that_plays() {
+        let player = |key: u32, app: &str, address: &'static str| {
+            let mut player = Player {
+                key,
+                app: app.into(),
+                name: format!("org.mpris.MediaPlayer2.{}.instance1", app.to_lowercase()),
+                ..Player::default()
+            };
+            player.learn(properties(vec![(
+                "Metadata",
+                HashMap::from([
+                    ("xesam:title".to_owned(), Variant::from("Song")),
+                    ("xesam:url".to_owned(), Variant::from(address)),
+                ])
+                .into(),
+            )]));
+            player
+        };
+        let told = |players: &[Player]| -> Vec<String> {
+            names(players).into_iter().map(|(_, name)| name).collect()
+        };
+        let firefox = player(1, "Firefox", "https://open.spotify.com/lyrics");
+        let vlc = player(2, "VLC", "file:///home/song.mp3");
+        assert_eq!(told(&[firefox, vlc]), ["Spotify", "VLC"]);
+        let firefox = player(1, "Firefox", "https://www.youtube.com/watch");
+        let brave = player(2, "Brave", "https://www.youtube.com/watch");
+        assert_eq!(told(&[firefox, brave]), ["Firefox", "Brave"]);
     }
 
     #[test]
@@ -607,6 +746,7 @@ mod tests {
             playing: false,
             goes_back: true,
             goes_on: true,
+            seeks: true,
             length: Some(Duration::from_secs(60)),
             place: Instant::now()
                 .checked_sub(Duration::from_secs(90))

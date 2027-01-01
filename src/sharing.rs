@@ -201,7 +201,7 @@ impl App for Sharing {
     fn draw(&self, sheet: &mut Sheet) {
         let theme = theme();
         let whole = [0.0, 0.0, self.size.0, self.size.1];
-        sheet.panel(whole, 0.0, ground(self.awake.value), 1.0);
+        sheet.ground(whole, 0.0, ground(self.awake.value));
         let room = self.size.0 - MARGIN * 2.0;
         let look = style(18.0, Weight::SEMIBOLD, theme.text, Align::Start);
         sheet.text_within(&self.words, (MARGIN, TITLE), look, room, 1.0);

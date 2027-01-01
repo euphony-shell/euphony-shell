@@ -187,8 +187,11 @@ impl Stage {
     }
 
     pub fn main(&self, wanted: Option<&str>) -> usize {
-        let names: Vec<&str> = self.seats().iter().map(|tile| &*tile.name).collect();
-        main_screen(wanted, &names).unwrap_or(0)
+        main_screen(wanted, &self.names()).unwrap_or(0)
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.seats().iter().map(|tile| &*tile.name).collect()
     }
 
     pub fn name(&self, index: usize) -> Option<String> {

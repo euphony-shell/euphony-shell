@@ -1,13 +1,14 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-white.svg">
-    <img src="assets/wordmark-black.svg" alt="Euphony" width="360">
-  </picture>
+  <img src="assets/wordmark.svg" alt="Euphony" width="360">
 </p>
 
 # Euphony Shell
 
-A Wayland window manager and desktop shell written in Rust. It aims for full control over how the desktop looks, with as little memory use as possible.
+> **Freedom and stability, in one chord.**
+
+People say you have to choose: a desktop you can bend, or a desktop you can trust. Euphony is built on the belief that the two belong together, the way different notes become a chord. Everything here is yours to change, and every change has a way back.
+
+This is a Wayland window manager and desktop shell written in Rust. It aims for full control over how the desktop looks, with as little memory use as possible.
 
 > [!WARNING]
 > Early experiment. It is not ready for daily use, and it is developed and tested on a single laptop with Intel and NVIDIA graphics.
@@ -29,7 +30,8 @@ The window manager can currently:
 - give every window the same title bar and buttons, merged into Horizon when maximized
 - take every color, the transparency and the corner size from `~/.config/euphony/theme`, applied as soon as it is saved
 - choose a theme, mix your own colors and keep them in Canvas, while the whole desktop follows
-- look through folders in Index with `euphony-ui index`, with thumbnails, search as you type, a quick look at every file and a panel with its details. It makes, renames, copies, moves and deletes them too, one or many at once: never over another file without asking, deleted files go to Trash, and `Ctrl+Z` takes every step back
+- turn Horizon, windows, and the lock and login screens into blurred or liquid glass, each one on its own, in Canvas. Without glass, none of it is drawn
+- look through folders in Index with `euphony-ui index`, with thumbnails, search as you type, a quick look at every file and a panel with its details. It makes, renames, copies, moves and deletes them too, one or many at once: never over another file without asking, deleted files go to Trash, and `Ctrl+Z` takes every step back. Files can be dragged between folders, windows and other applications
 - write names and titles in any script, loading the fonts for them only when needed
 - round window corners, and fade windows in and out
 - change sound, brightness, Wi-Fi and Bluetooth from the clock in Horizon, and lock, suspend, restart or shut down there
@@ -39,6 +41,7 @@ The window manager can currently:
 - answer the volume, microphone, brightness and media keys, with the level shown in Horizon
 - take screenshots of an area or a whole screen, ready to paste
 - record an area or a whole screen with its sound through `ffmpeg`, on the graphics card when it can
+- keep the recording sign on the screen and out of the film, also above a fullscreen window
 - share a screen or one window with OBS, Discord and browsers, after asking which one, through its own desktop portal
 - lock the screen with its own lock screen, with a tall clock, a calendar, the music that is playing and a count of missed notifications. PAM checks the password. It stays locked if it crashes, and `swaylock` takes over if it keeps crashing
 - fade to black and turn the screens off when idle, but not during a video, and lock before every suspend
@@ -64,30 +67,31 @@ cargo build --release
 
 ## Trying the window manager
 
-It runs from a text terminal, as a normal user. The terminal application is Core, which is part of this repository. [foot](https://codeberg.org/dnkl/foot) takes over if Core cannot start.
+It runs from a text terminal, as a normal user. Photos, wallpapers and most thumbnails need `bubblewrap` and `ffmpeg`: `sudo apt install bubblewrap ffmpeg`. The terminal application is Core, which is part of this repository. [foot](https://codeberg.org/dnkl/foot) takes over if Core cannot start.
 
 `wm/run.sh` is a development script for systems that use `cosmic-greeter`. It stops the login screen, starts the window manager from `tty3`, and brings the login screen back when you leave. Give it a number to stop after that many minutes.
 
 To choose Euphony from the login screen, build it with `cargo build --release -p euphony-shell --features measure --target-dir target/measure` as well as `cargo build --release`, then run this from the repository:
 
 ```bash
-sed "s|@SESSION@|$PWD/wm/session.sh|" wm/euphony.desktop | sudo tee /usr/share/wayland-sessions/euphony.desktop
+wm/euphony save
+sudo wm/euphony install
 ```
 
-Delete that file to remove it again.
+`sudo euphony remove` takes it away again and leaves your settings.
 
 ## Versions and recovery
 
-`wm/euphony save` keeps the current build in `~/.local/share/euphony` and adds Symmetry, Canvas, Index, Poetics and Core to the launcher. Index then opens folders, and Poetics pictures and text, in Euphony, through `~/.config/euphony-mimeapps.list`, and other desktops keep their own applications. The login screen uses that copy from then on. A version that still responds after five minutes marks itself as healthy. After three crashes within a minute, the last healthy version comes back by itself. A crash behind the lock screen always ends in the login screen.
+`wm/euphony save` packs the current build in `~/.local/share/euphony/ready`. `sudo wm/euphony install` puts it in `/usr/local/lib/euphony`, where only root can change it, and adds Euphony to the login screen, the `euphony` command, and Symmetry, Canvas, Index, Poetics and Core to the launcher. Nothing restarts by itself. Changing to another installed version needs no `sudo`. Index then opens folders, and Poetics pictures and text, in Euphony, through `~/.config/euphony-mimeapps.list`, and other desktops keep their own applications. A version that still responds after five minutes marks itself as healthy. After three crashes within a minute, the last healthy version comes back by itself. A crash behind the lock screen always ends in the login screen.
 
 | Command | Action |
 |---|---|
-| `euphony status` | Show what is running, the saved versions and the last events |
+| `euphony status` | Show what is running, the installed versions and the last events |
 | `euphony restart` | Start the window manager again, which closes every application |
 | `euphony updates` | Estimate how risky the waiting system updates are. It installs nothing |
 | `euphony unlock` | Open the lock screen from another terminal or over SSH. Windows stay open |
 | `euphony back` | Change to the last healthy version before this one |
-| `euphony use VERSION` | Change to any saved version |
+| `euphony use VERSION` | Change to any installed version |
 | `euphony login` | End the session and return to the login screen |
 | `euphony call DESKTOP` | Show the applications of another desktop that Euphony replaces, such as `euphony call cosmic`, until the next start |
 | `euphony dismiss` | Hide them again. Open windows stay open |
@@ -102,15 +106,15 @@ sudo systemctl reload com.system76.Scheduler
 To hear in the notch when a long command in Core has ended, add this to the end of `~/.zshrc`:
 
 ```bash
-if [[ $TERM_PROGRAM == euphony-core && -r ~/.local/share/euphony/core.zsh ]]; then source ~/.local/share/euphony/core.zsh; fi
+if [[ $TERM_PROGRAM == euphony-core && -r /usr/local/lib/euphony/core.zsh ]]; then source /usr/local/lib/euphony/core.zsh; fi
 ```
 
-Link `~/.local/share/euphony/euphony` into a folder on your `PATH` to use it by name. `wm/rescue-test.sh` checks all of this in a temporary folder.
+`wm/rescue-test.sh` checks all of this in a temporary folder.
 
 `phone.sh` limits an SSH key to `status`, `restart`, `back` and `login`. Put this in front of the key in `~/.ssh/authorized_keys`:
 
 ```
-command="~/.local/share/euphony/phone.sh",restrict
+command="/usr/local/lib/euphony/phone.sh",restrict
 ```
 
 Write `phone.sh status` there instead for a key that may only look.
@@ -155,6 +159,26 @@ cargo run -p euphony-shell --example offscreen /dev/dri/renderD128
 ```
 
 Add a path such as `/tmp/picture.ppm` to keep a picture of every step. That writes about 400 MB.
+
+## Security
+
+What Euphony does to protect you:
+
+- It runs as a normal user, never as root, but its programs belong to root, so other programs of yours cannot replace them. PAM checks your password on the lock and login screens, and polkit checks it when a program asks for more rights.
+- The screen stays locked when the lock screen crashes.
+- Only its own programs may draw panels, lock the screen, take screenshots, record, or list your windows. Everything else has to ask through the desktop portal, and you choose what it sees every time.
+- A recording or a shared screen always has a red sign in Horizon.
+- Photos, videos, documents and wallpapers are read by other programs inside a box made with `bubblewrap`. The box has no network and sees one file, not your folders. Without `bubblewrap` they are not read at all. Euphony reads PNG thumbnails and icons itself, with limits on their size.
+- Names of files and text in the terminal cannot pretend to be something else with hidden characters.
+
+What it cannot protect you from:
+
+- A program you run yourself has your rights. It can read your files, and with some effort act as one of the programs of Euphony. Run programs you do not trust in a sandbox, such as Flatpak.
+- X11 applications can watch and control each other. Wayland applications cannot.
+- Someone who holds the computer while it is on, or whose disk is not encrypted. Encrypt the disk.
+- No one from outside has reviewed this code yet.
+
+Found a hole? Please do not open a public issue with the details. Open one that only says you found something, and we will agree on a private way to talk.
 
 ## Mirrors
 

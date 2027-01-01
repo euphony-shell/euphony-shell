@@ -20,7 +20,7 @@ use crate::{
     app::Waker,
     config::{COPY_FLUSH, COPY_NEWS, COPY_PIECE, COPY_QUIET},
     folder::free_space,
-    paths::{exists, rename_new, spare},
+    paths::{exists, rename_new, shown, spare},
     trash::Trash,
 };
 
@@ -75,6 +75,7 @@ pub struct Outcome {
 }
 
 type Mark = (u64, u64);
+type Copied = (PathBuf, fs::Metadata);
 
 enum Step {
     Made(PathBuf, Mark),
@@ -134,9 +135,20 @@ fn mark(path: &Path) -> io::Result<Mark> {
     Ok((facts.dev(), facts.ino()))
 }
 
+fn same(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    let facts = |facts: &fs::Metadata| {
+        let changed = (facts.mtime(), facts.mtime_nsec());
+        (facts.dev(), facts.ino(), facts.len(), changed)
+    };
+    facts(one) == facts(other)
+}
+
+fn changed(path: &Path) -> io::Error {
+    io::Error::other(format!("{} changed in the meantime", called(path)))
+}
+
 fn called(path: &Path) -> String {
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    name.to_string_lossy().into_owned()
+    shown(path.file_name().unwrap_or(path.as_os_str())).into_owned()
 }
 
 fn reason(error: &io::Error) -> String {
@@ -657,12 +669,19 @@ impl Worker {
         Ok(to)
     }
 
-    fn let_go(into: &Path, copied: &[(PathBuf, bool)]) -> io::Result<()> {
+    fn let_go(into: &Path, copied: &[Copied]) -> io::Result<()> {
         File::open(into)?.sync_all()?;
-        for (path, folder) in copied {
-            if *folder {
+        let check = |path: &Path, facts: &fs::Metadata| {
+            let still = same(&path.symlink_metadata()?, facts);
+            still.then_some(()).ok_or_else(|| changed(path))
+        };
+        let mut files = copied.iter().filter(|(_, facts)| !facts.is_dir());
+        files.try_for_each(|(path, facts)| check(path, facts))?;
+        for (path, facts) in copied {
+            if facts.is_dir() {
                 fs::remove_dir(path)?;
             } else {
+                check(path, facts)?;
                 fs::remove_file(path)?;
             }
         }
@@ -674,7 +693,7 @@ impl Worker {
         from: &Path,
         to: &Path,
         strict: bool,
-        copied: &mut Vec<(PathBuf, bool)>,
+        copied: &mut Vec<Copied>,
     ) -> io::Result<()> {
         self.check()?;
         let facts = from.symlink_metadata()?;
@@ -690,7 +709,7 @@ impl Worker {
         } else {
             self.copy_file(from, to, strict)?;
         }
-        copied.push((from.into(), facts.is_dir()));
+        copied.push((from.into(), facts));
         Ok(())
     }
 
@@ -719,8 +738,7 @@ impl Worker {
         }
         let now = source.metadata()?;
         if strict && (now.len(), now.modified()?) != (facts.len(), facts.modified()?) {
-            let words = format!("{} changed in the meantime", called(from));
-            return Err(io::Error::other(words));
+            return Err(changed(from));
         }
         Self::dress(&file, &facts);
         Ok(())
@@ -1133,6 +1151,23 @@ mod tests {
         bench.hands.stop();
         assert_eq!(bench.done().words.unwrap(), "Stopped");
         assert_eq!(bench.tree(), before);
+    }
+
+    #[test]
+    fn what_changed_after_it_was_copied_is_not_deleted() {
+        let bench = Bench::new("late");
+        let (one, two) = (bench.at("here/one.txt"), bench.at("here/deep/two.txt"));
+        let copied: Vec<Copied> = [&two, &bench.at("here/deep"), &one]
+            .map(|path| (path.clone(), path.symlink_metadata().unwrap()))
+            .to_vec();
+        fs::write(&one, "written meanwhile").unwrap();
+        let late = Worker::let_go(&bench.far, &copied).unwrap_err();
+        assert_eq!(late.to_string(), "one.txt changed in the meantime");
+        assert_eq!(bench.read("here/one.txt"), "written meanwhile");
+        assert_eq!(bench.read("here/deep/two.txt"), "deep/two.txt");
+        let one = (one.clone(), one.symlink_metadata().unwrap());
+        Worker::let_go(&bench.far, &[&copied[..2], &[one]].concat()).unwrap();
+        assert_eq!(fs::read_dir(bench.at("here")).unwrap().count(), 0);
     }
 
     #[test]

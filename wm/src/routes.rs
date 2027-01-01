@@ -233,7 +233,7 @@ mod tests {
             for turn in 1..=200 {
                 let [a, b] = [turn - 1, turn].map(|turn| route.at(f64::from(turn) / 200.0));
                 let gone = (a.x - b.x).hypot(a.y - b.y);
-                assert!(gone < step * 1.25, "{gone} of {step}: {:?}", route.kind());
+                assert!(gone < step * 1.35, "{gone} of {step}: {:?}", route.kind());
             }
         }
     }

@@ -1,12 +1,13 @@
-use std::{io, ops::RangeInclusive, str::FromStr};
+use std::{io, ops::RangeInclusive, path::Path, str::FromStr};
 
 use crate::{
     clock,
     config::{
         FARTHEST_SCREEN, IDLE_MINUTES, POINTER_SPEEDS, REPEAT_DELAYS, REPEAT_RATES, SETTINGS_FILE,
-        WHEEL_SPEEDS,
+        SHARES, WHEEL_SPEEDS,
     },
     lists,
+    material::{Finish, Material, PLACES, Place},
     modes::Mode,
 };
 
@@ -18,6 +19,7 @@ pub type Layout = Vec<(String, (i32, i32))>;
 pub struct Choices {
     pub screens: Vec<Layout>,
     pub main_screen: Option<String>,
+    pub without_horizon: Vec<String>,
     pub mode: Mode,
     pub battery_mode: Mode,
     pub screens_off: Option<u32>,
@@ -32,6 +34,7 @@ pub struct Choices {
     pub repeat_delay: u32,
     pub repeat_rate: u32,
     pub twelve_hour: bool,
+    pub finish: Finish,
 }
 
 impl Default for Choices {
@@ -39,6 +42,7 @@ impl Default for Choices {
         Self {
             screens: Vec::new(),
             main_screen: None,
+            without_horizon: Vec::new(),
             mode: Mode::Balanced,
             battery_mode: Mode::Balanced,
             screens_off: Some(10),
@@ -53,12 +57,17 @@ impl Default for Choices {
             repeat_delay: 600,
             repeat_rate: 25,
             twelve_hour: false,
+            finish: Finish::default(),
         }
     }
 }
 
 pub fn load() -> Choices {
-    let lines = lists::read(SETTINGS_FILE).unwrap_or_default();
+    lists::locate(SETTINGS_FILE).map_or_else(Choices::default, |file| read(&file))
+}
+
+pub fn read(file: &Path) -> Choices {
+    let lines = lists::read_from(file).unwrap_or_default();
     let (choices, problems) = Choices::parse(&lines);
     for problem in problems {
         eprintln!("the settings ignore {problem:?}");
@@ -117,13 +126,24 @@ fn word(value: &str) -> Option<String> {
     words.next().is_none().then(|| first.to_owned())
 }
 
+fn words(value: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = value.split_whitespace().map(String::from).collect();
+    (!words.is_empty()).then_some(words)
+}
+
 fn is_for(layout: &Layout, screens: &[&str]) -> bool {
     layout.len() == screens.len() && layout.iter().all(|(name, _)| screens.contains(&&**name))
 }
 
 impl Choices {
     pub fn save(&self) -> io::Result<()> {
-        lists::write(SETTINGS_FILE, &self.lines())
+        let file = lists::locate(SETTINGS_FILE);
+        self.save_to(&file.ok_or_else(|| io::Error::other("no config directory"))?)
+    }
+
+    pub fn save_to(&self, file: &Path) -> io::Result<()> {
+        let strange = |line: &str| Self::default().apply(line).is_none();
+        lists::renew(file, &self.lines(), strange)
     }
 
     pub fn mode_when(&self, plugged: bool) -> Mode {
@@ -169,6 +189,7 @@ impl Choices {
         match name.trim() {
             "screens" => self.remember_screens(layout(value)?),
             "main-screen" => self.main_screen = Some(word(value)?),
+            "without-horizon" => self.without_horizon = words(value)?,
             "mode" => self.mode = Mode::named(value)?,
             "battery-mode" => self.battery_mode = Mode::named(value)?,
             "screens-off" => self.screens_off = wait(value)?,
@@ -183,7 +204,14 @@ impl Choices {
             "repeat-delay" => self.repeat_delay = within(value, &REPEAT_DELAYS)?,
             "repeat-rate" => self.repeat_rate = within(value, &REPEAT_RATES)?,
             "clock" => self.twelve_hour = hours(value)?,
-            _ => return None,
+            "material" => self.finish.material = Material::named(value)?,
+            "glass-blur" => self.finish.blur = within(value, &SHARES)?,
+            "glass-tint" => self.finish.tint = within(value, &SHARES)?,
+            "see-through" => self.finish.see_through = switch(value)?,
+            name => {
+                let place = Place::named(name)?;
+                self.finish.places[place as usize] = switch(value)?;
+            }
         }
         Some(())
     }
@@ -205,6 +233,10 @@ impl Choices {
             .collect();
         let main = self.main_screen.iter();
         lines.extend(main.map(|name| format!("main-screen = {name}")));
+        if !self.without_horizon.is_empty() {
+            let names = self.without_horizon.join(" ");
+            lines.push(format!("without-horizon = {names}"));
+        }
         lines.extend([
             format!("mode = {}", self.mode.name()),
             format!("battery-mode = {}", self.battery_mode.name()),
@@ -220,7 +252,15 @@ impl Choices {
             format!("repeat-delay = {}", self.repeat_delay),
             format!("repeat-rate = {}", self.repeat_rate),
             format!("clock = {}", if self.twelve_hour { "12" } else { "24" }),
+            format!("material = {}", self.finish.material.name()),
+            format!("glass-blur = {}", self.finish.blur),
+            format!("glass-tint = {}", self.finish.tint),
+            format!("see-through = {}", switch(self.finish.see_through)),
         ]);
+        lines.extend(PLACES.map(|place| {
+            let on = self.finish.places[place as usize];
+            format!("{} = {}", place.setting(), switch(on))
+        }));
         lines
     }
 }
@@ -242,6 +282,7 @@ mod tests {
                 vec![("HDMI-A-1".into(), (0, 0)), ("eDP-1".into(), (-300, 1080))],
             ],
             main_screen: Some("HDMI-A-1".into()),
+            without_horizon: vec!["eDP-1".into(), "DP-2".into()],
             mode: Mode::Maximum,
             battery_mode: Mode::Saver,
             screens_off: None,
@@ -256,6 +297,13 @@ mod tests {
             repeat_delay: 250,
             repeat_rate: 40,
             twelve_hour: true,
+            finish: Finish {
+                material: Material::Liquid,
+                blur: 5,
+                tint: 85,
+                see_through: false,
+                places: [true, false, false],
+            },
         }
     }
 
@@ -265,6 +313,23 @@ mod tests {
             let lines = choices.lines();
             assert_eq!(Choices::parse(&lines), (choices, Vec::new()));
         }
+    }
+
+    #[test]
+    fn saving_keeps_the_settings_of_another_version() {
+        let name = format!("euphony-settings-{}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let old = "# mine\nmain-screen = DP-9\nsleep = soon\nfrom-later = 7\n";
+        std::fs::write(&file, old).unwrap();
+        unusual().save_to(&file).unwrap();
+        let lines = lists::read_from(&file).unwrap();
+        let expected = [
+            unusual().lines(),
+            vec!["# mine".into(), "from-later = 7".into()],
+        ];
+        assert_eq!(lines, expected.concat());
+        assert_eq!(read(&file), unusual());
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
@@ -298,6 +363,12 @@ mod tests {
             "repeat-delay = 99999999999",
             "repeat-rate = 0",
             "clock = 13",
+            "material = glass",
+            "glass-blur = 101",
+            "glass-tint = -1",
+            "see-through =",
+            "glass-lock = maybe",
+            "without-horizon =",
             "screens =",
             "main-screen =",
             "main-screen = HDMI-A-1 eDP-1",

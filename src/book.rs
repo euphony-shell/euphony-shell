@@ -575,7 +575,7 @@ impl<Id: Copy + PartialEq> Book<Id> {
         let side = self.side();
         let awake = self.awake.value.clamp(0.0, 1.0);
         let ground = shade(theme.title_idle, theme.title_active, awake);
-        sheet.panel([0.0, 0.0, width, height], 0.0, ground, 1.0);
+        sheet.ground([0.0, 0.0, width, height], side, ground);
         let rows = self.names.iter().enumerate();
         let rows = rows.map(|(page, (name, icon))| Row {
             name,

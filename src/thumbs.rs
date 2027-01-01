@@ -4,14 +4,14 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         OnceLock,
         atomic::{AtomicU32, Ordering},
     },
 };
 
-use crate::{apps::data_folders, image::Image, paths::address, pngs};
+use crate::{apps::data_folders, confined::confined, image::Image, paths::address, pngs};
 
 const SIDE: u32 = 128;
 const LARGEST: u32 = 512;
@@ -85,13 +85,8 @@ impl Thumbs {
         let makers = self.makers.get_or_init(makers);
         let maker = makers.iter().find(|maker| maker.kinds.contains(kind))?;
         let draft = draft().ok()?;
-        let mut command = Command::new(CAREFULLY[0]);
-        command
-            .args(&CAREFULLY[1..])
-            .env("GIO_USE_VFS", "local")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut command = confined(&CAREFULLY, path, Some(&draft));
+        command.stdout(Stdio::null());
         for part in &maker.command {
             match part.as_str() {
                 "%s" => command.arg(side.to_string()),
@@ -322,16 +317,11 @@ mod tests {
             &[],
         )
         .unwrap();
-        let text = format!(
-            "[Thumbnailer]\nExec=cp {} %o\nMimeType=a/b;a/c;\n",
-            ready.display()
-        );
+        let text = "[Thumbnailer]\nExec=cp %i %o\nMimeType=a/b;a/c;\n";
         let broken = maker("Exec=false %o\nMimeType=a/d;").unwrap();
-        let _ = thumbs.makers.set(vec![maker(&text).unwrap(), broken]);
+        let _ = thumbs.makers.set(vec![maker(text).unwrap(), broken]);
         assert!(maker("Exec=cp").is_none());
-        let file = folder.join("file");
-        fs::write(&file, "words").unwrap();
-        let image = thumbs.find(&file, 1, "a/c").unwrap();
+        let image = thumbs.find(&ready, 1, "a/c").unwrap();
         assert_eq!((image.width, image.pixels[0]), (20, [9, 8, 7, 255]));
         for kind in ["a/d", "a/e"] {
             assert!(thumbs.find(&folder.join("other"), 1, kind).is_none());

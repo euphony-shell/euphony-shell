@@ -1,5 +1,7 @@
 use std::{
-    fs, io,
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -24,7 +26,8 @@ pub fn runtime(file: &str) -> Option<PathBuf> {
 }
 
 pub fn read_from(path: &Path) -> Option<Vec<String>> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = fs::read(path).ok()?;
+    let content = String::from_utf8_lossy(&content);
     let ids = content.lines().map(str::trim).filter(|id| !id.is_empty());
     Some(ids.map(String::from).collect())
 }
@@ -35,8 +38,18 @@ pub fn write_to(path: &Path, lines: &[String]) -> io::Result<()> {
     }
     let draft = path.with_extension("new");
     let content: String = lines.iter().map(|line| format!("{line}\n")).collect();
-    fs::write(&draft, content)?;
+    let mut file = File::create(&draft)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
     fs::rename(draft, path)
+}
+
+pub fn renew(path: &Path, lines: &[String], strange: impl Fn(&str) -> bool) -> io::Result<()> {
+    let name = |line: &str| line.split('=').next().unwrap_or_default().trim().to_owned();
+    let named: HashSet<String> = lines.iter().map(|line| name(line)).collect();
+    let mut kept = read_from(path).unwrap_or_default();
+    kept.retain(|line| line.starts_with('#') || strange(line) && !named.contains(&name(line)));
+    write_to(path, &[lines, &kept].concat())
 }
 
 #[cfg(test)]
@@ -53,6 +66,23 @@ mod tests {
         assert_eq!(read_from(&path).unwrap(), ids);
         write_to(&path, &[]).unwrap();
         assert!(read_from(&path).unwrap().is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn renewing_a_list_keeps_what_it_does_not_know() {
+        let directory = std::env::temp_dir().join(format!("euphony-renew-{}", std::process::id()));
+        let path = directory.join("list");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            &path,
+            b"# mine\nsize = huge\nlater = 1\nold = 2\nlat\xe9 = 3\n",
+        )
+        .unwrap();
+        let lines = ["size = 3".to_owned()];
+        renew(&path, &lines, |line| !line.starts_with("old")).unwrap();
+        let expected = ["size = 3", "# mine", "later = 1", "lat\u{fffd} = 3"];
+        assert_eq!(read_from(&path).unwrap(), expected);
         fs::remove_dir_all(directory).unwrap();
     }
 }

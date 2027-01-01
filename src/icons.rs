@@ -1,20 +1,28 @@
 use std::{
-    fs,
+    ffi::c_int,
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
 use resvg::{
     tiny_skia::{Pixmap, Transform},
-    usvg::{Group, Node, Options, Resolvers, Tree},
+    usvg::{Group, ImageHrefResolver, Node, Options, Resolvers, Tree},
 };
 
 use crate::{
     apps::{App, data_folders},
-    config::{ICON_CONTRAST, ICON_PIXELS, ICON_SETS, NO_ICON, OWN_ICONS},
+    config::{
+        ICON_CONTRAST, ICON_FILE_BYTES, ICON_PIXELS, ICON_SETS, ICON_SOURCE_SIDE, NO_ICON,
+        OWN_ICONS,
+    },
     image::{Image, Layout},
     pngs,
     theme::{Rgb, code, readable, theme},
 };
+
+const NEVER_WAIT: c_int = 0o4000;
 
 const FOLDERS: [&str; 9] = [
     "icons/hicolor/scalable/apps",
@@ -52,11 +60,33 @@ pub fn of_app(app: &App) -> Option<Image> {
 }
 
 fn read(path: &Path) -> Option<Image> {
-    match path.extension()?.to_str()? {
-        "svg" if is_own(path) => draw(dyed(&fs::read_to_string(path).ok()?, tint()).as_bytes()),
-        "svg" => draw(&fs::read(path).ok()?),
-        "png" => pngs::shrink(pngs::open(path)?, (ICON_PIXELS as f32, ICON_PIXELS as f32)),
-        _ => None,
+    let kind = path.extension()?.to_str()?;
+    if kind != "svg" && kind != "png" {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(NEVER_WAIT)
+        .open(path)
+        .ok()?;
+    let facts = file.metadata().ok()?;
+    if !facts.is_file() || facts.len() > ICON_FILE_BYTES {
+        return None;
+    }
+    if kind == "png" {
+        let source = pngs::read(file)?;
+        let (width, height) = (source.info().width, source.info().height);
+        let fits = width <= ICON_SOURCE_SIDE && height <= ICON_SOURCE_SIDE;
+        return fits
+            .then(|| pngs::shrink(source, (ICON_PIXELS as f32, ICON_PIXELS as f32)))
+            .flatten();
+    }
+    let mut source = Vec::new();
+    file.take(ICON_FILE_BYTES).read_to_end(&mut source).ok()?;
+    if is_own(path) {
+        draw(dyed(std::str::from_utf8(&source).ok()?, tint()).as_bytes())
+    } else {
+        draw(&source)
     }
 }
 
@@ -95,8 +125,17 @@ fn content(group: &Group) -> (usize, usize) {
     parts.fold((0, 0), |one, other| (one.0 + other.0, one.1 + other.1))
 }
 
+fn inside_only() -> Resolvers<'static> {
+    Resolvers {
+        image_href: ImageHrefResolver {
+            resolve_data: ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _, _| None),
+        },
+    }
+}
+
 fn draw(source: &[u8]) -> Option<Image> {
-    let tree = Tree::from_data(source, &Options::default(), &Resolvers::default()).ok()?;
+    let tree = Tree::from_data(source, &Options::default(), &inside_only()).ok()?;
     let (shapes, pictures) = content(tree.root());
     if shapes <= usize::from(pictures > 0) {
         return None;
@@ -117,7 +156,7 @@ fn draw(source: &[u8]) -> Option<Image> {
 }
 
 pub fn sketch(source: &[u8], scale: f32) -> Option<Image> {
-    let tree = Tree::from_data(source, &Options::default(), &Resolvers::default()).ok()?;
+    let tree = Tree::from_data(source, &Options::default(), &inside_only()).ok()?;
     let fit = |length: f32| (length * scale).round().max(1.0) as u32;
     let size = (fit(tree.size().width()), fit(tree.size().height()));
     let mut picture = Pixmap::new(size.0, size.1)?;
@@ -137,7 +176,10 @@ pub fn sketch(source: &[u8], scale: f32) -> Option<Image> {
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, fs::File, process::Command};
+
     use super::*;
+    use crate::image::Image;
 
     #[test]
     fn a_drawing_fills_the_icon_and_keeps_its_colors() {
@@ -219,6 +261,50 @@ mod tests {
         assert_eq!(place("../rare"), None);
         assert_eq!(place(""), None);
         fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn icons_are_only_read_from_small_ordinary_files() {
+        let folder = std::env::temp_dir().join(format!("euphony-odd-{}", std::process::id()));
+        fs::create_dir_all(folder.join("folder.svg")).unwrap();
+        let pipe = folder.join("pipe.png");
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        let large = folder.join("large.svg");
+        File::create(&large)
+            .unwrap()
+            .set_len(ICON_FILE_BYTES + 1)
+            .unwrap();
+        for odd in [pipe, large, folder.join("folder.svg")] {
+            assert!(load(odd.to_str().unwrap()).is_none(), "{odd:?}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_drawing_cannot_bring_in_other_files() {
+        let folder = std::env::temp_dir().join(format!("euphony-inside-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let picture = folder.join("picture.png");
+        let image = Image {
+            pixels: vec![[0, 0, 255, 255]; 4],
+            width: 2,
+            height: 2,
+        };
+        pngs::write(File::create(&picture).unwrap(), &image, &[]).unwrap();
+        let source = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+            <rect width="4" height="4"/><rect width="2" height="2"/>
+            <image width="8" height="8" href="{}"/></svg>"#,
+            picture.display()
+        );
+        let pictures = |resolvers: &Resolvers| {
+            let tree = Tree::from_data(source.as_bytes(), &Options::default(), resolvers).unwrap();
+            content(tree.root()).1
+        };
+        assert_eq!(pictures(&Resolvers::default()), 1);
+        assert_eq!(pictures(&inside_only()), 0);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

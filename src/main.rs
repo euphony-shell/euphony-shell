@@ -13,7 +13,7 @@ use euphony_ui::{
     greeter::Greeter,
     index::Index,
     momento::Purpose,
-    palette::Palette,
+    palette::{self, Palette},
     photo::{self, Photo},
     pictures, portal,
     reader::Reader,
@@ -107,7 +107,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             let screens = kinds & portal::SCREENS != 0;
             app_window::run(&SHARING, |_| Sharing::new(app, screens, windows))
         }
-        Some("canvas") => app_window::run(&CANVAS, Palette::new),
+        Some("canvas") => {
+            let page = env::args().nth(2);
+            let shape = Shape {
+                page: page.as_deref().and_then(palette::door),
+                ..CANVAS
+            };
+            app_window::run(&shape, |wake| Palette::new(wake, shape.page))
+        }
         Some("index") => {
             let start = env::args_os().nth(2).map(path::absolute).transpose()?;
             let alone = start.is_none();

@@ -5,7 +5,6 @@ use std::{
     io::{self, ErrorKind, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         mpsc::{self, Receiver, Sender},
@@ -16,6 +15,7 @@ use std::{
 use crate::{
     app::Waker,
     config::{PHOTO_KEPT, PHOTO_LARGEST, PHOTO_ROOM, PHOTO_SAVING, PHOTO_WORKERS},
+    confined::confined,
     facts,
     image::{Image, Picture},
     kinds::Kinds,
@@ -310,8 +310,7 @@ pub fn keep(picture: &Path, steps: &[Step]) -> io::Result<PathBuf> {
         "webp" => ("webp", "", &["libwebp", "-quality", "92"]),
         _ => ("png", "", &["png"]),
     };
-    let made = Command::new(PHOTO_SAVING[0])
-        .args(&PHOTO_SAVING[1..])
+    let made = confined(&PHOTO_SAVING, picture, None)
         .args(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"])
         .args(["-protocol_whitelist", "file", "-threads", "1", "-i"])
         .arg(address(picture))
@@ -320,8 +319,6 @@ pub fn keep(picture: &Path, steps: &[Step]) -> io::Result<PathBuf> {
         .args(["-threads", "1", "-c:v"])
         .args(way)
         .args(["-f", "image2pipe", "-"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()?;
     if !made.status.success() || made.stdout.is_empty() {
         let words = "this picture cannot be written";
@@ -358,16 +355,13 @@ fn contain(picture: &Path, (width, height): (u32, u32)) -> io::Result<Image> {
         "scale=w='min({width},iw)':h='min({height},ih)':\
          force_original_aspect_ratio=decrease:flags=area+accurate_rnd+full_chroma_int"
     );
-    let made = Command::new(CAREFULLY[0])
-        .args(&CAREFULLY[1..])
+    let made = confined(&CAREFULLY, picture, None)
         .args(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"])
         .args(["-protocol_whitelist", "file", "-threads", "1", "-i"])
         .arg(address(picture))
         .args(["-frames:v", "1", "-filter_threads", "1", "-vf", &fit])
         .args(["-threads", "1", "-pix_fmt", "rgba", "-c:v", "pam"])
         .args(["-f", "image2pipe", "-"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()?;
     let spoiled = || io::Error::new(io::ErrorKind::InvalidData, "this picture cannot be read");
     if !made.status.success() {
@@ -471,7 +465,7 @@ mod tests {
         }
         fs::write(folder.join("raw.ppm"), content).unwrap();
         let photo = folder.join("photo.jpg");
-        let made = Command::new("ffmpeg")
+        let made = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-i"])
             .args([&folder.join("raw.ppm"), &photo])
             .status();

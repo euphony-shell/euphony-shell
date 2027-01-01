@@ -14,7 +14,8 @@ use smithay::{
         allocator::Fourcc,
         renderer::element::{Id, memory::MemoryRenderBuffer},
     },
-    desktop::{Window, WindowSurfaceType},
+    desktop::{Window, WindowSurfaceType, layer_map_for_output},
+    output::Output,
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel::State,
         wayland_server::protocol::wl_surface::WlSurface,
@@ -23,10 +24,12 @@ use smithay::{
 };
 
 use crate::{
-    clients::{draws_its_own_frame, is_filled},
+    clients::{draws_its_own_frame, is_filled, is_fullscreen},
     config::{GRIP, LABEL_WIDTH, SNAP_GAP, TITLE_HEIGHT, TITLE_LEFT, TITLE_TWICE},
     drag::{Drag, Edges},
+    glass::Mark,
     handlers::decorate,
+    inlay,
     motion::Slide,
     snap::{snapped, square_edges},
     state::Euphony,
@@ -46,6 +49,7 @@ pub struct Title {
     name: String,
     active: bool,
     presence: Slide,
+    loose: Slide,
     hover: [Slide; 3],
     awake: Slide,
     pointed: Option<Button>,
@@ -55,6 +59,7 @@ pub struct Title {
     pub buttons: MemoryRenderBuffer,
     pub back: Id,
     pub line: Id,
+    pub glass: Mark,
 }
 
 pub enum Hit {
@@ -108,12 +113,24 @@ impl Title {
         self.presence.value().clamp(0.0, 1.0) as f32
     }
 
+    pub fn roundness(&self) -> f64 {
+        self.presence
+            .value()
+            .min(self.loose.value())
+            .clamp(0.0, 1.0)
+    }
+
+    fn free(&self) -> f64 {
+        f64::from(!is_filled(&self.window))
+    }
+
     fn wanted(&self) -> f64 {
         f64::from(is_titled(&self.window))
     }
 
     fn moving(&self) -> bool {
         !self.presence.rests_at(self.wanted())
+            || !self.loose.rests_at(self.free())
             || !self.awake.rests_at(f64::from(self.active))
             || self
                 .hover
@@ -124,6 +141,7 @@ impl Title {
 
     fn advance(&mut self, now: Duration) {
         self.presence.advance(self.wanted(), now);
+        self.loose.advance(self.free(), now);
         self.awake.advance(f64::from(self.active), now);
         for (hover, button) in self.hover.iter_mut().zip(BUTTONS) {
             hover.advance(f64::from(self.pointed == Some(button)), now);
@@ -137,10 +155,10 @@ impl Title {
     }
 
     fn wake(&mut self, now: Duration) {
-        for slide in self
-            .hover
-            .iter_mut()
-            .chain([&mut self.presence, &mut self.awake])
+        for slide in
+            self.hover
+                .iter_mut()
+                .chain([&mut self.presence, &mut self.loose, &mut self.awake])
         {
             slide.wake(now);
         }
@@ -149,6 +167,13 @@ impl Title {
     pub fn is_active(&self) -> bool {
         self.active
     }
+}
+
+#[derive(Default)]
+struct Uncrowned(Cell<bool>);
+
+fn uncrowned(window: &Window) -> &Cell<bool> {
+    &window.user_data().get_or_insert(Uncrowned::default).0
 }
 
 #[derive(Default)]
@@ -163,7 +188,8 @@ pub fn has_own_buttons(window: &Window) -> bool {
 }
 
 pub fn is_titled(window: &Window) -> bool {
-    !is_filled(window) && !has_own_buttons(window)
+    let bare = !is_filled(window) || (!is_fullscreen(window) && uncrowned(window).get());
+    bare && !has_own_buttons(window)
 }
 
 pub fn below_title(frame: Rect, window: &Window) -> Rect {
@@ -254,6 +280,8 @@ impl Titles {
             None => {
                 let mut presence = Slide::starting(now);
                 presence.jump(f64::from(is_titled(window)));
+                let mut loose = Slide::starting(now);
+                loose.jump(f64::from(!is_filled(window)));
                 let mut awake = Slide::starting(now);
                 awake.jump(f64::from(active));
                 let drawn = [0.0, 0.0, 0.0, awake.value()];
@@ -262,6 +290,7 @@ impl Titles {
                     name,
                     active,
                     presence,
+                    loose,
                     hover: [Slide::starting(now); 3],
                     pointed: None,
                     awake,
@@ -271,6 +300,7 @@ impl Titles {
                     buttons: draw_buttons(drawn),
                     back: Id::new(),
                     line: Id::new(),
+                    glass: Mark::default(),
                 });
             }
         }
@@ -305,11 +335,19 @@ impl Euphony {
         }
     }
 
+    pub fn crown(&self, window: &Window, output: &Output) {
+        let reserved = layer_map_for_output(output).non_exclusive_zone().loc.y > 0;
+        uncrowned(window).set(!reserved && !self.has_horizon(output));
+    }
+
     pub fn refresh_titles(&mut self) {
         let now = self.clock.now().into();
         let active = self.active_window();
         let windows: Vec<Window> = self.space.elements().cloned().collect();
         for window in windows {
+            if let Some(output) = self.screen_of(&window) {
+                self.crown(&window, &output);
+            }
             let name = self.title_of(&window);
             self.titles
                 .update(&window, name, Some(&window) == active.as_ref(), now);
@@ -320,6 +358,9 @@ impl Euphony {
         self.space.elements().rev().find_map(|window| {
             let place = self.space.element_geometry(window)?;
             let corner = place.loc - window.geometry().loc;
+            if let Some((surface, corner)) = inlay::under(window, corner, at) {
+                return Some((window.clone(), Hit::Content(surface, corner.to_f64())));
+            }
             let content = window.surface_under(at - corner.to_f64(), WindowSurfaceType::ALL);
             let inside = place.to_f64().contains(at);
             let hit = match content {
@@ -381,7 +422,7 @@ impl Euphony {
         match button {
             Button::Close => self.ask_to_close(&window),
             Button::Minimize => self.minimize(&window),
-            Button::Resize => self.fill(&window, State::Maximized, true, None),
+            Button::Resize => self.fill(&window, State::Maximized, !is_filled(&window), None),
         }
     }
 }
@@ -399,6 +440,9 @@ fn frame_part(window: &Window, place: Rect, at: Point<f64, Logical>) -> Option<H
             controls::button_at((spot.x as f32, spot.y as f32), size)
                 .map_or(Hit::Title, Hit::Button),
         );
+    }
+    if is_filled(window) {
+        return None;
     }
     let side = |at: f64, start: f64, length: f64| {
         if at < start {

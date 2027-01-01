@@ -1,13 +1,16 @@
 use std::{
+    cell::Cell,
     error::Error,
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, RawFd},
         unix::net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use smithay::{
@@ -15,19 +18,25 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic},
+        rustix::net::sockopt::socket_peercred,
         wayland_protocols::xdg::shell::server::xdg_toplevel::State,
     },
 };
 
 use crate::{
     clients::{is_filled, is_fullscreen},
+    config::UNTRUSTED_CALLERS,
     input::LEFT_BUTTON,
     state::Euphony,
     switcher::Parallax,
     titles::{Hit, has_own_buttons},
+    trust::is_ours,
 };
 
 const LONGEST_REQUEST: usize = 256;
+const READS_AT_ONCE: usize = 8;
+
+static REFUSED: AtomicBool = AtomicBool::new(false);
 
 pub struct Remote {
     path: PathBuf,
@@ -35,8 +44,16 @@ pub struct Remote {
 
 #[derive(Default)]
 pub struct Watchers {
-    streams: Vec<UnixStream>,
+    streams: Vec<(RawFd, UnixStream)>,
     told: Vec<String>,
+}
+
+struct Stranger(Rc<Cell<usize>>);
+
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -94,6 +111,10 @@ impl<'a> Request<'a> {
             _ => None,
         }
     }
+
+    fn is_public(&self) -> bool {
+        matches!(self, Self::Lock | Self::Unlock)
+    }
 }
 
 impl Remote {
@@ -111,12 +132,28 @@ impl Remote {
         }
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
+        let strangers = Rc::new(Cell::new(0));
+        let mut crowded = false;
         handle.insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, listener, state| {
+            move |_, listener, state| {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if let Err(error) = state.serve(stream) {
+                        let peer = socket_peercred(&stream);
+                        let stranger = match peer.is_ok_and(|peer| is_ours(peer.pid.as_raw_pid())) {
+                            true => None,
+                            false if strangers.get() < UNTRUSTED_CALLERS => {
+                                strangers.set(strangers.get() + 1);
+                                Some(Stranger(strangers.clone()))
+                            }
+                            false => {
+                                if !std::mem::replace(&mut crowded, true) {
+                                    eprintln!("refused a program, too many are calling");
+                                }
+                                return Ok(PostAction::Continue);
+                            }
+                        };
+                        if let Err(error) = state.serve(stream, stranger) {
                             eprintln!("cannot serve a component: {error}");
                         }
                     }
@@ -139,55 +176,81 @@ impl Drop for Remote {
 impl Watchers {
     pub fn tell(&mut self, news: &str) {
         self.streams
-            .retain_mut(|stream| stream.write_all(news.as_bytes()).is_ok());
+            .retain_mut(|(_, stream)| stream.write_all(news.as_bytes()).is_ok());
     }
 }
 
 impl Euphony {
-    fn serve(&mut self, stream: UnixStream) -> Result<(), Box<dyn Error>> {
+    fn serve(
+        &mut self,
+        stream: UnixStream,
+        stranger: Option<Stranger>,
+    ) -> Result<(), Box<dyn Error>> {
         stream.set_nonblocking(true)?;
         let mut unread: Vec<u8> = Vec::new();
         self.handle.insert_source(
             Generic::new(stream, Interest::READ, Mode::Level),
             move |_, stream, state| {
+                let trusted = stranger.is_none();
                 let mut chunk = [0; LONGEST_REQUEST];
-                let length = match (&**stream).read(&mut chunk) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(PostAction::Continue);
+                for _ in 0..READS_AT_ONCE {
+                    let length = match (&**stream).read(&mut chunk) {
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Ok(0) | Err(_) => 0,
+                        Ok(length) => length,
+                    };
+                    unread.extend(&chunk[..length]);
+                    let mut welcome = length > 0;
+                    while welcome {
+                        let Some(end) = unread.iter().position(|&byte| byte == b'\n') else {
+                            break;
+                        };
+                        let line: Vec<u8> = unread.drain(..=end).collect();
+                        welcome = state.obey(&line[..end], stream, trusted);
                     }
-                    Ok(0) | Err(_) => {
-                        state.recorder_left(stream);
-                        state.learner = state.learner.filter(|fd| *fd != stream.as_raw_fd());
+                    if !welcome || unread.len() > LONGEST_REQUEST {
+                        state.caller_left(stream);
                         return Ok(PostAction::Remove);
                     }
-                    Ok(length) => length,
-                };
-                unread.extend(&chunk[..length]);
-                while let Some(end) = unread.iter().position(|&byte| byte == b'\n') {
-                    let line: Vec<u8> = unread.drain(..=end).collect();
-                    state.obey(&line[..end], stream);
                 }
-                Ok(if unread.len() > LONGEST_REQUEST {
-                    PostAction::Remove
-                } else {
-                    PostAction::Continue
-                })
+                Ok(PostAction::Continue)
             },
         )?;
         Ok(())
     }
 
-    fn obey(&mut self, line: &[u8], stream: &UnixStream) {
-        let Some(request) = std::str::from_utf8(line).ok().and_then(Request::parse) else {
-            eprintln!("ignored an unknown request");
-            return;
+    fn caller_left(&mut self, stream: &UnixStream) {
+        let caller = stream.as_raw_fd();
+        self.recorder_left(stream);
+        self.learner = self.learner.filter(|learner| *learner != caller);
+        self.watchers
+            .streams
+            .retain(|(origin, _)| *origin != caller);
+    }
+
+    fn obey(&mut self, line: &[u8], stream: &UnixStream, trusted: bool) -> bool {
+        let request = std::str::from_utf8(line).ok().and_then(Request::parse);
+        let Some(request) = request.filter(|request| trusted || request.is_public()) else {
+            if trusted {
+                eprintln!("ignored an unknown request");
+            } else if !REFUSED.swap(true, Ordering::Relaxed) {
+                let program = socket_peercred(stream)
+                    .ok()
+                    .and_then(|peer| fs::read_link(format!("/proc/{}/exe", peer.pid)).ok())
+                    .unwrap_or_default();
+                eprintln!(
+                    "refused a request from {}, it is not part of Euphony",
+                    program.display()
+                );
+            }
+            return trusted;
         };
         let harmless = matches!(
             request,
             Request::Watch | Request::Unlock | Request::Noted(_)
         );
         if self.lock.is_on() && !harmless {
-            return;
+            return true;
         }
         match request {
             Request::Focus(name) => {
@@ -222,7 +285,9 @@ impl Euphony {
                 }
             }
             Request::Restore(screen) => {
-                if let Some(window) = self.stars.latest_on(screen) {
+                let output = self.space.outputs().find(|output| output.name() == screen);
+                let latest = output.and_then(|output| self.stars_on(output).last().cloned());
+                if let Some(window) = latest {
                     self.restore(&window);
                 }
             }
@@ -254,14 +319,15 @@ impl Euphony {
             }
             Request::Copied => self.watchers.tell("copying\n"),
             Request::Watch => match stream.try_clone() {
-                Ok(stream) => {
-                    self.watchers.streams.push(stream);
+                Ok(copy) => {
+                    self.watchers.streams.push((stream.as_raw_fd(), copy));
                     self.watchers.told.clear();
                     self.announce_film();
                 }
                 Err(error) => eprintln!("cannot keep a component informed: {error}"),
             },
         }
+        true
     }
 
     pub fn inform_watchers(&mut self) {
@@ -298,7 +364,7 @@ impl Euphony {
         let choosing = self
             .parallax
             .as_ref()
-            .filter(|parallax| parallax.output == *output)
+            .filter(|parallax| self.is_served(&parallax.output, output))
             .and_then(Parallax::chosen);
         if let Some(window) = choosing {
             return self.line_about(output, "choosing", Some(window));
@@ -326,13 +392,17 @@ impl Euphony {
         } else {
             "ours"
         };
-        let active = if self.active_output().as_ref() == Some(output) {
+        let here = self.active_output();
+        let active = if here.is_some_and(|here| self.is_served(&here, output)) {
             "here"
         } else {
             "away"
         };
         let screen = output.name();
-        let stars = self.stars.count_on(&screen);
+        let stars = self
+            .stars_on(output)
+            .filter(|window| !self.stars.flying(window))
+            .count();
         let (desk, desks) = self.desks.position(output);
         format!(
             "screen\t{screen}\t{mode}\t{stars}\t{desk}\t{desks}\t{controls}\t{active}\t{name}\t{title}\n"
@@ -367,5 +437,16 @@ mod tests {
         assert_eq!(Request::parse("watch closely"), None);
         assert_eq!(Request::parse("focus"), None);
         assert_eq!(Request::parse("erase everything"), None);
+    }
+
+    #[test]
+    fn programs_outside_euphony_may_only_lock_and_unlock() {
+        let public = ["lock", "unlock"];
+        for text in [
+            "lock", "unlock", "watch", "learn", "next", "cut", "focus a", "noted a",
+        ] {
+            let request = Request::parse(text).unwrap();
+            assert_eq!(request.is_public(), public.contains(&text), "{text}");
+        }
     }
 }

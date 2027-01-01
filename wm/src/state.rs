@@ -3,8 +3,11 @@ use std::{
     ffi::OsString,
     os::fd::RawFd,
     process::{Command, Stdio},
-    sync::{Arc, OnceLock},
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use smithay::{
@@ -23,10 +26,12 @@ use smithay::{
         calloop::{
             EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
             generic::Generic,
+            timer::{TimeoutAction, Timer},
         },
+        rustix::net::sockopt::socket_peercred,
         wayland_protocols::xdg::shell::server::xdg_toplevel::{State, WmCapabilities},
         wayland_server::{
-            Client, Display, DisplayHandle,
+            Client, Display, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::wl_surface::WlSurface,
         },
@@ -34,7 +39,9 @@ use smithay::{
     utils::{Clock, IsAlive, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER},
     wayland::{
         alpha_modifier::AlphaModifierState,
+        background_effect::BackgroundEffectState,
         compositor::{CompositorClientState, CompositorState},
+        dmabuf::DmabufState,
         foreign_toplevel_list::ForeignToplevelListState,
         image_capture_source::{OutputCaptureSourceState, ToplevelCaptureSourceState},
         image_copy_capture::{ImageCopyCaptureState, Session},
@@ -54,7 +61,7 @@ use smithay::{
 };
 
 use euphony_ui::{
-    places,
+    material, places,
     settings::{self, Choices},
     shortcuts::{self, Held, Shortcuts},
     style::{self, Style},
@@ -64,9 +71,10 @@ use euphony_ui::{
 
 use crate::{
     anchor::Anchor,
+    carry::Carries,
     choices,
     clients::{ask_size, change_state, keep_whole, surface_of, tell, unanswered_size},
-    config::KEY_OPTIONS,
+    config::{DRIVER_RECORD, KEY_OPTIONS, TYPING_PAUSE, UNTRUSTED_CLIENTS},
     cursor,
     desks::Desks,
     doors::Doors,
@@ -77,13 +85,14 @@ use crate::{
     guard::Guard,
     hardware::Hardware,
     idle::Idle,
+    inlay,
     lock::Lock,
     login::{Login, Purpose},
     looks::Looks,
     motion::Motions,
     night::Night,
     panels::{ABOVE, BELOW},
-    previews::{Photo, trusted},
+    previews::Photo,
     rank::step_down,
     remote::{Remote, Watchers},
     settings::Settings,
@@ -94,6 +103,7 @@ use crate::{
     switcher::{Parallax, Recent},
     themes::Themes,
     titles::{Hit, Titles, below_title},
+    trust::{is_ours, learn_own_programs},
     wallpaper::Wall,
     windows::shift_memory,
     x11::X11,
@@ -160,8 +170,10 @@ pub struct Euphony {
     pub popups: PopupManager,
     pub cursor: CursorImageStatus,
     pub arrow: MemoryRenderBuffer,
+    pub carries: Carries,
     pub held_shortcuts: Vec<Keycode>,
     pub repeating: Option<RegistrationToken>,
+    pub typed: Option<(Instant, Window)>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -173,9 +185,11 @@ pub struct Euphony {
     _viewporter: ViewporterState,
     _single_pixels: SinglePixelBufferState,
     _alpha: AlphaModifierState,
+    _glass: BackgroundEffectState,
     _remote: Remote,
     pub shm_state: ShmState,
     pub seat_state: SeatState<Euphony>,
+    pub dmabuf_state: DmabufState,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
     pub seat: Seat<Euphony>,
@@ -187,15 +201,33 @@ pub struct Euphony {
     pub hardware: Option<Hardware>,
 }
 
+static STRANGERS: AtomicUsize = AtomicUsize::new(0);
+static STRANGERS_REFUSED: AtomicBool = AtomicBool::new(false);
+
 #[derive(Default)]
 pub struct Visitor {
-    trusted: OnceLock<bool>,
+    trusted: bool,
+    locker: bool,
+    stranger: bool,
     pub compositor_state: CompositorClientState,
+}
+
+impl Visitor {
+    pub fn locker() -> Self {
+        Self {
+            locker: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl ClientData for Visitor {
     fn initialized(&self, _client: ClientId) {}
-    fn disconnected(&self, _client: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client: ClientId, _reason: DisconnectReason) {
+        if self.stranger {
+            STRANGERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Euphony {
@@ -204,6 +236,7 @@ impl Euphony {
         seat_name: &str,
         purpose: Purpose,
     ) -> Result<Self, Box<dyn Error>> {
+        learn_own_programs();
         let display = Display::<Self>::new()?;
         let dh = display.handle();
         let handle = event_loop.handle();
@@ -228,6 +261,11 @@ impl Euphony {
         } else {
             X11::absent()
         };
+        material::welcome(Some(if desktop {
+            material::Place::Windows
+        } else {
+            material::Place::Lock
+        }));
         let themes = Themes::new();
         let mut wall = Wall::listen(&handle, wallpaper::place, |state| &mut state.wall);
         wall.look();
@@ -306,10 +344,12 @@ impl Euphony {
                 CursorImageStatus::Hidden
             },
             arrow: cursor::arrow(),
+            carries: Carries::default(),
             held_shortcuts: Vec::new(),
             repeating: None,
+            typed: None,
             compositor_state: CompositorState::new::<Self>(&dh),
-            layer_shell_state: WlrLayerShellState::new::<Self>(&dh),
+            layer_shell_state: WlrLayerShellState::new_with_filter::<Self, _>(&dh, is_trusted),
             window_list: ForeignToplevelListState::new_with_filter::<Self>(&dh, is_trusted),
             capture_sources: ToplevelCaptureSourceState::new_with_filter::<Self, _>(
                 &dh, is_trusted,
@@ -319,6 +359,7 @@ impl Euphony {
             _viewporter: ViewporterState::new::<Self>(&dh),
             _single_pixels: SinglePixelBufferState::new::<Self>(&dh),
             _alpha: AlphaModifierState::new::<Self>(&dh),
+            _glass: BackgroundEffectState::new::<Self>(&dh),
             _remote: remote,
             xdg_shell_state: XdgShellState::new_with_capabilities::<Self>(
                 &dh,
@@ -329,6 +370,7 @@ impl Euphony {
                 ],
             ),
             shm_state: ShmState::new::<Self>(&dh, Vec::new()),
+            dmabuf_state: DmabufState::new(),
             data_device_state: DataDeviceState::new::<Self>(&dh),
             primary_selection_state: PrimarySelectionState::new::<Self>(&dh),
             _output_state: OutputManagerState::new_with_xdg_output::<Self>(&dh),
@@ -372,6 +414,7 @@ impl Euphony {
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "Euphony")
             .env_remove("DISPLAY")
+            .env_remove(DRIVER_RECORD)
             .envs(self.x11.display().map(|display| ("DISPLAY", display)))
             .envs(
                 self.settings
@@ -416,6 +459,7 @@ impl Euphony {
         self.advance_stars();
         self.advance_parallax();
         self.doors.advance(now);
+        self.carries.advance(now);
         self.advance_theme();
         self.advance_wallpaper();
         self.titles.advance(now);
@@ -433,6 +477,7 @@ impl Euphony {
             || self.desks.sliding()
             || self.preview_moving()
             || self.stars.moving()
+            || self.carries.moving()
             || self.titles.moving()
             || self.doors.moving()
             || self.themes.moving()
@@ -452,6 +497,7 @@ impl Euphony {
             pointer: self.pointer_location(),
             cursor: &self.cursor,
             arrow: &self.arrow,
+            carries: &self.carries,
             motions: &self.motions,
             desks: &self.desks,
             preview: self.preview.as_ref(),
@@ -469,6 +515,7 @@ impl Euphony {
             lock: &self.lock,
             night: &self.night,
             login: self.login.as_ref(),
+            filmed: false,
         }
     }
 
@@ -544,22 +591,70 @@ impl Euphony {
     }
 
     pub fn place(&mut self, window: Window) {
+        self.put_down(&window, true);
+        self.focus(Some(window));
+    }
+
+    pub fn arrive(&mut self, window: Window) {
+        let Some(typed) = self.typing_beside(&window) else {
+            self.place(window);
+            return;
+        };
+        self.put_down(&window, false);
+        self.space.raise_element(&typed, false);
+        self.raise_x11(&typed);
+        tell(&window);
+        self.redraw_all();
+        let timer = Timer::from_duration(self.quiet_left());
+        let waiting = self.handle.insert_source(timer, move |_, _, state| {
+            let left = state.quiet_left();
+            if !left.is_zero() {
+                return TimeoutAction::ToDuration(left);
+            }
+            let shown = state.space.elements().any(|other| other == &window);
+            if shown && state.active_window().as_ref() == Some(&typed) {
+                state.focus(Some(window.clone()));
+            }
+            TimeoutAction::Drop
+        });
+        if let Err(error) = waiting {
+            eprintln!("cannot wait for typing to pause: {error}");
+        }
+    }
+
+    fn typing_beside(&self, arriving: &Window) -> Option<Window> {
+        let (when, typed) = self.typed.as_ref()?;
+        let client = |window: &Window| surface_of(window)?.client();
+        let theirs = client(arriving);
+        let busy = when.elapsed() < TYPING_PAUSE
+            && self.active_window().as_ref() == Some(typed)
+            && client(typed) != theirs
+            && !theirs.is_some_and(|client| is_trusted(&client));
+        busy.then(|| typed.clone())
+    }
+
+    fn quiet_left(&self) -> Duration {
+        self.typed.as_ref().map_or(Duration::ZERO, |(when, _)| {
+            TYPING_PAUSE.saturating_sub(when.elapsed())
+        })
+    }
+
+    fn put_down(&mut self, window: &Window, activate: bool) {
         let area = self
             .active_output()
             .and_then(|output| self.work_area(&output))
             .unwrap_or_default();
-        self.choose_buttons(&window);
-        if self.wants_whole_screen(&window) {
-            keep_whole(&window, true);
-            change_state(&window, State::Fullscreen, true);
+        self.choose_buttons(window);
+        if self.wants_whole_screen(window) {
+            keep_whole(window, true);
+            change_state(window, State::Fullscreen, true);
         }
-        let area = below_title(area, &window);
+        let area = below_title(area, window);
         self.space
-            .map_element(window.clone(), centered(area, window.geometry()), true);
-        self.fit_window(&window);
-        self.list_window(&window);
-        self.open_door(&window);
-        self.focus(Some(window));
+            .map_element(window.clone(), centered(area, window.geometry()), activate);
+        self.fit_window(window);
+        self.list_window(window);
+        self.open_door(window);
     }
 
     pub fn screen_of(&self, window: &Window) -> Option<Output> {
@@ -738,6 +833,11 @@ impl Euphony {
         for window in self.space.elements_for_output(output) {
             if self.screen_of(window).as_ref() == Some(output) {
                 window.send_frame(output, now, None, |_, _| Some(output.clone()));
+                for (inlay, _) in inlay::surfaces(window) {
+                    send_frames_surface_tree(&inlay, output, now, None, |_, _| {
+                        Some(output.clone())
+                    });
+                }
             }
         }
         let shown = self
@@ -757,6 +857,9 @@ impl Euphony {
         for panel in layer_map_for_output(output).layers() {
             panel.send_frame(output, now, None, |_, _| Some(output.clone()));
         }
+        for carry in self.carries.iter().filter(|carry| carry.icon.alive()) {
+            send_frames_surface_tree(&carry.icon, output, now, None, |_, _| Some(output.clone()));
+        }
         if let CursorImageStatus::Surface(surface) = &self.cursor {
             send_frames_surface_tree(surface, output, now, None, |_, _| Some(output.clone()));
         }
@@ -773,10 +876,16 @@ impl Euphony {
     }
 }
 
-fn is_trusted(client: &Client) -> bool {
+pub fn is_trusted(client: &Client) -> bool {
     client
         .get_data::<Visitor>()
-        .is_some_and(|visitor| visitor.trusted.get() == Some(&true))
+        .is_some_and(|visitor| visitor.trusted)
+}
+
+pub fn is_locker(client: &Client) -> bool {
+    client
+        .get_data::<Visitor>()
+        .is_some_and(|visitor| visitor.locker)
 }
 
 pub fn owns(window: &Window, surface: &WlSurface) -> bool {
@@ -809,11 +918,23 @@ fn listen(
     let source = ListeningSocketSource::new_auto()?;
     let socket = source.socket_name().to_os_string();
     handle.insert_source(source, |stream, _, state| {
-        let visitor = Arc::new(Visitor::default());
-        match state.display.insert_client(stream, visitor.clone()) {
-            Ok(client) => {
-                let _ = visitor.trusted.set(trusted(&state.display, &client));
+        let trusted = socket_peercred(&stream).is_ok_and(|peer| is_ours(peer.pid.as_raw_pid()));
+        if !trusted && STRANGERS.load(Ordering::Relaxed) >= UNTRUSTED_CLIENTS {
+            if !STRANGERS_REFUSED.swap(true, Ordering::Relaxed) {
+                eprintln!("refused an application, too many are connected");
             }
+            return;
+        }
+        let visitor = Visitor {
+            trusted,
+            stranger: !trusted,
+            ..Visitor::default()
+        };
+        match state.display.insert_client(stream, Arc::new(visitor)) {
+            Ok(_) if !trusted => {
+                STRANGERS.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(_) => {}
             Err(error) => eprintln!("cannot accept an application: {error}"),
         }
     })?;

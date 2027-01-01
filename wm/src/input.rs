@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euphony_ui::shortcuts::{Action, Chord, Held, Key, Shortcuts, Slot, Start};
 use smithay::{
@@ -25,9 +25,11 @@ use crate::{
     },
     desks::Goal,
     drag::{Drag, Edges},
+    inlay,
     panels::ABOVE,
     snap::Side,
     state::Euphony,
+    titles::Hit,
 };
 
 pub const LEFT_BUTTON: u32 = 0x110;
@@ -53,6 +55,7 @@ pub enum Shortcut {
     Camera,
     Film,
     StopCycling,
+    StopCarrying,
     Lock,
     Media(&'static str),
 }
@@ -186,6 +189,7 @@ impl Euphony {
         let commanded = locked || self.commanding_panel().is_some();
         let cycling = self.cycling();
         let filming = self.film.is_some();
+        let before = keyboard.modifier_state();
         let action = keyboard.input(
             self,
             code,
@@ -225,6 +229,10 @@ impl Euphony {
                         key: Key::One(plain),
                     })));
                 }
+                if state.carries.holding() && plain == Keysym::Escape {
+                    state.held_shortcuts.push(code);
+                    return FilterResult::Intercept(Some(Shortcut::StopCarrying));
+                }
                 if cycling && plain == Keysym::Escape {
                     state.held_shortcuts.push(code);
                     return FilterResult::Intercept(Some(Shortcut::StopCycling));
@@ -256,6 +264,12 @@ impl Euphony {
                 }
             },
         );
+        if key_state == KeyState::Pressed {
+            self.typed = (action.is_none() && !commanded)
+                .then(|| self.active_window())
+                .flatten()
+                .map(|window| (Instant::now(), window));
+        }
         if let Some(timer) = self.repeating.take() {
             self.handle.remove(timer);
         }
@@ -264,6 +278,9 @@ impl Euphony {
                 self.repeat(action);
             }
             self.perform(action);
+        }
+        if self.carries.holding() && keyboard.modifier_state() != before {
+            self.refresh_pointer();
         }
         if !self.cycle_held.within(held(&keyboard.modifier_state())) {
             self.finish_cycling();
@@ -320,11 +337,19 @@ impl Euphony {
             Shortcut::Camera => self.open_camera(),
             Shortcut::Film => self.toggle_film(),
             Shortcut::StopCycling => self.cancel_cycling(),
+            Shortcut::StopCarrying => self.stop_carrying(SERIAL_COUNTER.next_serial()),
             Shortcut::Lock => self.lock_screen(),
             Shortcut::Media(key) => self.watchers.tell(&format!("key\t{key}\n")),
             Shortcut::CloseWindow => {
                 if let Some(window) = self.active_window() {
-                    self.ask_to_close(&window);
+                    match inlay::typing(&window) {
+                        Some((surface, _)) => {
+                            if let Err(error) = surface.close() {
+                                eprintln!("cannot close an X11 window: {error}");
+                            }
+                        }
+                        None => self.ask_to_close(&window),
+                    }
                 }
             }
         }
@@ -346,6 +371,7 @@ impl Euphony {
             self.active_screen = entered;
         }
         let under = self.surface_under(location);
+        self.carries.follow(location);
         if !pointer.is_grabbed() {
             let covered = self.lock.is_on()
                 || self.panel_under(location, ABOVE).is_some()
@@ -406,6 +432,9 @@ impl Euphony {
         {
             let (window, hit) = self.window_under(at).unzip();
             self.active_screen = self.output_under_pointer();
+            if let (Some(window), Some(Hit::Content(surface, _))) = (&window, &hit) {
+                inlay::type_into(window, surface);
+            }
             self.focus(window.clone());
             let held = self
                 .seat

@@ -1,4 +1,5 @@
 mod fonts;
+mod glaze;
 mod grid;
 mod walls;
 
@@ -11,13 +12,16 @@ use crate::{
     book::{Book, Draft, LINE, Layer, Names, PAD, Paint, Sketch, Spot, Tone},
     canvas::{STAR_TURN, star},
     config::{
-        CORNERS, LOCK_WALLPAPER_FILE, LOOKS_FOLDER, OPACITIES, PACES, Rgba, STYLE_FILE, THEME_FILE,
-        WALLPAPER_FILE,
+        CORNERS, LOCK_WALLPAPER_FILE, LOOKS_FOLDER, OPACITIES, PACES, Rgba, SETTINGS_FILE,
+        STYLE_FILE, THEME_FILE, WALLPAPER_FILE,
     },
     desktop::Desktop,
     form::{Kind, Place},
     lists,
+    material::Finish,
     pictures::Pictures,
+    remote::News,
+    settings,
     sheet::{Frame, Sheet},
     shelf::Shelf,
     spring::Spring,
@@ -29,6 +33,7 @@ use crate::{
     widgets::{Icon, color_slider, outline, style},
 };
 use fonts::Fonts;
+use glaze::{PARTS, Part};
 use grid::Grid;
 use walls::Walls;
 
@@ -37,13 +42,17 @@ const PAGES: Names = &[
     ("Colors", Icon::Drop),
     ("Wallpaper", Icon::Picture),
     ("Shape", Icon::Corner),
+    ("Material", Icon::Glass),
     ("Font", Icon::Page),
 ];
 const THEMES: usize = 0;
 const COLORS: usize = 1;
 const WALLS: usize = 2;
 const SHAPE: usize = 3;
-const FONTS: usize = 4;
+const MATERIAL: usize = 4;
+const FONTS: usize = 5;
+
+const DOORS: [(&str, usize); 2] = [("wallpaper", WALLS), ("material", MATERIAL)];
 
 const ROLES: [&str; 3] = ["Accent", "Background", "Text"];
 const COMFORT: f32 = 4.5;
@@ -83,11 +92,13 @@ pub enum Id {
     LetGo(usize),
     Choose,
     Font(usize),
+    Glaze(Part),
 }
 
 enum Step {
     Look(Choices),
     Style(Style),
+    Finish(Finish),
     Wall(usize, Option<PathBuf>),
 }
 
@@ -113,6 +124,9 @@ pub struct Palette {
     style_file: PathBuf,
     style: Style,
     restyled: bool,
+    finish_file: PathBuf,
+    finish: Finish,
+    reglazed: bool,
     walls: Walls,
     fonts: Fonts,
     wake: Waker,
@@ -131,6 +145,20 @@ pub struct Palette {
     remove: Spring,
     fix: Spring,
     caret: Spring,
+}
+
+fn page_named(name: &str) -> Option<usize> {
+    let mut doors = DOORS.iter();
+    doors.find(|(door, _)| *door == name).map(|(_, page)| *page)
+}
+
+pub fn door(name: &str) -> Option<&'static str> {
+    let mut doors = DOORS.iter();
+    doors.find(|(door, _)| *door == name).map(|(door, _)| *door)
+}
+
+fn percent(share: f32) -> String {
+    format!("{}%", (share * 100.0).round())
 }
 
 fn share(value: u8, limits: &RangeInclusive<u8>) -> f32 {
@@ -183,16 +211,22 @@ impl Look {
 }
 
 impl Palette {
-    pub fn new(wake: Waker) -> Self {
+    pub fn new(wake: Waker, page: Option<&str>) -> Self {
         let locate = |name| lists::locate(name).unwrap_or_default();
         let shelf = Shelf::new(locate(LOOKS_FOLDER));
         let pictures = Pictures::new(wake.clone());
         let walls = Walls::new(pictures, [WALLPAPER_FILE, LOCK_WALLPAPER_FILE].map(locate));
-        Self::open((locate(THEME_FILE), locate(STYLE_FILE)), shelf, walls, wake)
+        let files = [THEME_FILE, STYLE_FILE, SETTINGS_FILE].map(locate);
+        let mut palette = Self::open(files, shelf, walls, wake);
+        if let Some(page) = page.and_then(page_named) {
+            palette.book.start_at(page);
+            palette.visit(page);
+        }
+        palette
     }
 
-    fn open(files: (PathBuf, PathBuf), shelf: Shelf, walls: Walls, wake: Waker) -> Self {
-        let (file, style_file) = files;
+    fn open(files: [PathBuf; 3], shelf: Shelf, walls: Walls, wake: Waker) -> Self {
+        let [file, style_file, finish_file] = files;
         let looks: Vec<Look> = (1..)
             .zip(shelf.looks())
             .map(|(key, (name, choices))| {
@@ -213,6 +247,9 @@ impl Palette {
             style: Style::read(&style_file),
             style_file,
             restyled: false,
+            finish: settings::read(&finish_file).finish,
+            finish_file,
+            reglazed: false,
             walls,
             fonts: Fonts::new(),
             wake,
@@ -276,6 +313,7 @@ impl Palette {
             (Id::Pace, pace),
             (Id::Sway, sways),
         ]);
+        values.extend(PARTS.map(|part| (Id::Glaze(part), part.read(&self.finish))));
         values.extend(self.walls.values());
         values.extend(self.font_values());
         let now = self.choices.colors();
@@ -320,6 +358,7 @@ impl Palette {
             Id::Place | Id::Sway | Id::Wall(_) | Id::Choose => page == WALLS,
             Id::LetGo(index) => page == WALLS && walls.lets_go(index),
             Id::Font(_) => page == FONTS,
+            Id::Glaze(_) => page == MATERIAL,
         });
         self.undo.set_target(f32::from(undo));
         self.keep.set_target(f32::from(!kept));
@@ -330,14 +369,42 @@ impl Palette {
 
     fn turn_to(&mut self, page: usize) {
         if self.book.turn_to(page) {
-            match page {
-                WALLS => self.walls.look(),
-                FONTS => self.fonts.look(&self.wake),
-                _ => {}
-            }
+            self.visit(page);
             self.typed = None;
             self.reopen();
         }
+    }
+
+    fn visit(&mut self, page: usize) {
+        match page {
+            WALLS => self.walls.look(),
+            FONTS => self.fonts.look(&self.wake),
+            _ => {}
+        }
+    }
+
+    fn reglaze(&mut self, finish: Finish, by: Id) {
+        if finish == self.finish {
+            return;
+        }
+        if self.gesture != Some(by) {
+            self.remember(Step::Finish(self.finish));
+            self.gesture = Some(by);
+        }
+        self.wear_finish(finish);
+    }
+
+    fn wear_finish(&mut self, finish: Finish) {
+        self.finish = finish;
+        self.reglazed = true;
+        if self.wait == 0.0 {
+            self.write();
+        }
+        self.refresh();
+    }
+
+    fn is_unsaved(&self) -> bool {
+        self.unsaved || self.restyled || self.reglazed
     }
 
     fn apply(&mut self, choices: Choices, by: Id) {
@@ -395,6 +462,7 @@ impl Palette {
         match before {
             Step::Look(choices) => self.wear(choices),
             Step::Style(style) => self.wear_style(style),
+            Step::Finish(finish) => self.wear_finish(finish),
             Step::Wall(place, wall) => self.wear_wall(place, wall),
         }
     }
@@ -407,6 +475,12 @@ impl Palette {
         }
         if std::mem::take(&mut self.restyled) {
             let saved = self.style.save(&self.style_file);
+            self.told("Not saved", saved);
+        }
+        if std::mem::take(&mut self.reglazed) {
+            let mut choices = settings::read(&self.finish_file);
+            choices.finish = self.finish;
+            let saved = choices.save_to(&self.finish_file);
             self.told("Not saved", saved);
         }
     }
@@ -495,6 +569,11 @@ impl Palette {
             Id::Wall(index) => return self.choose_wall(index),
             Id::LetGo(index) => return self.let_go_of_wall(index),
             Id::Choose => return self.pick_wall(),
+            Id::Glaze(part) => {
+                let mut finish = self.finish;
+                part.write(&mut finish, value);
+                return self.reglaze(finish, id);
+            }
             Id::Side | Id::Pace | Id::Font(_) | Id::Sway => {
                 let mut style = self.style.clone();
                 match id {
@@ -540,6 +619,7 @@ impl Palette {
             COLORS => sketch_colors(&mut sketch),
             WALLS => self.walls.sketch(&mut sketch),
             FONTS => self.fonts.sketch(&mut sketch),
+            MATERIAL => glaze::sketch(&mut sketch),
             _ => sketch_shape(&mut sketch),
         }
         sketch.corner_button(Id::Undo(page), "Undo");
@@ -797,7 +877,6 @@ impl Paint for Palette {
 
     fn words(&self, id: Id) -> String {
         let tint = self.tints[self.role];
-        let percent = |share: f32| format!("{}%", (share * 100.0).round());
         match id {
             Id::Hue => format!("{}°", (tint.hue * 360.0).round() % 360.0),
             Id::Strength => percent(tint.strength),
@@ -806,6 +885,7 @@ impl Paint for Palette {
             Id::Corners => format!("{} px", self.choices.corners),
             Id::Pace => format!("{}%", self.style.pace),
             Id::Fix => format!("{:.1} : 1", self.contrast()),
+            Id::Glaze(part) => part.words(&self.finish),
             _ => String::new(),
         }
     }
@@ -903,7 +983,7 @@ impl App for Palette {
         if growing.contains(&true) {
             self.book.spoil();
         }
-        if (self.unsaved || self.restyled) && self.wait == 0.0 {
+        if self.is_unsaved() && self.wait == 0.0 {
             self.write();
         }
         for shown in [
@@ -933,8 +1013,7 @@ impl App for Palette {
 
     fn settled(&self) -> bool {
         self.book.settled()
-            && !self.unsaved
-            && !self.restyled
+            && !self.is_unsaved()
             && self.walls.settled()
             && self.fonts.settled()
             && !self.shuffle
@@ -986,6 +1065,27 @@ impl App for Palette {
         }
     }
 
+    fn settings_changed(&mut self) {
+        if self.reglazed || self.book.form.held().is_some() {
+            return;
+        }
+        let finish = settings::read(&self.finish_file).finish;
+        if finish != self.finish {
+            self.remember(Step::Finish(self.finish));
+            self.gesture = None;
+            self.finish = finish;
+            self.refresh();
+        }
+    }
+
+    fn told(&mut self, news: &News) {
+        if let News::Turn(page) = news
+            && let Some(page) = page_named(page)
+        {
+            self.turn_to(page);
+        }
+    }
+
     fn point(&mut self, at: Option<Point>) {
         match (self.book.form.held(), at) {
             (Some(_), Some(at)) => {
@@ -1008,7 +1108,7 @@ impl App for Palette {
 
     fn release(&mut self) {
         self.book.form.release();
-        if self.unsaved || self.restyled {
+        if self.is_unsaved() {
             self.write();
         }
         self.refresh();
@@ -1062,7 +1162,7 @@ impl App for Palette {
 
 impl Drop for Palette {
     fn drop(&mut self) {
-        if self.unsaved || self.restyled {
+        if self.is_unsaved() {
             self.write();
         }
     }
@@ -1078,7 +1178,13 @@ mod tests {
     };
 
     use super::*;
-    use crate::{desk::Desk, image::Image, pictures, pngs, text::Text};
+    use crate::{
+        desk::Desk,
+        image::Image,
+        material::{Material, Place},
+        pictures, pngs,
+        text::Text,
+    };
 
     struct Room(PathBuf);
 
@@ -1107,7 +1213,7 @@ mod tests {
                 Pictures::new(wake.clone()),
                 ["wallpaper", "wallpaper-lock"].map(|name| self.0.join(name)),
             );
-            let files = (self.file(), self.0.join("style"));
+            let files = [self.file(), self.0.join("style"), self.0.join("settings")];
             Desk::new(Palette::open(files, shelf, walls, wake))
         }
 
@@ -1333,6 +1439,40 @@ mod tests {
             click(&mut desk, Id::Undo(FONTS));
         }
         assert_eq!(saved(), Style::default());
+    }
+
+    #[test]
+    fn the_material_is_chosen_without_touching_other_settings() {
+        let room = Room::new();
+        let file = room.0.join("settings");
+        let before = settings::Choices {
+            twelve_hour: true,
+            ..Default::default()
+        };
+        before.save_to(&file).unwrap();
+        let mut desk = room.desk();
+        open(&mut desk, MATERIAL);
+        desk.app
+            .act(Some((Spot::Own(Id::Glaze(Part::Material)), 2.0)));
+        drag(&mut desk, Id::Glaze(Part::Tint), &file);
+        assert_ne!(settings::read(&file).finish.tint, 50);
+        click(&mut desk, Id::Glaze(Part::On(Place::Lock)));
+        let saved = settings::read(&file);
+        assert!(saved.twelve_hour && saved.finish.material == Material::Liquid);
+        assert_eq!(saved.finish.places, [true, true, false]);
+        assert_eq!(desk.app.past.len(), 3);
+        for _ in 0..3 {
+            click(&mut desk, Id::Undo(MATERIAL));
+        }
+        assert_eq!(settings::read(&file), before);
+        saved.save_to(&file).unwrap();
+        desk.app.settings_changed();
+        desk.rest();
+        let shown = |part| desk.app.book.form.shown(Spot::Own(Id::Glaze(part)));
+        assert_eq!(
+            (shown(Part::Material), shown(Part::On(Place::Lock))),
+            (2.0, 0.0)
+        );
     }
 
     #[test]

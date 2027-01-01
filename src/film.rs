@@ -211,7 +211,8 @@ fn settle(draft: &Path, folder: &Path, stamp: &str) -> Result<PathBuf, Box<dyn E
         return Ok(draft.to_owned());
     }
     let (_, film) = fresh(folder, &format!("Recording_{stamp}"), "mp4")?;
-    let packed = encoder::repack(draft, &film)?.success();
+    let packed = encoder::repack(draft, &film)?.success()
+        && File::open(&film).and_then(|film| film.sync_all()).is_ok();
     let _ = fs::remove_file(if packed { draft } else { &film });
     Ok(if packed { film } else { draft.to_owned() })
 }
@@ -267,7 +268,7 @@ pub fn run(words: &[String]) -> Result<(), Box<dyn Error>> {
             format!("unfilmed {error}")
         }
     };
-    Remote::connect()?.ask(&news)?;
+    Remote::connect()?.tell(&[&news])?;
     Ok(())
 }
 

@@ -69,6 +69,23 @@ pub fn main_screen<T: AsRef<str>>(wanted: Option<&str>, names: &[T]) -> Option<u
     chosen.or_else(laptop).or((!names.is_empty()).then_some(0))
 }
 
+pub fn with_horizon<T: AsRef<str>>(
+    without: &[String],
+    main: Option<&str>,
+    names: &[T],
+) -> Vec<bool> {
+    let mut chosen: Vec<bool> = names
+        .iter()
+        .map(|name| !without.iter().any(|other| other == name.as_ref()))
+        .collect();
+    if !chosen.contains(&true)
+        && let Some(main) = main_screen(main, names)
+    {
+        chosen[main] = true;
+    }
+    chosen
+}
+
 fn along(at: i32, length: i32, (start, other): (i32, i32), pull: i32) -> i32 {
     let far = start + other - length;
     let line = [start, far, start + (other - length) / 2]
@@ -149,6 +166,20 @@ pub fn arrange(saved: &[Layout], screens: &[(String, (i32, i32))]) -> Vec<Area> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizon_always_has_a_screen() {
+        let without = ["eDP-1".to_owned()];
+        let both = ["HDMI-A-1", "eDP-1"];
+        assert_eq!(with_horizon(&[], None, &both), [true, true]);
+        assert_eq!(with_horizon(&without, None, &both), [true, false]);
+        assert_eq!(with_horizon(&without, None, &["eDP-1"]), [true]);
+        let neither = both.map(String::from);
+        assert_eq!(with_horizon(&neither, None, &both), [false, true]);
+        let main = Some("HDMI-A-1");
+        assert_eq!(with_horizon(&neither, main, &both), [true, false]);
+        assert!(with_horizon::<&str>(&without, None, &[]).is_empty());
+    }
 
     #[test]
     fn the_laptop_stands_in_for_a_missing_main_screen() {

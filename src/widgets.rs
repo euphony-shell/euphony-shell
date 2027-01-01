@@ -79,6 +79,7 @@ pub enum Icon {
     Waves,
     Rune,
     Ears,
+    Glass,
 }
 
 pub fn style(size: f32, weight: Weight, color: Rgba, align: Align) -> Style {
@@ -115,7 +116,8 @@ pub fn float(sheet: &mut Sheet, frame: Frame, ground: Rgba) {
     let theme = theme();
     let radius = rounded(theme.corners);
     let line = shade(ground, theme.text, INK_LINE);
-    sheet.panel(frame, radius, line, 1.0);
+    let opacity = theme.glass.plate();
+    sheet.panel(frame, radius, line, opacity);
     let [x, y, width, height] = frame;
     let inside = [
         x + 1.0,
@@ -123,7 +125,7 @@ pub fn float(sheet: &mut Sheet, frame: Frame, ground: Rgba) {
         (width - 2.0).max(0.0),
         (height - 2.0).max(0.0),
     ];
-    sheet.panel(inside, (radius - 1.0).max(0.0), theme.plate, 1.0);
+    sheet.panel(inside, (radius - 1.0).max(0.0), theme.plate, opacity);
 }
 
 pub fn lift(sheet: &mut Sheet, frame: Frame, radius: f32, opacity: f32) {
@@ -667,6 +669,13 @@ fn ears((x, y): (f32, f32)) -> Vec<Option<Path>> {
     ]
 }
 
+fn glass((x, y): (f32, f32)) -> Vec<Option<Path>> {
+    vec![
+        outline([x - 8.0, y - 8.0, 11.0, 11.0], 3.2),
+        outline([x - 3.0, y - 3.0, 11.0, 11.0], 3.2),
+    ]
+}
+
 pub fn icon_paths(icon: Icon, center: (f32, f32)) -> Vec<Option<Path>> {
     match icon {
         Icon::Screens => screens(center),
@@ -676,6 +685,7 @@ pub fn icon_paths(icon: Icon, center: (f32, f32)) -> Vec<Option<Path>> {
         Icon::Planet => planet(center),
         Icon::Tiles => tiles(center),
         Icon::Drop => drop(center),
+        Icon::Glass => glass(center),
         Icon::Corner => corner(center),
         Icon::Home => home(center),
         Icon::Desk => desk(center),

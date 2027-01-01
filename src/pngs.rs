@@ -13,7 +13,11 @@ const MOST_BYTES: usize = 64 << 20;
 pub type Source = Reader<BufReader<File>>;
 
 pub fn open(path: &Path) -> Option<Source> {
-    let mut decoder = Decoder::new(BufReader::new(File::open(path).ok()?));
+    read(File::open(path).ok()?)
+}
+
+pub fn read(file: File) -> Option<Source> {
+    let mut decoder = Decoder::new(BufReader::new(file));
     decoder.set_transformations(Transformations::normalize_to_color8() | Transformations::ALPHA);
     decoder.read_info().ok()
 }

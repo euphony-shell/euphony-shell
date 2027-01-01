@@ -55,7 +55,9 @@ impl Profile {
         };
         fs::create_dir_all(&self.0)?;
         let draft = self.0.join("face.new");
-        pngs::write(File::create(&draft)?, &image, &[]).map_err(io::Error::other)?;
+        let file = File::create(&draft)?;
+        pngs::write(&file, &image, &[]).map_err(io::Error::other)?;
+        file.sync_all()?;
         fs::rename(draft, self.0.join(FACE))?;
         Ok(Picture::new(image))
     }
